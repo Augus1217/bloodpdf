@@ -1423,6 +1423,11 @@ async function main() {
       assert.deepEqual(registered.warnings, []);
       assert.ok(latin1.decode(registered.pdf).includes('/Subtype /Image'));
 
+      const svg = `<svg width="16" height="16"><image href="${url}" width="16" height="16"/></svg>`;
+      const registeredSvg = engine.renderDetailed(svg);
+      assert.deepEqual(registeredSvg.warnings, []);
+      assert.ok(latin1.decode(registeredSvg.pdf).includes('/Subtype /Image'));
+
       const rows = '<tr><td>item</td></tr>'.repeat(128);
       const table = `<body><table><tbody>${rows}<tr><td>${img}</td></tr>${rows}</tbody></table>${background}</body>`;
       const registeredTable = engine.renderDetailed(table);
@@ -1440,6 +1445,9 @@ async function main() {
         'img source unresolved: register image bytes or use a data URI',
       ];
       assert.deepEqual(afterClear.warnings.sort(), expected);
+      assert.deepEqual(engine.renderDetailed(svg.repeat(2)).warnings, [
+        'img source unresolved: register image bytes or use a data URI',
+      ]);
 
       // Defer both misses until after the first 128-row streaming batch.
       const streamed = engine.renderDetailed(table);
