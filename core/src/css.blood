@@ -1963,7 +1963,8 @@ priv fn css_calc_size(calc: CalcSize, size: Option<f64>, percent_base: f64) -> O
         src: calc.expr.clone(), pos: 0, depth: 0, em_pt: calc.em_pt, rem_pt: calc.rem_pt,
         vw_pt: calc.vw_pt, vh_pt: calc.vh_pt, ch_pt: calc.ch_pt,
         lh_pt: calc.lh_pt, rlh_pt: calc.rlh_pt,
-        size, checking_size: size.is_none(), percent_base: .Some(percent_base)
+        size, checking_size: size.is_none(),
+        percent_base: if percent_base < 0.0 { .None } else { .Some(percent_base) }
     }
     let .Some(v) = css_calc_parse_expr(mut p) else { return .None }
     if p.pos != p.src.len() || v.is_number { return .None }
@@ -5325,53 +5326,95 @@ priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
     }
 }
 
+priv fn css_parse_track_breadth(raw: str, ctx: CssEvalCtx, allow_fr: bool) -> Option<(TrackBreadthKind, f64)> {
+    let t = raw.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if lower == "auto" {
+        return .Some((TrackBreadthKind.Auto, 0.0))
+    }
+    if lower == "min-content" {
+        return .Some((TrackBreadthKind.MinContent, 0.0))
+    }
+    if lower == "max-content" {
+        return .Some((TrackBreadthKind.MaxContent, 0.0))
+    }
+    if allow_fr && lower.ends_with("fr") {
+        if css_parse_f64(css_slice(lower, 0, lower.len() - 2)) is .Some(fr) {
+            if fr >= 0.0 {
+                return .Some((TrackBreadthKind.Fr, fr))
+            }
+        }
+        return .None
+    }
+    if parse_length_value_full(t, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt, ctx.ch_pt, ctx.lh_pt, ctx.rlh_pt) is .Some(l) {
+        if l.kind == LengthKind.Pt && l.value >= 0.0 {
+            return .Some((TrackBreadthKind.Pt, l.value))
+        }
+        if l.kind == LengthKind.Percent && l.pct >= 0.0 {
+            return .Some((TrackBreadthKind.Percent, l.pct))
+        }
+    }
+    .None
+}
+
 priv fn css_parse_single_grid_track(raw: str, ctx: CssEvalCtx) -> Option<GridTrackSize> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
-    if lower == "auto" || lower == "min-content" || lower == "max-content" {
-        return .Some(GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+    if lower == "auto" {
+        return .Some(GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto })
+    }
+    if lower == "min-content" {
+        return .Some(GridTrackSize { kind: TrackSizeKind.MinContent, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.MinContent, max_kind: TrackBreadthKind.MinContent })
+    }
+    if lower == "max-content" {
+        return .Some(GridTrackSize { kind: TrackSizeKind.MaxContent, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.MaxContent, max_kind: TrackBreadthKind.MaxContent })
+    }
+    if lower.starts_with("fit-content(") && lower.ends_with(")") {
+        let inner = css_slice(t, 12, t.len() - 1)
+        if parse_length_value_full(inner, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt, ctx.ch_pt, ctx.lh_pt, ctx.rlh_pt) is .Some(l) {
+            if l.kind == LengthKind.Pt && l.value >= 0.0 {
+                return .Some(GridTrackSize { kind: TrackSizeKind.FitContent, value: l.value, min_pt: 0.0, max_val: l.value, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Pt, is_pct: false })
+            }
+            if l.kind == LengthKind.Percent && l.pct >= 0.0 {
+                return .Some(GridTrackSize { kind: TrackSizeKind.FitContent, value: l.pct, min_pt: 0.0, max_val: l.pct, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Percent, is_pct: true })
+            }
+        }
+        return .None
     }
     if lower.starts_with("minmax(") && lower.ends_with(")") {
         let inner = css_slice(t, 7, t.len() - 1)
         let args = css_split_top_level(inner, ',')
-        if args.len() >= 2 {
-            let min_pt: f64 = 0.0
-            let min_is_pct = false
-            if parse_length_value(args[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(ml) {
-                if ml.kind == LengthKind.Pt {
-                    min_pt = ml.value
-                } else if ml.kind == LengthKind.Percent {
-                    min_pt = ml.pct
-                    min_is_pct = true
-                }
-            }
-            let max_s = std.text.ascii_lower_str(args[1].trim())
-            if max_s.ends_with("fr") {
-                if css_parse_f64(css_slice(max_s, 0, max_s.len() - 2)) is .Some(fr) {
-                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: fr, max_is_fr: true, min_is_pct })
-                }
-            } else if parse_length_value(max_s, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(xl) {
-                if xl.kind == LengthKind.Pt {
-                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: xl.value, max_is_fr: false, min_is_pct })
-                }
-                if xl.kind == LengthKind.Percent {
-                    return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: xl.pct, max_is_fr: false, min_is_pct, max_is_pct: true })
-                }
-            }
-            return .Some(GridTrackSize { kind: TrackSizeKind.MinMax, value: 0.0, min_pt, max_val: 1.0, max_is_fr: true, min_is_pct })
+        if args.len() == 2 {
+            let .Some((min_kind, min_v)) = css_parse_track_breadth(args[0], ctx, false) else { return .None }
+            let .Some((max_kind, max_v)) = css_parse_track_breadth(args[1], ctx, true) else { return .None }
+            return .Some(GridTrackSize {
+                kind: TrackSizeKind.MinMax
+                value: 0.0
+                min_pt: min_v
+                max_val: max_v
+                max_is_fr: max_kind == TrackBreadthKind.Fr
+                min_is_pct: min_kind == TrackBreadthKind.Percent
+                max_is_pct: max_kind == TrackBreadthKind.Percent
+                min_kind
+                max_kind
+            })
         }
+        return .None
     }
     if lower.ends_with("fr") {
         if css_parse_f64(css_slice(lower, 0, lower.len() - 2)) is .Some(fr) {
-            return .Some(GridTrackSize { kind: TrackSizeKind.Fr, value: fr, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+            if fr >= 0.0 {
+                return .Some(GridTrackSize { kind: TrackSizeKind.Fr, value: fr, min_pt: 0.0, max_val: fr, max_is_fr: true, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Fr })
+            }
         }
+        return .None
     }
-    if parse_length_value(t, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(l) {
-        if l.kind == LengthKind.Pt {
-            return .Some(GridTrackSize { kind: TrackSizeKind.Pt, value: l.value, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+    if parse_length_value_full(t, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt, ctx.ch_pt, ctx.lh_pt, ctx.rlh_pt) is .Some(l) {
+        if l.kind == LengthKind.Pt && l.value >= 0.0 {
+            return .Some(GridTrackSize { kind: TrackSizeKind.Pt, value: l.value, min_pt: l.value, max_val: l.value, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
         }
-        if l.kind == LengthKind.Percent {
-            return .Some(GridTrackSize { kind: TrackSizeKind.Percent, value: l.pct, min_pt: 0.0, max_val: 0.0, max_is_fr: false })
+        if l.kind == LengthKind.Percent && l.pct >= 0.0 {
+            return .Some(GridTrackSize { kind: TrackSizeKind.Percent, value: l.pct, min_pt: l.pct, max_val: l.pct, max_is_fr: false, min_is_pct: true, max_is_pct: true, min_kind: TrackBreadthKind.Percent, max_kind: TrackBreadthKind.Percent, is_pct: true })
         }
     }
     .None
@@ -5412,6 +5455,9 @@ priv fn css_parse_grid_tracks(raw: str, ctx: CssEvalCtx) -> Vec<GridTrackSize> {
                             repeat_auto_fit: !is_fill
                             min_is_pct: gt.min_is_pct
                             max_is_pct: gt.max_is_pct
+                            min_kind: gt.min_kind
+                            max_kind: gt.max_kind
+                            is_pct: gt.is_pct
                         })
                     }
                 } else {
@@ -6663,10 +6709,13 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
 }
 
 priv fn css_parse_align_content_kw(s: str) -> Option<AlignContent> {
-    match packed_str_idx(";stretch;normal;flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;", s) {
-        0 | 1 => .Some(AlignContent.Stretch)
-        2 | 3 => .Some(AlignContent.FlexStart)
-        4 | 5 => .Some(AlignContent.FlexEnd)
+    match packed_str_idx(";normal;stretch;flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;", s) {
+        0 => .Some(AlignContent.Normal)
+        1 => .Some(AlignContent.Stretch)
+        2 => .Some(AlignContent.FlexStart)
+        3 => .Some(AlignContent.Start)
+        4 => .Some(AlignContent.FlexEnd)
+        5 => .Some(AlignContent.End)
         6 => .Some(AlignContent.Center)
         7 => .Some(AlignContent.SpaceBetween)
         8 => .Some(AlignContent.SpaceAround)
@@ -6676,15 +6725,46 @@ priv fn css_parse_align_content_kw(s: str) -> Option<AlignContent> {
 }
 
 priv fn css_parse_justify_content_kw(s: str) -> Option<JustifyContent> {
-    match packed_str_idx(";flex-start;start;normal;stretch;flex-end;end;center;space-between;space-around;space-evenly;", s) {
-        0 | 1 | 2 | 3 => .Some(JustifyContent.FlexStart)
-        4 | 5 => .Some(JustifyContent.FlexEnd)
-        6 => .Some(JustifyContent.Center)
-        7 => .Some(JustifyContent.SpaceBetween)
-        8 => .Some(JustifyContent.SpaceAround)
-        9 => .Some(JustifyContent.SpaceEvenly)
+    match packed_str_idx(";normal;stretch;flex-start;start;left;flex-end;end;right;center;space-between;space-around;space-evenly;", s) {
+        0 => .Some(JustifyContent.Normal)
+        1 => .Some(JustifyContent.Stretch)
+        2 => .Some(JustifyContent.FlexStart)
+        3 | 4 => .Some(JustifyContent.Start)
+        5 => .Some(JustifyContent.FlexEnd)
+        6 | 7 => .Some(JustifyContent.End)
+        8 => .Some(JustifyContent.Center)
+        9 => .Some(JustifyContent.SpaceBetween)
+        10 => .Some(JustifyContent.SpaceAround)
+        11 => .Some(JustifyContent.SpaceEvenly)
         _ => .None
     }
+}
+
+priv fn css_sizing_len(raw: str, ctx: CssEvalCtx, allow_content: bool) -> Option<Length> {
+    let t = raw.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if lower == "min-content" {
+        return .Some(Length.min_content())
+    }
+    if lower == "max-content" {
+        return .Some(Length.max_content())
+    }
+    if lower == "fit-content" {
+        return .Some(Length.fit_content())
+    }
+    if lower.starts_with("fit-content(") && lower.ends_with(")") {
+        let inner = css_slice(t, 12, t.len() - 1)
+        if css_len(inner, ctx) is .Some(l) {
+            if l.kind == LengthKind.Pt { return .Some(Length.fit_content_bound(l.value, 0.0)) }
+            if l.kind == LengthKind.Percent { return .Some(Length.fit_content_bound(0.0, l.pct)) }
+            if l.kind == LengthKind.Calc { return .Some(Length.fit_content_bound(l.value, l.pct)) }
+        }
+        return .None
+    }
+    if allow_content && lower == "content" {
+        return .Some(Length.content())
+    }
+    css_len(raw, ctx)
 }
 
 priv fn css_apply_grid_template(mut style: ComputedStyle, val: str, ctx: CssEvalCtx) -> bool {
@@ -7038,7 +7118,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         10 => { if css_len(val, ctx) is .Some(l) { style.right = l; true } else { false } }
         11 => { if css_len(val, ctx) is .Some(l) { style.bottom = l; true } else { false } }
         12 => { if css_len(val, ctx) is .Some(l) { style.left = l; true } else { false } }
-        13 => { if css_len(val, ctx) is .Some(l) { style.width = l; true } else { false } }
+        13 => { if css_sizing_len(val, ctx, false) is .Some(l) { style.width = l; true } else { false } }
         14 => {
             if v_lower.starts_with("calc-size(") && v_lower.ends_with(")") {
                 let args = css_split_top_level(css_slice(v_lower, 10, v_lower.len() - 1), ',')
@@ -7056,7 +7136,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 }
                 style.unsupported_function = "calc-size()"
                 false
-            } else if css_len(val, ctx) is .Some(h) {
+            } else if css_sizing_len(val, ctx, false) is .Some(h) {
                 style.height = h
                 style.calc_height = .None
                 true
@@ -7064,10 +7144,10 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 false
             }
         }
-        15 => { if css_len(val, ctx) is .Some(l) { style.min_width = l; true } else { false } }
-        16 => { if css_len(val, ctx) is .Some(l) { style.max_width = l; true } else { false } }
-        17 => { if css_len(val, ctx) is .Some(l) { style.min_height = l; true } else { false } }
-        18 => { if css_len(val, ctx) is .Some(l) { style.max_height = l; true } else { false } }
+        15 => { if css_sizing_len(val, ctx, false) is .Some(l) { style.min_width = l; true } else { false } }
+        16 => { if css_sizing_len(val, ctx, false) is .Some(l) { style.max_width = l; true } else { false } }
+        17 => { if css_sizing_len(val, ctx, false) is .Some(l) { style.min_height = l; true } else { false } }
+        18 => { if css_sizing_len(val, ctx, false) is .Some(l) { style.max_height = l; true } else { false } }
         19 => {
             if css_parse_4_lengths(val, ctx) is .Some((t, r, b, l)) {
                 style.margin_top = t; style.margin_right = r; style.margin_bottom = b; style.margin_left = l
@@ -7362,7 +7442,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         81 => { style.align_self = css_parse_align_self_kw(v_lower, style.align_self); true }
         82 => { if css_parse_f64(v_lower) is .Some(g) { style.flex_grow = if g < 0.0 { 0.0 } else { g }; true } else { false } }
         83 => { if css_parse_f64(v_lower) is .Some(s) { style.flex_shrink = if s < 0.0 { 0.0 } else { s }; true } else { false } }
-        84 => { if css_len(val, ctx) is .Some(l) { style.flex_basis = l; true } else { false } }
+        84 => { if css_sizing_len(val, ctx, true) is .Some(l) { style.flex_basis = l; true } else { false } }
         85 => {
             match packed_str_idx(";none;auto;initial;", v_lower) {
                 0 => { style.flex_grow = 0.0; style.flex_shrink = 0.0; style.flex_basis = Length.auto(); true }
@@ -7379,7 +7459,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                         if tl == "content" || tl == "auto" {
                             if basis.is_some() { return false }
                             if !nums.is_empty() { seen_basis_after_num = true }
-                            basis = .Some(Length.auto())
+                            basis = .Some(if tl == "content" { Length.content() } else { Length.auto() })
                         } else if css_parse_f64(tl) is .Some(num) {
                             if num < 0.0 { return false }
                             if seen_basis_after_num { return false }
@@ -7391,7 +7471,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                             } else {
                                 return false
                             }
-                        } else if css_len(tok, ctx) is .Some(l) {
+                        } else if css_sizing_len(tok, ctx, true) is .Some(l) {
                             if basis.is_some() { return false }
                             if !nums.is_empty() { seen_basis_after_num = true }
                             basis = .Some(l)

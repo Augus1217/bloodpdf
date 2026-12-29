@@ -509,13 +509,18 @@ pub enum LengthKind {
     Percent
     Calc
     None
+    MinContent
+    MaxContent
+    FitContent
+    FitContentBound
+    Content
 }
 
 // Linear length representation:
-//   - Auto / None: ignore value & pct
+//   - Auto / None / MinContent / MaxContent / FitContent / Content: ignore value & pct
 //   - Pt: absolute length in PDF points (1px = 0.75pt)
 //   - Percent: percentage of reference base (50.0 = 50%)
-//   - Calc: value (pt) + (pct / 100.0) * base
+//   - Calc / FitContentBound: value (pt) + (pct / 100.0) * base
 @derive(Copy)
 pub struct Length {
     pub kind: LengthKind
@@ -547,6 +552,26 @@ pub fn Length.calc(pt_val: f64, pct_val: f64) -> Length {
     Length { kind: LengthKind.Calc, value: pt_val, pct: pct_val }
 }
 
+pub fn Length.min_content() -> Length {
+    Length { kind: LengthKind.MinContent, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.max_content() -> Length {
+    Length { kind: LengthKind.MaxContent, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.fit_content() -> Length {
+    Length { kind: LengthKind.FitContent, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.fit_content_bound(pt_val: f64, pct_val: f64) -> Length {
+    Length { kind: LengthKind.FitContentBound, value: pt_val, pct: pct_val }
+}
+
+pub fn Length.content() -> Length {
+    Length { kind: LengthKind.Content, value: 0.0, pct: 0.0 }
+}
+
 pub fn Length.is_auto(l: Length) -> bool {
     l.kind == LengthKind.Auto
 }
@@ -555,23 +580,49 @@ pub fn Length.is_none(l: Length) -> bool {
     l.kind == LengthKind.None
 }
 
+pub fn Length.is_intrinsic(l: Length) -> bool {
+    l.kind == LengthKind.MinContent
+        || l.kind == LengthKind.MaxContent
+        || l.kind == LengthKind.FitContent
+        || l.kind == LengthKind.FitContentBound
+        || l.kind == LengthKind.Content
+}
+
 pub fn Length.resolve(l: Length, base: f64) -> f64 {
     match l.kind {
         LengthKind.Pt => l.value
-        LengthKind.Percent => (l.pct / 100.0) * base
-        LengthKind.Calc => l.value + (l.pct / 100.0) * base
+        LengthKind.Percent => if base < 0.0 { 0.0 } else { (l.pct / 100.0) * base }
+        LengthKind.Calc => if base < 0.0 {
+            if l.pct == 0.0 { l.value } else { 0.0 }
+        } else {
+            l.value + (l.pct / 100.0) * base
+        }
         LengthKind.Auto => 0.0
         LengthKind.None => 0.0
+        LengthKind.MinContent => 0.0
+        LengthKind.MaxContent => 0.0
+        LengthKind.FitContent => 0.0
+        LengthKind.FitContentBound => 0.0
+        LengthKind.Content => 0.0
     }
 }
 
 pub fn Length.resolve_opt(l: Length, base: f64) -> Option<f64> {
     match l.kind {
         LengthKind.Pt => .Some(l.value)
-        LengthKind.Percent => .Some((l.pct / 100.0) * base)
-        LengthKind.Calc => .Some(l.value + (l.pct / 100.0) * base)
+        LengthKind.Percent => if base < 0.0 { .None } else { .Some((l.pct / 100.0) * base) }
+        LengthKind.Calc => if base < 0.0 {
+            if l.pct == 0.0 { .Some(l.value) } else { .None }
+        } else {
+            .Some(l.value + (l.pct / 100.0) * base)
+        }
         LengthKind.Auto => .None
         LengthKind.None => .None
+        LengthKind.MinContent => .None
+        LengthKind.MaxContent => .None
+        LengthKind.FitContent => .None
+        LengthKind.FitContentBound => .None
+        LengthKind.Content => .None
     }
 }
 
@@ -720,9 +771,12 @@ pub enum ObjectFit {
 
 @derive(Copy, Eq, Show)
 pub enum AlignContent {
+    Normal
     Stretch
     FlexStart
     FlexEnd
+    Start
+    End
     Center
     SpaceBetween
     SpaceAround
@@ -983,8 +1037,12 @@ pub enum FlexWrap {
 
 @derive(Copy, Eq, Show)
 pub enum JustifyContent {
+    Normal
+    Stretch
     FlexStart
     FlexEnd
+    Start
+    End
     Center
     SpaceBetween
     SpaceAround
@@ -1020,12 +1078,25 @@ pub enum BreakValue {
 }
 
 @derive(Copy, Eq, Show)
+pub enum TrackBreadthKind {
+    Auto
+    Pt
+    Percent
+    Fr
+    MinContent
+    MaxContent
+}
+
+@derive(Copy, Eq, Show)
 pub enum TrackSizeKind {
     Auto
     Pt
     Percent
     Fr
     MinMax
+    MinContent
+    MaxContent
+    FitContent
 }
 
 @derive(Copy)
@@ -1039,6 +1110,9 @@ pub struct GridTrackSize {
     pub repeat_auto_fit: bool = false
     pub min_is_pct: bool = false
     pub max_is_pct: bool = false
+    pub min_kind: TrackBreadthKind = TrackBreadthKind.Pt
+    pub max_kind: TrackBreadthKind = TrackBreadthKind.Pt
+    pub is_pct: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -1540,7 +1614,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
 
         flex_direction: FlexDirection.Row
         flex_wrap: FlexWrap.Nowrap
-        justify_content: JustifyContent.FlexStart
+        justify_content: JustifyContent.Normal
         align_items: AlignItems.Stretch
         align_self: AlignSelf.Auto
         flex_grow: 0.0
@@ -1579,7 +1653,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         object_position: ObjectPosition.center()
         clip_path: ClipPathSpec.None
         transform_origin: TransformOrigin.center()
-        align_content: AlignContent.Stretch
+        align_content: AlignContent.Normal
         justify_items: JustifyItems.Stretch
         justify_self: JustifyItems.Auto
         grid_template_areas: []
@@ -1662,6 +1736,11 @@ priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
         LengthKind.Percent => 2
         LengthKind.Calc => 3
         LengthKind.None => 4
+        LengthKind.MinContent => 5
+        LengthKind.MaxContent => 6
+        LengthKind.FitContent => 7
+        LengthKind.FitContentBound => 8
+        LengthKind.Content => 9
     }
     let h1 = fnv_mix_u64(h, k)
     let h2 = fnv_mix_f64(h1, l.value)
@@ -1803,6 +1882,8 @@ priv fn grid_tracks_eq(a: [GridTrackSize], b: [GridTrackSize]) -> bool {
             || a[i].repeat_auto_fill != b[i].repeat_auto_fill
             || a[i].repeat_auto_fit != b[i].repeat_auto_fit
             || a[i].min_is_pct != b[i].min_is_pct || a[i].max_is_pct != b[i].max_is_pct
+            || a[i].min_kind != b[i].min_kind || a[i].max_kind != b[i].max_kind
+            || a[i].is_pct != b[i].is_pct
         {
             return false
         }

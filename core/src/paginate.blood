@@ -5226,7 +5226,7 @@ priv fn subtree_has_layer_boxes(
         let b = boxes[i]
         let z = box_z_index(b, extras)
         let st = style_pool.styles[b.style_id.to_u64()]
-        if z != Z_INDEX_AUTO || is_positioned_box(st) {
+        if z != Z_INDEX_AUTO || is_positioned_box(st) || st.float != FloatKind.None {
             return true
         }
         if !b.children.is_empty() && !is_paint_barrier_style(st, z) {
@@ -5243,6 +5243,7 @@ priv fn extract_stacking_layers(
     style_pool: StylePool,
     extras: [LayoutExtra],
     mut neg_layers: Vec<(i32, LayoutBox)>,
+    mut float_layers: Vec<LayoutBox>,
     mut zero_pos_layers: Vec<LayoutBox>,
     mut pos_layers: Vec<(i32, LayoutBox)>,
     depth: u32,
@@ -5262,11 +5263,15 @@ priv fn extract_stacking_layers(
             if is_positioned_box(st) || z_set {
                 if !barrier && !b.children.is_empty() && depth + 1u32 < MAX_PAGINATE_DEPTH {
                     let sub_zero: Vec<LayoutBox> = []
+                    let sub_float: Vec<LayoutBox> = []
                     let kids = std.mem.take(mut b.children)
                     b.children = extract_stacking_layers(
                         move kids, style_pool, extras,
-                        mut neg_layers, mut sub_zero, mut pos_layers, depth + 1u32,
+                        mut neg_layers, mut sub_float, mut sub_zero, mut pos_layers, depth + 1u32,
                     )
+                    for sf in move sub_float {
+                        b.children.push(move sf)
+                    }
                     zero_pos_layers.push(move b)
                     for sz in move sub_zero {
                         zero_pos_layers.push(move sz)
@@ -5274,12 +5279,25 @@ priv fn extract_stacking_layers(
                 } else {
                     zero_pos_layers.push(move b)
                 }
+            } else if st.float != FloatKind.None {
+                if !barrier && !b.children.is_empty() && depth + 1u32 < MAX_PAGINATE_DEPTH {
+                    let sub_float: Vec<LayoutBox> = []
+                    let kids = std.mem.take(mut b.children)
+                    b.children = extract_stacking_layers(
+                        move kids, style_pool, extras,
+                        mut neg_layers, mut sub_float, mut zero_pos_layers, mut pos_layers, depth + 1u32,
+                    )
+                    for sf in move sub_float {
+                        b.children.push(move sf)
+                    }
+                }
+                float_layers.push(move b)
             } else {
                 if !barrier && !b.children.is_empty() && depth + 1u32 < MAX_PAGINATE_DEPTH {
                     let kids = std.mem.take(mut b.children)
                     b.children = extract_stacking_layers(
                         move kids, style_pool, extras,
-                        mut neg_layers, mut zero_pos_layers, mut pos_layers, depth + 1u32,
+                        mut neg_layers, mut float_layers, mut zero_pos_layers, mut pos_layers, depth + 1u32,
                     )
                 }
                 normal.push(move b)
@@ -5358,16 +5376,17 @@ priv fn push_stacking_context_tasks(
         return
     }
     let neg_layers: Vec<(i32, LayoutBox)> = []
+    let float_layers: Vec<LayoutBox> = []
     let zero_pos_layers: Vec<LayoutBox> = []
     let pos_layers: Vec<(i32, LayoutBox)> = []
     let normal_flow = extract_stacking_layers(
         move children, style_pool, extras,
-        mut neg_layers, mut zero_pos_layers, mut pos_layers, 0u32,
+        mut neg_layers, mut float_layers, mut zero_pos_layers, mut pos_layers, 0u32,
     )
     let has_neg = !neg_layers.is_empty()
-    let has_upper = !zero_pos_layers.is_empty() || !pos_layers.is_empty()
+    let has_upper = !float_layers.is_empty() || !zero_pos_layers.is_empty() || !pos_layers.is_empty()
     // Push in reverse CSS 2.1 Appendix E order onto LIFO stack:
-    // 1. z > 0 -> 2. z == 0 positioned (tree order) -> 3. normal flow -> 4. z < 0
+    // 1. z > 0 -> 2. z == 0 positioned (tree order) -> 3. floats -> 4. normal flow -> 5. z < 0
     push_z_pairs_sorted_tasks(mut stack, move pos_layers, depth)
     if !zero_pos_layers.is_empty() {
         let zn = zero_pos_layers.len()
@@ -5381,6 +5400,9 @@ priv fn push_stacking_context_tasks(
                 stack.push(PaintTask.Enter { box: move zb, depth })
             }
         }
+    }
+    if !float_layers.is_empty() {
+        push_children_reverse_tasks(mut stack, move float_layers, depth)
     }
     if has_upper {
         stack.push(PaintTask.FlushCollapsed)
