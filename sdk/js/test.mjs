@@ -2417,6 +2417,47 @@ async function main() {
     }
   });
 
+  await test('GH #10: headerTemplate / footerTemplate on every page with pageNumber, totalPages & title', async () => {
+    const engine = await createEngine();
+    try {
+      const html =
+        '<title>Ledger</title>' +
+        '<p style="break-after:page">one</p><p style="break-after:page">two</p><p>three</p>';
+      const headerTemplate = '<div style="font-size:9pt">H <b class="title"></b></div>';
+      const footerTemplate =
+        '<div style="font-size:9pt">P<span class="pageNumber"></span> of <span class="totalPages"></span></div>';
+      const plain = engine.render(html, { compress: false });
+      const { pdf, pageCount } = engine.renderDetailed(html, {
+        compress: false,
+        headerTemplate,
+        footerTemplate,
+      });
+      assertValidPdf(pdf, 'templates');
+      assert.equal(pageCount, 3);
+      const text = latin1.decode(pdf);
+      assert.equal(text.split('Ledger) Tj').length - 1, 3, 'the header is on all 3 pages');
+      for (const n of [1, 2, 3]) assert.ok(text.includes(`P${n} of 3`), `footer of page ${n}`);
+
+      // They belong to one call: the next render of the same engine carries none
+      assert.equal(sha256(engine.render(html, { compress: false })), sha256(plain));
+      // Omitted, null and empty all mean no template
+      assert.equal(
+        sha256(engine.render(html, { compress: false, headerTemplate: '', footerTemplate: null })),
+        sha256(plain)
+      );
+      assert.throws(() => engine.render(html, { headerTemplate: 5 }), TypeError);
+
+      // An image registered by name, and the async entry point, give the same bytes
+      engine.registerImage('logo.png', buildSyntheticRgbaPng(4, 4));
+      const o = { headerTemplate: '<img src="logo.png" style="width:20mm">', footerTemplate };
+      const sync = engine.render(html, o);
+      assert.equal((latin1.decode(sync).match(/\/Subtype \/Image/g) || []).length, 2, 'image + SMask, once');
+      assert.equal(sha256(await engine.renderAsync(html, o)), sha256(sync));
+    } finally {
+      engine.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 

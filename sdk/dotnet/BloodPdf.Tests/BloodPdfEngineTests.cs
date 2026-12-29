@@ -290,6 +290,23 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void HeaderAndFooterTemplatesPrintForOneRenderOnly()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html = "<p>Body</p>";
+        var plain = engine.Render(html);
+        var templated = engine.Render(html, new RenderOptions
+        {
+            HeaderTemplate = "<div style=\"font-size:9pt\">Header</div>",
+            FooterTemplate = "<div style=\"font-size:9pt\">Page <span class=\"pageNumber\"></span></div>",
+        });
+
+        AssertValidPdf17(templated);
+        Assert.True(templated.Length > plain.Length);
+        Assert.Equal(Sha256Hex(plain), Sha256Hex(engine.Render(html)));
+    }
+
+    [Fact]
     public void DisposedEngineThrowsObjectDisposedException()
     {
         var engine = new BloodPdfEngine();

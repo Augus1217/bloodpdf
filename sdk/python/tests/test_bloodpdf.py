@@ -177,6 +177,19 @@ class BloodPdfPythonTests(unittest.TestCase):
         self.assertValidPdf17(pdf)
         self.assertIn(b"/MediaBox [0 0 792 612]", pdf)
 
+    def test_header_and_footer_templates_print_for_one_render_only(self) -> None:
+        html = "<p>Body</p>"
+        with bloodpdf.Engine() as engine:
+            plain = engine.render(html)
+            templated = engine.render(
+                html,
+                header_template='<div style="font-size:9pt">Header</div>',
+                footer_template='<div style="font-size:9pt">Page <span class="pageNumber"></span></div>',
+            )
+            self.assertValidPdf17(templated)
+            self.assertGreater(len(templated), len(plain))
+            self.assertEqual(engine.render(html), plain)
+
     def test_native_cli_path_supports_windows_exe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)

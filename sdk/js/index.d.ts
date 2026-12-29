@@ -69,6 +69,14 @@ export interface RenderOptions {
   /** Compress PDF page content streams with FlateDecode (default: true). Set false for fastest rendering. */
   compress?: boolean;
   margin?: MarginOption;
+  /**
+   * HTML printed in the top margin of every page, with the meaning Puppeteer and Playwright give it.
+   * Elements with the class `pageNumber`, `totalPages` or `title` are filled in for each page.
+   * Text starts at 1px, as in Chrome, so set a `font-size`.
+   */
+  headerTemplate?: string;
+  /** HTML printed in the bottom margin of every page. See `headerTemplate`. */
+  footerTemplate?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
   maxMemoryBytes?: number;
   /** Optional per-render decoder hook for AVIF / lossy WebP data URIs. */

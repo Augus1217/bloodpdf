@@ -49,6 +49,7 @@ _REQUIRED_EXPORTS = (
     "bloodpdf_register_font",
     "bloodpdf_register_image",
     "bloodpdf_clear_images",
+    "bloodpdf_set_page_templates",
     "bloodpdf_render",
     "bloodpdf_output_len",
     "bloodpdf_copy_output",
@@ -506,8 +507,15 @@ class Engine:
         landscape: bool = False,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
+        header_template: str | None = None,
+        footer_template: str | None = None,
     ) -> RenderResult:
-        """Render an HTML document to deterministic PDF 1.7 bytes with page count, timing, and warnings."""
+        """Render an HTML document to deterministic PDF 1.7 bytes with page count, timing, and warnings.
+
+        ``header_template`` and ``footer_template`` are HTML printed in the top and bottom margin of
+        every page, with the meaning Puppeteer and Playwright give them: elements with the class
+        ``pageNumber``, ``totalPages`` or ``title`` are filled in for each page.
+        """
         if not isinstance(html, str):
             raise TypeError("html must be a str")
 
@@ -534,6 +542,7 @@ class Engine:
                 raise BloodPdfError("bloodpdf_create() failed for scoped render")
 
             html_ptr = html_len = css_ptr = css_len = 0
+            header_ptr = header_len = footer_ptr = footer_len = 0
             try:
                 if per_call_fonts and fonts is not None:
                     for f in fonts:
@@ -547,6 +556,17 @@ class Engine:
 
                 html_ptr, html_len = self._write_bytes(html_bytes)
                 css_ptr, css_len = self._write_bytes(css_bytes)
+
+                if header_template or footer_template:
+                    header_ptr, header_len = self._write_bytes((header_template or "").encode("utf-8"))
+                    footer_ptr, footer_len = self._write_bytes((footer_template or "").encode("utf-8"))
+                    rc = int(
+                        self._funcs["bloodpdf_set_page_templates"](
+                            self._store, handle, header_ptr, header_len, footer_ptr, footer_len
+                        )
+                    )
+                    if rc < 0:
+                        raise BloodPdfError(f"bloodpdf_set_page_templates failed ({rc})", code=rc)
 
                 rc = int(
                     self._funcs["bloodpdf_render"](
@@ -601,6 +621,8 @@ class Engine:
                     warnings=warnings,
                 )
             finally:
+                self._free_slice(footer_ptr, footer_len)
+                self._free_slice(header_ptr, header_len)
                 self._free_slice(css_ptr, css_len)
                 self._free_slice(html_ptr, html_len)
                 if per_call_fonts and handle != 0:
@@ -615,6 +637,8 @@ class Engine:
         landscape: bool = False,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
+        header_template: str | None = None,
+        footer_template: str | None = None,
     ) -> bytes:
         """Render an HTML document directly to deterministic PDF 1.7 bytes."""
         return self.render_detailed(
@@ -624,6 +648,8 @@ class Engine:
             landscape=landscape,
             margin=margin,
             fonts=fonts,
+            header_template=header_template,
+            footer_template=footer_template,
         ).pdf
 
 
@@ -647,6 +673,8 @@ def render_detailed(
     landscape: bool = False,
     margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
     fonts: Sequence[Mapping[str, Any]] | None = None,
+    header_template: str | None = None,
+    footer_template: str | None = None,
     wasm_path: str | os.PathLike[str] | None = None,
     wasm_bytes: bytes | bytearray | memoryview | None = None,
 ) -> RenderResult:
@@ -660,6 +688,8 @@ def render_detailed(
                 landscape=landscape,
                 margin=margin,
                 fonts=fonts,
+                header_template=header_template,
+                footer_template=footer_template,
             )
     return _get_default_engine().render_detailed(
         html,
@@ -668,6 +698,8 @@ def render_detailed(
         landscape=landscape,
         margin=margin,
         fonts=fonts,
+        header_template=header_template,
+        footer_template=footer_template,
     )
 
 
@@ -679,6 +711,8 @@ def render(
     landscape: bool = False,
     margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
     fonts: Sequence[Mapping[str, Any]] | None = None,
+    header_template: str | None = None,
+    footer_template: str | None = None,
     wasm_path: str | os.PathLike[str] | None = None,
     wasm_bytes: bytes | bytearray | memoryview | None = None,
 ) -> bytes:
@@ -690,6 +724,8 @@ def render(
         landscape=landscape,
         margin=margin,
         fonts=fonts,
+        header_template=header_template,
+        footer_template=footer_template,
         wasm_path=wasm_path,
         wasm_bytes=wasm_bytes,
     ).pdf

@@ -143,6 +143,8 @@ priv struct Paginator {
     overlay_spec_keys: Vec<(str, bool, bool, bool)>
     deferred_overlays: Vec<DeferredPageOverlay>
     deferred_annots: Vec<DeferredPageAnnot>
+    // Whether a header or footer template may hold links, which every page then keeps room for
+    template_links: bool
 }
 
 // ============================================================================
@@ -431,6 +433,7 @@ priv fn Paginator.new(
     let orig_y = first.content_y
     Paginator {
         sheet: sheet.clone()
+        template_links: options.templates_may_hold_links()
         options: options.clone()
         style_pool
         edge_pool
@@ -941,14 +944,14 @@ priv fn flush_ready_pages(
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             let empty_links: Vec<LinkAnnotation> = []
             if direct_sw {
-                let has_mb = !p.pages[pg_u].spec.margin_boxes.is_empty()
+                let has_mb = !p.pages[pg_u].spec.margin_boxes.is_empty() || p.options.has_page_templates()
                 let pg_u32 = pg_u.to_u32()
                 let has_links = for li in 0..p.raw_links.len() {
                     if p.raw_links[li].page_index == pg_u32 {
                         break true
                     }
                 } else {
-                    false
+                    p.template_links
                 }
                 if std.mem.take(mut p.sw) is .Some(sw) {
                     let (ov_id, an_id) = p.stream_enc.finish_into_sw(
@@ -995,7 +998,7 @@ priv fn flush_ready_pages(
                     p.pages[pg_u].spec.margin_boxes = []
                 }
             } else {
-                let cp = if !p.pages[pg_u].spec.margin_boxes.is_empty() {
+                let cp = if !p.pages[pg_u].spec.margin_boxes.is_empty() || p.options.has_page_templates() {
                     p.stream_enc.finish_page_open(pw, ph, move empty_links, p.stream_compress)
                 } else {
                     p.stream_enc.finish_page(pw, ph, move empty_links, p.stream_compress)
@@ -1200,6 +1203,18 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
     }
 }
 
+// Link rects attach to leaf-ish clickable boxes (TextLine, Inline, Image, Svg, or leaf Block)
+priv fn box_carries_link(b: LayoutBox, extra: LayoutExtra) -> bool {
+    !extra.link_href.is_empty()
+        && b.rect.w > 0.0
+        && b.rect.h > 0.0
+        && (b.kind == BoxKind.TextLine
+            || b.kind == BoxKind.Inline
+            || b.kind == BoxKind.Image
+            || b.kind == BoxKind.Svg
+            || b.children.is_empty())
+}
+
 priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index: u32, depth: u32) -> () {
     if depth >= MAX_PAGINATE_DEPTH {
         return
@@ -1222,20 +1237,12 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
                     y: b.rect.y
                 })
             }
-            if !p.extras[eidx].link_href.is_empty() && b.rect.w > 0.0 && b.rect.h > 0.0 {
-                // Attach link rects to leaf-ish clickable boxes (TextLine, Inline, Image, Svg, or leaf Block)
-                let is_link_carrier = b.kind == BoxKind.TextLine
-                    || b.kind == BoxKind.Inline
-                    || b.kind == BoxKind.Image
-                    || b.kind == BoxKind.Svg
-                    || b.children.is_empty()
-                if is_link_carrier {
-                    p.raw_links.push(RawLink {
-                        page_index
-                        rect: b.rect
-                        href: p.extras[eidx].link_href.clone()
-                    })
-                }
+            if box_carries_link(b, p.extras[eidx]) {
+                p.raw_links.push(RawLink {
+                    page_index
+                    rect: b.rect
+                    href: p.extras[eidx].link_href.clone()
+                })
             }
         }
     }
@@ -5065,6 +5072,7 @@ priv fn paginate_into_builders_impl(
     fonts: FontRegistry,
     images: [DecodedImage],
     enable_streaming: bool,
+    overlay_needs_writer: bool,
 ) -> BuiltPagination {
     let root_dir = if root_box.style_id.to_u64() < style_pool.styles.len() {
         style_pool.styles[root_box.style_id.to_u64()].direction
@@ -5083,7 +5091,8 @@ priv fn paginate_into_builders_impl(
     if enable_streaming {
         p.stream_active = true
         p.stream_compress = options.compress
-        p.stream_fixed_needs_writer = box_tree_needs_writer_objects(fixed_boxes, p.style_pool, p.extras.view_of(), 0u32)
+        p.stream_fixed_needs_writer = overlay_needs_writer
+            || box_tree_needs_writer_objects(fixed_boxes, p.style_pool, p.extras.view_of(), 0u32)
         // Defer live flushing only if root has direct position:absolute children (which attach to page 0)
         for ci in 0..root_box.children.len() {
             if p.style_pool.styles[root_box.children[ci].style_id.to_u64()].position == Position.Absolute {
@@ -5322,6 +5331,7 @@ pub fn paginate_document_with_images(
         fonts,
         images,
         false,
+        false,
     )
     let total_pages = built.pages.len().to_u32()
 
@@ -5373,6 +5383,7 @@ pub fn paginate_document_compressed(
     doc_title: str,
     mut fonts: FontRegistry,
     images: [DecodedImage],
+    mut templates: PageTemplates,
 ) -> CompressedPaginationOutput {
     let built = paginate_into_builders_impl(
         move root_box,
@@ -5386,6 +5397,7 @@ pub fn paginate_document_compressed(
         fonts,
         images,
         true,
+        options.templates_need_writer_objects(),
     )
     // All body LayoutBoxes have already been painted, Flate-compressed, and freed!
     // Drop layout pools immediately before encoding any tiny @page margin-box overlays.
@@ -5395,6 +5407,7 @@ pub fn paginate_document_compressed(
     built.extras = []
 
     let total_pages = built.pages.len().to_u32()
+    let image_base = highest_image_id(images)
     let out_pages: Vec<CompressedPage> = Vec.with_capacity<CompressedPage>(built.pages.len())
     let running_strings: Vec<(str, str)> = []
     let pg_u: u64 = 0
@@ -5422,7 +5435,7 @@ pub fn paginate_document_compressed(
             }
         }
         cp.links = move links
-        if !pb.spec.margin_boxes.is_empty() {
+        if !pb.spec.margin_boxes.is_empty() || options.has_page_templates() {
             built.stream_cmds.truncate(0u64)
             paint_margin_boxes(
                 mut built.stream_cmds,
@@ -5439,6 +5452,13 @@ pub fn paginate_document_compressed(
                 pb.string_last.view_of(),
                 mut fonts,
             )
+            let template_links: Vec<RawLink> = []
+            templates.paint(
+                pb.spec, page_num, total_pages, image_base, mut fonts, mut built.stream_cmds, mut template_links,
+            )
+            for tl in move template_links {
+                cp.links.push(LinkAnnotation { rect: tl.rect, target: LinkTarget.Uri { url: tl.href } })
+            }
             if cp.has_preencoded {
                 built.stream_enc.append_overlay_and_close(mut cp, mut built.stream_cmds, fonts)
             } else {
@@ -6043,6 +6063,8 @@ pub fn StreamingPaginatorSession.step_overlays(
     mut fonts: FontRegistry,
     doc_title: str,
     batch_limit: u64,
+    mut templates: PageTemplates,
+    image_base: u32,
 ) -> bool {
     let total_ov = sess.p.deferred_overlays.len()
     if sess.overlay_cursor >= total_ov {
@@ -6069,6 +6091,15 @@ pub fn StreamingPaginatorSession.step_overlays(
                 ov.string_first.view_of(),
                 ov.string_last.view_of(),
                 mut fonts,
+            )
+            templates.paint(
+                sess.p.overlay_specs[ov.spec_idx.to_u64()],
+                ov.page_num,
+                total_pages,
+                image_base,
+                mut fonts,
+                mut sess.p.stream_cmds,
+                mut sess.p.raw_links,
             )
             let ov_bytes = sess.p.stream_enc.encode_overlay_stream(
                 ov.width,

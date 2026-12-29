@@ -29,6 +29,7 @@ public sealed class BloodPdfEngine : IDisposable
     private readonly Function _registerFont;
     private readonly Function _registerImage;
     private readonly Func<long, int> _clearImages;
+    private readonly Function _setPageTemplates;
     private readonly Function _render;
     private readonly Func<long, int> _outputLen;
     private readonly Func<long, int, int, int> _copyOutput;
@@ -115,6 +116,7 @@ public sealed class BloodPdfEngine : IDisposable
             _registerFont = RequireFunction("bloodpdf_register_font");
             _registerImage = RequireFunction("bloodpdf_register_image");
             _clearImages = RequireFunc<long, int>("bloodpdf_clear_images");
+            _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
             _render = RequireFunction("bloodpdf_render");
             _outputLen = RequireFunc<long, int>("bloodpdf_output_len");
             _copyOutput = RequireFunc<long, int, int, int>("bloodpdf_copy_output");
@@ -315,6 +317,8 @@ public sealed class BloodPdfEngine : IDisposable
         var cssBytes = string.IsNullOrEmpty(options?.Css)
             ? Array.Empty<byte>()
             : Encoding.UTF8.GetBytes(options!.Css!);
+        var headerBytes = Encoding.UTF8.GetBytes(options?.HeaderTemplate ?? string.Empty);
+        var footerBytes = Encoding.UTF8.GetBytes(options?.FooterTemplate ?? string.Empty);
 
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
@@ -327,8 +331,18 @@ public sealed class BloodPdfEngine : IDisposable
 
             var htmlSlice = WriteBytes(htmlBytes);
             var cssSlice = WriteBytes(cssBytes);
+            var headerSlice = WriteBytes(headerBytes);
+            var footerSlice = WriteBytes(footerBytes);
             try
             {
+                if (headerBytes.Length > 0 || footerBytes.Length > 0)
+                {
+                    var set = Convert.ToInt32(_setPageTemplates.Invoke(
+                        _handle, headerSlice.Ptr, headerSlice.Len, footerSlice.Ptr, footerSlice.Len));
+                    if (set < 0)
+                        throw new BloodPdfException($"bloodpdf_set_page_templates failed ({set})", set);
+                }
+
                 var rc = Convert.ToInt32(_render.Invoke(
                     _handle,
                     htmlSlice.Ptr,
@@ -394,6 +408,8 @@ public sealed class BloodPdfEngine : IDisposable
             }
             finally
             {
+                FreeSlice(footerSlice);
+                FreeSlice(headerSlice);
                 FreeSlice(cssSlice);
                 FreeSlice(htmlSlice);
             }

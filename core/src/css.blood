@@ -183,23 +183,79 @@ priv fn css_split_ws_tokens(s: str) -> Vec<str> {
     res
 }
 
+// The one reader of decimal numbers, for CSS, HTML attributes and SVG alike: an optional sign,
+// digits with at most one point, and an optional exponent.
+//
+// Up to 18 significant digits are gathered as one integer, then scaled once by a power of ten.
+// That is exact for a number of 15 digits or fewer with an exponent within 22, which covers what
+// documents carry, and within a few units in the last place beyond. std.num.parse_f64 rounds
+// every number correctly, through arbitrary-precision arithmetic that weighs more than 10 KB
+// in the Wasm module.
 priv fn css_parse_f64(s: str) -> Option<f64> {
     let t = s.trim()
-    if t.is_empty() {
+    let n = t.len()
+    let i: u64 = 0
+    let neg = n > 0u64 && t.byte(0u64) == '-'
+    if neg || (n > 0u64 && t.byte(0u64) == '+') {
+        i = 1u64
+    }
+    let mantissa: u64 = 0
+    let exp: i64 = 0
+    let any_digit = false
+    let after_point = false
+    while i < n {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            any_digit = true
+            if mantissa < 100000000000000000u64 {
+                mantissa = mantissa * 10u64 + (b - '0').to_u64()
+                if after_point { exp -= 1i64 }
+            } else if !after_point {
+                exp += 1i64
+            }
+        } else if b == '.' && !after_point {
+            after_point = true
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if !any_digit {
         return .None
     }
-    let clean = if t.starts_with("+") { css_slice(t, 1, t.len()) } else { t }
-    let v = try {
-        std.num.parse_f64(clean)?
-    } catch {
-        std.Malformed { .. } => {
+    if i < n && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        i += 1u64
+        let exp_neg = i < n && t.byte(i) == '-'
+        if exp_neg || (i < n && t.byte(i) == '+') {
+            i += 1u64
+        }
+        let digits_at = i
+        let e: i64 = 0
+        while i < n && t.byte(i) >= '0' && t.byte(i) <= '9' {
+            if e < 10000i64 { e = e * 10i64 + (t.byte(i) - '0').to_i64() }
+            i += 1u64
+        }
+        if i == digits_at {
+            return .None
+        }
+        exp += if exp_neg { -e } else { e }
+    }
+    if i < n {
+        return .None
+    }
+    let v = mantissa.to_f64()
+    if mantissa > 0u64 && exp != 0i64 {
+        // Powers of ten are exact up to 10^22. Past 10^400 every result is 0 or infinite.
+        let scale: f64 = 1.0
+        for _ in 0i64..std.num.min(if exp < 0i64 { -exp } else { exp }, 400i64) {
+            scale = scale * 10.0
+        }
+        v = if exp < 0i64 { v / scale } else { v * scale }
+        if std.f64.is_infinite(v) {
             return .None
         }
     }
-    if std.f64.is_nan(v) || std.f64.is_infinite(v) {
-        return .None
-    }
-    .Some(v)
+    .Some(if neg { -v } else { v })
 }
 
 priv fn css_parse_i32(s: str) -> Option<i32> {

@@ -741,8 +741,7 @@ priv fn parse_attr_f64_opt(dom: DomTree, node_id: u32, name: str) -> Option<f64>
     if trimmed.is_empty() {
         return .None
     }
-    let v = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return .None }
-    .Some(v)
+    css_parse_f64(trimmed)
 }
 
 priv fn is_turkic_lang(lang: str) -> bool {
@@ -1016,16 +1015,15 @@ priv fn parse_attr_length_pt(dom: DomTree, node_id: u32, name: str) -> Option<f6
     }
     if trimmed.ends_with("px") {
         let num_s = trimmed[0..(trimmed.len() - 2u64)].trim()
-        let v = try { std.num.parse_f64(num_s)? } catch { std.Malformed { .. } => return .None }
+        let .Some(v) = css_parse_f64(num_s) else { return .None }
         return .Some(v * 0.75)
     }
     if trimmed.ends_with("pt") {
         let num_s = trimmed[0..(trimmed.len() - 2u64)].trim()
-        let v = try { std.num.parse_f64(num_s)? } catch { std.Malformed { .. } => return .None }
-        return .Some(v)
+        return css_parse_f64(num_s)
     }
     // Plain numeric HTML width/height attribute is in CSS px (1px = 0.75pt)
-    let v = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return .None }
+    let .Some(v) = css_parse_f64(trimmed) else { return .None }
     .Some(v * 0.75)
 }
 
@@ -8777,7 +8775,7 @@ priv fn parse_attr_pct_opt(dom: DomTree, node_id: u32, name: str) -> Option<f64>
         return .None
     }
     let num_s = trimmed[0..(trimmed.len() - 1u64)].trim()
-    let v = try { std.num.parse_f64(num_s)? } catch { std.Malformed { .. } => return .None }
+    let .Some(v) = css_parse_f64(num_s) else { return .None }
     if v > 0.0 { .Some(v) } else { .None }
 }
 
@@ -10437,6 +10435,42 @@ priv fn layout_element(
 // Public Layout Entrypoints
 // ============================================================================
 
+priv fn new_layout_state(
+    move dom: DomTree,
+    move styled: StyledTree,
+    move ext_images: ImageCache,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> LayoutState {
+    LayoutState {
+        dom
+        styled
+        edges: EdgePool.new()
+        runs: TextRunPool.new()
+        extras: []
+        viewport_w
+        viewport_h
+        named_page_dims: []
+        images: []
+        image_cache: Map.new<str, u32>()
+        ext_images
+        fixed_boxes: []
+        pending_abs: []
+        counters: []
+        counter_depth: 0u32
+        layout_depth: 0u32
+        warnings: []
+        lazy_tables_enabled: false
+        allow_lazy_table_here: false
+        lazy_sections: []
+        sid_font_cache: []
+        edge_mru_a: BoxEdges.zero()
+        edge_mru_a_id: 0xFFFF_FFFFu32
+        edge_mru_b: BoxEdges.zero()
+        edge_mru_b_id: 0xFFFF_FFFFu32
+    }
+}
+
 priv fn layout_document_impl(
     move dom: DomTree,
     move styled: StyledTree,
@@ -10457,33 +10491,12 @@ priv fn layout_document_impl(
             break
         }
     }
-    let state = LayoutState {
-        dom
-        styled
-        edges: EdgePool.new()
-        runs: move runs
-        extras: []
-        viewport_w
-        viewport_h
-        named_page_dims
-        images: []
-        image_cache: Map.new<str, u32>()
-        ext_images: std.mem.replace(mut ext_images, ImageCache.new())
-        fixed_boxes: []
-        pending_abs: []
-        counters: []
-        counter_depth: 0u32
-        layout_depth: 0u32
-        warnings: []
-        lazy_tables_enabled: enable_lazy_tables
-        allow_lazy_table_here: false
-        lazy_sections: []
-        sid_font_cache: []
-        edge_mru_a: BoxEdges.zero()
-        edge_mru_a_id: 0xFFFF_FFFFu32
-        edge_mru_b: BoxEdges.zero()
-        edge_mru_b_id: 0xFFFF_FFFFu32
-    }
+    let state = new_layout_state(
+        move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
+    )
+    state.runs = move runs
+    state.named_page_dims = move named_page_dims
+    state.lazy_tables_enabled = enable_lazy_tables
 
     let root_box = layout_block_box_inner(
         mut state,

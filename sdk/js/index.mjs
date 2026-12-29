@@ -429,6 +429,14 @@ function normalizeDecodedImageToDataUri(decoded) {
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
 
+/** The header or footer template of a render call, or '' when it names none. */
+function templateOption(options, name) {
+  const value = options[name];
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new TypeError(`${name} must be a string of HTML`);
+  return value;
+}
+
 /**
  * Synchronous preprocessing of `data:image/webp` / `data:image/avif` URIs via a sync `imageDecoder`.
  * @param {string} html
@@ -1014,6 +1022,8 @@ export class BloodPdfEngine {
    *   landscape?: boolean,
    *   compress?: boolean,
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
+   *   headerTemplate?: string,
+   *   footerTemplate?: string,
    * }} [options]
    * @returns {{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[] }}
    */
@@ -1031,6 +1041,14 @@ export class BloodPdfEngine {
     const activeDecoder =
       typeof options.imageDecoder === 'function' ? options.imageDecoder : this._imageDecoder;
     const preparedHtml = preprocessHtmlImagesSync(html, activeDecoder);
+    const headerTemplate = preprocessHtmlImagesSync(
+      templateOption(options, 'headerTemplate'),
+      activeDecoder
+    );
+    const footerTemplate = preprocessHtmlImagesSync(
+      templateOption(options, 'footerTemplate'),
+      activeDecoder
+    );
 
     this._checkMemoryLimit(limitBytes);
 
@@ -1050,6 +1068,8 @@ export class BloodPdfEngine {
     let handle = 0n;
     let htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
     let cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let headerSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let footerSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
 
     try {
@@ -1069,6 +1089,23 @@ export class BloodPdfEngine {
 
       htmlSlice = this._writeString(preparedHtml);
       cssSlice = this._writeString(extraCss);
+
+      if (headerTemplate || footerTemplate) {
+        headerSlice = this._writeString(headerTemplate);
+        footerSlice = this._writeString(footerTemplate);
+        const set = Number(
+          this._e.bloodpdf_set_page_templates(
+            handle,
+            headerSlice.ptr,
+            headerSlice.len,
+            footerSlice.ptr,
+            footerSlice.len
+          )
+        );
+        if (set < 0) {
+          throw new BloodPdfError(`bloodpdf_set_page_templates failed (${set})`, { code: set });
+        }
+      }
 
       const rc = Number(
         this._e.bloodpdf_render(
@@ -1151,6 +1188,8 @@ export class BloodPdfEngine {
       throw err;
     } finally {
       if (!trapped) {
+        this._freeSlice(footerSlice);
+        this._freeSlice(headerSlice);
         this._freeSlice(cssSlice);
         this._freeSlice(htmlSlice);
         if (perCallFonts && handle !== 0n) {
@@ -1184,7 +1223,12 @@ export class BloodPdfEngine {
     const activeDecoder =
       typeof options.imageDecoder === 'function' ? options.imageDecoder : this._imageDecoder;
     const preparedHtml = await preprocessHtmlImagesAsync(html, activeDecoder);
-    return this.renderDetailed(preparedHtml, { ...options, imageDecoder: null });
+    const templates = {};
+    for (const name of ['headerTemplate', 'footerTemplate']) {
+      const template = templateOption(options, name);
+      if (template) templates[name] = await preprocessHtmlImagesAsync(template, activeDecoder);
+    }
+    return this.renderDetailed(preparedHtml, { ...options, ...templates, imageDecoder: null });
   }
 
   /**
@@ -1261,6 +1305,7 @@ export async function createEngine(wasmSourceOrOptions, options = {}) {
     'bloodpdf_reset',
     'bloodpdf_clear_fonts',
     'bloodpdf_register_font',
+    'bloodpdf_set_page_templates',
     'bloodpdf_render',
     'bloodpdf_output_len',
     'bloodpdf_copy_output',

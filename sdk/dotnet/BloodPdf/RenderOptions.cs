@@ -24,4 +24,16 @@ public sealed class RenderOptions
     /// Optional page margin override (defaults to CSS <c>@page</c> rules or built-in engine margins when <see langword="null"/>).
     /// </summary>
     public PageMargin? Margin { get; set; }
+
+    /// <summary>
+    /// Optional HTML printed in the top margin of every page, with the meaning Puppeteer and Playwright give it.
+    /// Elements with the class <c>pageNumber</c>, <c>totalPages</c> or <c>title</c> are filled in for each page.
+    /// Text starts at 1px, as in Chrome, so set a <c>font-size</c>.
+    /// </summary>
+    public string? HeaderTemplate { get; set; }
+
+    /// <summary>
+    /// Optional HTML printed in the bottom margin of every page. See <see cref="HeaderTemplate"/>.
+    /// </summary>
+    public string? FooterTemplate { get; set; }
 }

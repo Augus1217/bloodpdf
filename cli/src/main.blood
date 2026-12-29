@@ -14,6 +14,8 @@ priv struct CliOptions {
     output_path: Option<str>
     use_stdin: bool
     css_paths: Vec<str>
+    header_path: Option<str>
+    footer_path: Option<str>
     font_specs: Vec<FontSpec>
     page_width: f64
     page_height: f64
@@ -34,6 +36,8 @@ priv fn CliOptions.default() -> CliOptions {
         output_path: .None
         use_stdin: false
         css_paths: []
+        header_path: .None
+        footer_path: .None
         font_specs: []
         page_width: bloodpdf.PAGE_A4_WIDTH
         page_height: bloodpdf.PAGE_A4_HEIGHT
@@ -109,6 +113,24 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             css_buf.into_str_lossy()
         }
 
+        // Read the optional header and footer templates
+        let templates: Vec<str> = []
+        for template_path in [opts.header_path, opts.footer_path] {
+            let .Some(template_file) = template_path else {
+                templates.push("")
+                continue
+            }
+            let template_bytes = try {
+                std.sys.Fs.read(template_file)?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("bloodpdf: error: failed to read template '$path'")
+                    return 1
+                }
+            }
+            templates.push(std.text.from_utf8_lossy(template_bytes))
+        }
+
         // Load custom TTF fonts (moving byte buffers with zero redundant copies)
         let fonts: Vec<bloodpdf.FontInput> = []
         for fs in opts.font_specs {
@@ -138,6 +160,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         render_opts.page_height = opts.page_height
         render_opts.landscape = opts.landscape
         render_opts.compress = opts.compress
+        render_opts.header_template = templates[0].clone()
+        render_opts.footer_template = templates[1].clone()
         render_opts.extra_css = move extra_css
         render_opts.fonts = move fonts
         if opts.margin_top is .Some(v) { render_opts.margin_top = v }
@@ -362,6 +386,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  -o, --output <file.pdf>     Output PDF path (use '-' for stdout)\n")
     text.push("  --stdin                     Read HTML input from stdin\n")
     text.push("  --css <file.css>            Additional CSS stylesheet (repeatable)\n")
+    text.push("  --header-template <f.html>  HTML printed in the top margin of every page\n")
+    text.push("  --footer-template <f.html>  HTML printed in the bottom margin of every page\n")
     text.push("  --font <[Family=]file.ttf>  Embed custom TrueType font for UTF-8 (repeatable)\n")
     text.push("  --page-size <size>          Page size: A4 (default), Letter, Legal, A3, A5\n")
     text.push("  --landscape                 Use landscape page orientation\n")
@@ -416,6 +442,22 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             i += 2
         } else if a.starts_with("--css=") {
             opts.css_paths.push(a[6..a.len()].clone())
+            i += 1
+        } else if a == "--header-template" || a == "--footer-template" {
+            if i + 1 >= args.len() {
+                return .Err("$a requires an .html file path")
+            }
+            if a == "--header-template" {
+                opts.header_path = .Some(args[i + 1].clone())
+            } else {
+                opts.footer_path = .Some(args[i + 1].clone())
+            }
+            i += 2
+        } else if a.starts_with("--header-template=") {
+            opts.header_path = .Some(a[18..a.len()].clone())
+            i += 1
+        } else if a.starts_with("--footer-template=") {
+            opts.footer_path = .Some(a[18..a.len()].clone())
             i += 1
         } else if a == "--font" {
             if i + 1 >= args.len() {
