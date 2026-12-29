@@ -206,6 +206,9 @@ Empty tokens and empty rows take up no space. Self-closing MathML elements
 work inside `math`, so `<msup><mrow/><mn>2</mn></msup>` places an isolated
 superscript on an empty base.
 
+The outer `math` element honors `hidden` and CSS width and height constraints.
+The formula shrinks to fit a smaller box and stays centered in a larger one.
+
 Each formula uses the outer element's font and color. Spacing and script sizes
 are approximate. Child styles, matrices, stretchy delimiters, TeX input and
 semantic PDF math tags are outside this subset. Unsupported elements, invalid
