@@ -1613,3 +1613,217 @@ test "paginate keeps nested decorations separate and skips out-of-flow and atomi
     assert colors[0] == Color.rgb(255, 0, 0)
     assert colors[1] == Color.rgb(0, 0, 255)
 }
+
+test "gh39 break-before and break-after page on tbody split pages and repeat thead" {
+    // 1. Exact Issue #39 repro: break-before: page on second <tbody>
+    let p1 = pt_run_paginate(
+        "<table><tbody><tr><td>A</td></tr></tbody><tbody style=\"break-before: page\"><tr><td>B</td></tr></tbody></table>",
+        RenderOptions.default(),
+    )
+    assert p1.pages.len() == 2u64
+    assert pt_page_contains_text(p1.pages[0], "A")
+    assert !pt_page_contains_text(p1.pages[0], "B")
+    assert !pt_page_contains_text(p1.pages[1], "A")
+    assert pt_page_contains_text(p1.pages[1], "B")
+
+    // 2. With <thead>: repeated header appears on page 2 alongside B
+    let p2 = pt_run_paginate(
+        "<table><thead><tr><th>HDR-39</th></tr></thead><tbody><tr><td>A</td></tr></tbody><tbody style=\"break-before: page\"><tr><td>B</td></tr></tbody></table>",
+        RenderOptions.default(),
+    )
+    assert p2.pages.len() == 2u64
+    assert pt_page_contains_text(p2.pages[0], "HDR-39")
+    assert pt_page_contains_text(p2.pages[0], "A")
+    assert pt_page_contains_text(p2.pages[1], "HDR-39")
+    assert pt_page_contains_text(p2.pages[1], "B")
+
+    // 3. break-after: page on first <tbody> followed by second <tbody>
+    let p3 = pt_run_paginate(
+        "<table><thead><tr><th>HDR-AFTER</th></tr></thead><tbody style=\"break-after: page\"><tr><td>FIRST</td></tr></tbody><tbody><tr><td>SECOND</td></tr></tbody></table>",
+        RenderOptions.default(),
+    )
+    assert p3.pages.len() == 2u64
+    assert pt_page_contains_text(p3.pages[0], "HDR-AFTER")
+    assert pt_page_contains_text(p3.pages[0], "FIRST")
+    assert !pt_page_contains_text(p3.pages[0], "SECOND")
+    assert pt_page_contains_text(p3.pages[1], "HDR-AFTER")
+    assert pt_page_contains_text(p3.pages[1], "SECOND")
+
+    // 4. Adjacent break-after: page + break-before: page collapses to 1 break (2 pages, no empty page)
+    let p4 = pt_run_paginate(
+        "<table><tbody style=\"break-after: page\"><tr><td>A</td></tr></tbody><tbody style=\"break-before: page\"><tr><td>B</td></tr></tbody></table>",
+        RenderOptions.default(),
+    )
+    assert p4.pages.len() == 2u64
+    assert pt_page_contains_text(p4.pages[0], "A")
+    assert pt_page_contains_text(p4.pages[1], "B")
+
+    // 5. break-before: page on first <tbody> after preceding content, and break-after: page on last <tbody> before trailing content
+    let p5 = pt_run_paginate(
+        "<p>INTRO</p><table><tbody style=\"break-before: page; break-after: page\"><tr><td>MIDDLE</td></tr></tbody></table><p>OUTRO</p>",
+        RenderOptions.default(),
+    )
+    assert p5.pages.len() == 3u64
+    assert pt_page_contains_text(p5.pages[0], "INTRO")
+    assert pt_page_contains_text(p5.pages[1], "MIDDLE")
+    assert pt_page_contains_text(p5.pages[2], "OUTRO")
+}
+
+test "gh52 80-row table inside display table wrapper splits across 2 pages with zero lost rows" {
+    // 1. Exact Issue #52 repro
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><body><h1>Before</h1><figure style=\"display: table\"><table>")
+    for i in 1..81u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</table></figure><h1>After</h1></body></html>")
+    let hv = std.bytes.Bytes.into_vec(move b)
+    let html = std.bytes.to_str(hv.view_of())?
+
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "Before")
+    assert pt_page_contains_text(out.pages[0], "Row 1")
+    assert pt_page_contains_text(out.pages[1], "Row 80")
+    assert pt_page_contains_text(out.pages[1], "After")
+
+    // Verify ALL 80 rows appear on pages 1..2 (zero lost rows!)
+    for i in 1..81u64 {
+        let label = "Row ${i}"
+        let found = false
+        for pi in 0..out.pages.len() {
+            for cmd in out.pages[pi].commands {
+                if cmd is DrawCommand.DrawText { run } {
+                    if run.text == label {
+                        found = true
+                        break
+                    }
+                }
+            }
+            if found { break }
+        }
+        assert found
+    }
+
+    // 2. Wrapped table WITH <thead> and figure chrome repeats <thead> cleanly on page 2
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("<!doctype html><html><body><h1>Before</h1><figure style=\"display: table; border: 1px solid #333; padding: 4px\"><table><thead><tr><th>COL-HDR</th></tr></thead><tbody>")
+    for i in 1..81u64 {
+        b2.push_str("<tr><td>Item-")
+        b2.push_u64(i)
+        b2.push_str("</td></tr>")
+    }
+    b2.push_str("</tbody></table></figure><h1>After</h1></body></html>")
+    let hv2 = std.bytes.Bytes.into_vec(move b2)
+    let html2 = std.bytes.to_str(hv2.view_of())?
+
+    let out2 = pt_run_paginate(html2, RenderOptions.default())
+    assert out2.pages.len() == 2u64
+    assert pt_page_contains_text(out2.pages[0], "Before")
+    assert pt_page_contains_text(out2.pages[0], "COL-HDR")
+    assert pt_page_contains_text(out2.pages[0], "Item-1")
+    assert pt_page_contains_text(out2.pages[1], "COL-HDR")
+    assert pt_page_contains_text(out2.pages[1], "Item-80")
+    assert pt_page_contains_text(out2.pages[1], "After")
+
+    // 3. Nested <table> inside a multi-column outer table cell splits via split_box_vertical without losing rows
+    let b3 = std.bytes.Bytes.new()
+    b3.push_str("<!doctype html><html><body><table><tr><td><table>")
+    for i in 1..61u64 {
+        b3.push_str("<tr><td>Nested-")
+        b3.push_u64(i)
+        b3.push_str("</td></tr>")
+    }
+    b3.push_str("</table></td><td>Side</td></tr></table></body></html>")
+    let hv3 = std.bytes.Bytes.into_vec(move b3)
+    let html3 = std.bytes.to_str(hv3.view_of())?
+    let out3 = pt_run_paginate(html3, RenderOptions.default())
+    assert out3.pages.len() == 2u64
+    assert pt_page_contains_text(out3.pages[0], "Nested-1")
+    assert pt_page_contains_text(out3.pages[1], "Nested-60")
+}
+
+test "gh41 absolute child of earlier td paints after later tr background and text" {
+    let html = """
+    <table style="width: 100%; margin-top: 40px">
+      <tr style="background: #9bf">
+        <td>x</td>
+        <td style="position: relative; width: 300px">
+          <div style="position: absolute; top: -10px; left: 0; width: 100px; height: 40px; border: 1px solid red; background: #fff">badge</div>
+        </td>
+      </tr>
+      <tr style="background: #fd9"><td>next</td><td>next</td></tr>
+    </table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+
+    let row2_bg_idx: i64 = -1
+    let last_next_idx: i64 = -1
+    let badge_bg_idx: i64 = -1
+    let badge_text_idx: i64 = -1
+    let badge_border_idx: i64 = -1
+    let cmds = out.pages[0].commands
+    for i in 0..cmds.len() {
+        let ii = i.to_i64()
+        match cmds[i] {
+            DrawCommand.FillRect { color, .. } => {
+                // #fd9 = rgb(255, 221, 153)
+                if color == Color.rgb(255, 221, 153) {
+                    row2_bg_idx = ii
+                }
+                // #fff = rgb(255, 255, 255)
+                if color == Color.rgb(255, 255, 255) {
+                    badge_bg_idx = ii
+                }
+                // red = rgb(255, 0, 0) border edge fill
+                if color == Color.rgb(255, 0, 0) {
+                    badge_border_idx = ii
+                }
+            }
+            DrawCommand.StrokeRect { color, .. } => {
+                if color == Color.rgb(255, 0, 0) {
+                    badge_border_idx = ii
+                }
+            }
+            DrawCommand.DrawLine { color, .. } => {
+                if color == Color.rgb(255, 0, 0) {
+                    badge_border_idx = ii
+                }
+            }
+            DrawCommand.DrawText { run } => {
+                if run.text.contains("next") {
+                    last_next_idx = ii
+                }
+                if run.text.contains("badge") {
+                    badge_text_idx = ii
+                }
+            }
+            _ => ()
+        }
+    }
+    assert row2_bg_idx >= 0
+    assert last_next_idx > row2_bg_idx
+    assert badge_bg_idx > last_next_idx
+    assert badge_text_idx > badge_bg_idx
+    assert badge_border_idx > last_next_idx
+
+    // Also verify stacking context isolation: z-index: 999 inside z-index: 1 still paints BEFORE z-index: 2
+    let html_sc = """
+    <div style="position: relative; z-index: 1"><div style="position: absolute; z-index: 999">TRAPPED</div></div>
+    <div style="position: relative; z-index: 2">TOP-Z2</div>
+    """
+    let out_sc = pt_run_paginate(html_sc, RenderOptions.default())
+    let trapped_idx: i64 = -1
+    let top_z2_idx: i64 = -1
+    for i in 0..out_sc.pages[0].commands.len() {
+        if out_sc.pages[0].commands[i] is DrawCommand.DrawText { run } {
+            if run.text.contains("TRAPPED") { trapped_idx = i.to_i64() }
+            if run.text.contains("TOP-Z2") { top_z2_idx = i.to_i64() }
+        }
+    }
+    assert trapped_idx >= 0
+    assert top_z2_idx > trapped_idx
+}

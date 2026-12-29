@@ -1340,7 +1340,151 @@ priv fn font_parse_gpos_marks(b: [u8], rec: TtfTableRecord, num_glyphs: u64) -> 
     (refs, mask)
 }
 
+// Decode WOFF 1.0 ("wOFF") container into a standard 4-byte-aligned TrueType SFNT byte buffer.
+priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
+    if b.len() < 44 {
+        fail PdfError { message: "WOFF data too short" }
+    }
+    let flavor = font_u32_be(b, 4)
+    if flavor == 0x4F54_544Fu32 { // "OTTO"
+        fail PdfError { message: "WOFF CFF/OpenType ('OTTO') fonts are not supported (TrueType outlines required)" }
+    }
+    if flavor == 0x7474_6366u32 { // "ttcf"
+        fail PdfError { message: "WOFF TrueType collections ('ttcf') are not supported" }
+    }
+    if flavor != 0x0001_0000u32 && flavor != 0x7472_7565u32 {
+        fail PdfError { message: "unsupported WOFF flavor (expected TrueType)" }
+    }
+    let woff_len = font_u32_be(b, 8).to_u64()
+    if woff_len != b.len() {
+        fail PdfError { message: "WOFF length does not match file size" }
+    }
+    let num_tables_u16 = font_u16_be(b, 12)
+    let num_tables = num_tables_u16.to_u64()
+    if num_tables == 0 || num_tables > 256 {
+        fail PdfError { message: "invalid WOFF table count" }
+    }
+    if font_u16_be(b, 14) != 0u16 {
+        fail PdfError { message: "invalid WOFF reserved field" }
+    }
+    let dir_end = 44 + num_tables * 20
+    if dir_end > b.len() {
+        fail PdfError { message: "truncated WOFF table directory" }
+    }
+    let max_sfnt: u64 = 67_108_864u64 // 64 MiB cap
+    let reported_sfnt = font_u32_be(b, 16).to_u64()
+    if reported_sfnt > max_sfnt {
+        fail PdfError { message: "WOFF totalSfntSize exceeds 64 MiB limit" }
+    }
+    let meta_off = font_u32_be(b, 24).to_u64()
+    let meta_len = font_u32_be(b, 28).to_u64()
+    let meta_orig = font_u32_be(b, 32).to_u64()
+    if meta_off == 0 {
+        if meta_len != 0 || meta_orig != 0 {
+            fail PdfError { message: "invalid WOFF metadata header" }
+        }
+    } else if meta_off < dir_end || meta_len == 0 || meta_off > b.len() || meta_len > b.len() - meta_off {
+        fail PdfError { message: "WOFF metadata block out of bounds" }
+    }
+    let priv_off = font_u32_be(b, 36).to_u64()
+    let priv_len = font_u32_be(b, 40).to_u64()
+    if priv_off == 0 {
+        if priv_len != 0 {
+            fail PdfError { message: "invalid WOFF private block header" }
+        }
+    } else if priv_off < dir_end || priv_len == 0 || priv_off > b.len() || priv_len > b.len() - priv_off {
+        fail PdfError { message: "WOFF private block out of bounds" }
+    }
+
+    let total_sfnt: u64 = 12 + num_tables * 16
+    let prev_tag: u32 = 0u32
+    for i in 0..num_tables {
+        let eoff = 44 + i * 20
+        let tag = font_u32_be(b, eoff)
+        if i > 0 && tag <= prev_tag {
+            fail PdfError { message: "WOFF table directory tags must be unique and sorted" }
+        }
+        prev_tag = tag
+        let off = font_u32_be(b, eoff + 4).to_u64()
+        let comp_len = font_u32_be(b, eoff + 8).to_u64()
+        let orig_len = font_u32_be(b, eoff + 12).to_u64()
+        if comp_len > orig_len {
+            fail PdfError { message: "invalid WOFF table: compLength exceeds origLength" }
+        }
+        if off < dir_end || (off & 3u64) != 0 || off > b.len() || comp_len > b.len() - off {
+            fail PdfError { message: "WOFF table offset/length invalid" }
+        }
+        let padded = (orig_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        if padded > max_sfnt || total_sfnt + padded > max_sfnt {
+            fail PdfError { message: "WOFF decompressed SFNT exceeds 64 MiB limit" }
+        }
+        total_sfnt += padded
+    }
+    if reported_sfnt != total_sfnt {
+        fail PdfError { message: "WOFF totalSfntSize mismatch" }
+    }
+
+    let max_p2: u16 = 1u16
+    let entry_sel: u16 = 0u16
+    while (max_p2 << 1) <= num_tables_u16 {
+        max_p2 = max_p2 << 1
+        entry_sel += 1u16
+    }
+    let search_range: u16 = max_p2 * 16u16
+    let range_shift: u16 = num_tables_u16 * 16u16 - search_range
+
+    let out = std.bytes.Bytes.with_capacity(total_sfnt)
+    out.push_u32_be(flavor)
+    out.push_u16_be(num_tables_u16)
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_sel)
+    out.push_u16_be(range_shift)
+
+    let cur_off: u64 = 12 + num_tables * 16
+    for i in 0..num_tables {
+        let eoff = 44 + i * 20
+        let tag = font_u32_be(b, eoff)
+        let orig_len = font_u32_be(b, eoff + 12)
+        let orig_csum = font_u32_be(b, eoff + 16)
+        out.push_u32_be(tag)
+        out.push_u32_be(orig_csum)
+        out.push_u32_be(cur_off.to_u32())
+        out.push_u32_be(orig_len)
+        cur_off += (orig_len.to_u64() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+
+    for i in 0..num_tables {
+        let eoff = 44 + i * 20
+        let off = font_u32_be(b, eoff + 4).to_u64()
+        let comp_len = font_u32_be(b, eoff + 8).to_u64()
+        let orig_len = font_u32_be(b, eoff + 12).to_u64()
+        let slice = b[off..off + comp_len]
+        if comp_len < orig_len {
+            let decomp = zlib_decompress_bounded(slice, orig_len)?
+            if decomp.len() != orig_len {
+                fail PdfError { message: "WOFF table decompressed size mismatch" }
+            }
+            out.push_bytes(decomp.view_of())
+        } else {
+            out.push_bytes(slice)
+        }
+        while (out.len() & 3u64) != 0 {
+            out.push_byte(0u8)
+        }
+    }
+
+    out.into_vec()
+}
+
 pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfError } {
+    if bytes.len() >= 4 {
+        let magic = font_u32_be(bytes.view_of(), 0)
+        if magic == 0x774F_4646u32 { // "wOFF"
+            bytes = decode_woff1_to_sfnt(bytes.view_of())?
+        } else if magic == 0x774F_4632u32 { // "wOF2"
+            fail PdfError { message: "WOFF2 font requires TTF/WOFF bytes (or a JS SDK fontDecoder hook)" }
+        }
+    }
     let b = bytes.view_of()
     if b.len() < 12 {
         fail PdfError { message: "TTF data too short" }
@@ -2682,6 +2826,9 @@ priv struct RegisteredTtf {
     ascii_subset_gid: Vec<u16>
     orig_to_subset: Vec<u16>
     ascii_kern: Vec<i16>
+    // Bounded direct-mapped cache for accented characters and ligatures.
+    // Store original glyph IDs, never document-specific subset IDs.
+    other_kern: Vec<(u32, i32)>
     word_cache_slots: Vec<u32> // 3 u32 per slot: [tag, (key_off<<8)|key_len, (glyph_off<<8)|glyph_len]
     word_cache_w1000: Vec<f32>
     word_cache_keys: Vec<u8>
@@ -2839,6 +2986,7 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     let new_to_orig: Vec<u16> = [0u16]
 
     let ascii_kern = if parsed.has_kern { Vec.filled<i16>(9025, -32768i16) } else { [] }
+    let other_kern = if parsed.has_kern { Vec.filled<(u32, i32)>(256, (0u32, 0i32)) } else { [] }
     reg.ttfs.push(RegisteredTtf {
         id
         family_lower: fam_lower
@@ -2861,6 +3009,7 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
         ascii_subset_gid: Vec.filled<u16>(128, 0u16)
         orig_to_subset: []
         ascii_kern
+        other_kern
         word_cache_slots: []
         word_cache_w1000: []
         word_cache_keys: []
@@ -5038,11 +5187,21 @@ pub fn FontRegistry.measure_text_mut(
     reg.measure_text(font_id, text, font_size, letter_spacing)
 }
 
+priv fn font_kern_slot(left: u16, right: u16) -> u64 {
+    (left.to_u64() * 97 + right.to_u64()) & 255u64
+}
+
 priv fn font_pair_kern_1000_ro(entry: RegisteredTtf, prev_ascii: u8, cur_ascii: u8, prev_gid: u16, cur_gid: u16) -> f64 {
     if prev_ascii != 0u8 && cur_ascii != 0u8 && !entry.ascii_kern.is_empty() {
         let kv = entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + (cur_ascii - 32u8).to_u64()]
         if kv != -32768i16 {
             return if kv != 0i16 { (kv.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() } else { 0.0 }
+        }
+    } else if !entry.other_kern.is_empty() {
+        let key = (prev_gid.to_u32() << 16) | cur_gid.to_u32()
+        let (stored, raw) = entry.other_kern[font_kern_slot(prev_gid, cur_gid)]
+        if stored == key && key != 0 {
+            return if raw == 0 { 0.0 } else { (raw.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() }
         }
     }
     ttf_kerning_1000(entry.ttf, prev_gid, cur_gid)
@@ -5062,7 +5221,16 @@ priv fn font_pair_kern_1000_mut(mut entry: RegisteredTtf, prev_ascii: u8, cur_as
         }
         return if eff_kv != 0i16 { (eff_kv.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() } else { 0.0 }
     }
-    ttf_kerning_1000(entry.ttf, prev_gid, cur_gid)
+    if entry.other_kern.is_empty() { return ttf_kerning_1000(entry.ttf, prev_gid, cur_gid) }
+    let slot = font_kern_slot(prev_gid, cur_gid)
+    let key = (prev_gid.to_u32() << 16) | cur_gid.to_u32()
+    let (stored, cached) = entry.other_kern[slot]
+    let raw = if stored == key && key != 0 { cached } else {
+        let value = ttf_kerning_raw(entry.ttf, prev_gid, cur_gid)
+        entry.other_kern[slot] = (key, value)
+        value
+    }
+    if raw == 0 { 0.0 } else { (raw.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() }
 }
 
 pub fn FontRegistry.measure_text(
