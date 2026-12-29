@@ -1186,7 +1186,8 @@ priv fn empty_box_sid(kind: BoxKind, style_id: u32) -> LayoutBox {
 }
 
 priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: u32, inherited_href: str) -> () {
-    let z = state.styled.pool.styles[b.style_id.to_u64()].z_index
+    let st_meta = state.styled.pool.styles[b.style_id.to_u64()]
+    let z = if st_meta.position != Position.Static { st_meta.z_index } else { Z_INDEX_AUTO }
     let nidx = node_id.to_u64()
     let has_attrs = nidx < state.dom.nodes.len()
         && state.dom.nodes[nidx].kind == NodeKind.Element
@@ -8053,6 +8054,8 @@ priv fn layout_flex_box_impl(
             let .Some(b) = std.mem.take(mut all_line_boxes[line_i][box_idx]) else { continue }
             let bm = box_margin(b, state.edges)
             let its = state.styled.pool.styles[it.style_id.to_u64()]
+            let its_pos = its.position
+            let its_z = its.z_index
             let m_start = it.margin_main_start + (if it.margin_main_start_auto { auto_margin_each } else { 0.0 })
             let m_end = it.margin_main_end + (if it.margin_main_end_auto { auto_margin_each } else { 0.0 })
             let eff_align = resolve_item_align(s_align_items, its.align_self)
@@ -8062,8 +8065,14 @@ priv fn layout_flex_box_impl(
             if is_row {
                 let mt_auto = its.margin_top.is_auto()
                 let mb_auto = its.margin_bottom.is_auto()
-                if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && its.height.is_auto() {
-                    stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, line_cross - bm.top - bm.bottom))
+                let h_auto = its.height.is_auto()
+                if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && h_auto {
+                    let target_h = std.f64.max(b.rect.h, line_cross - bm.top - bm.bottom)
+                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid) {
+                        b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h))
+                    } else {
+                        stretch_box_height(mut state, mut b, target_h)
+                    }
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
@@ -8082,6 +8091,10 @@ priv fn layout_flex_box_impl(
                 main_cursor = main_cursor + m_start + b.rect.h + m_end + main_gap + extra_gap
             }
             shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
+            if its_pos == Position.Static && its_z != Z_INDEX_AUTO {
+                let eidx = box_extra_ensure(mut b, mut state.extras)
+                state.extras[eidx].z_index = its_z
+            }
             apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, is_rtl)
             children_boxes.push(move b)
         }
@@ -8727,15 +8740,24 @@ priv fn layout_grid_box_impl(
             span_h = span_h + row_h[p.row + dr]
         }
         let eff_align = resolve_item_align(s_align_items, ps.align_self)
-        if eff_align == AlignItems.Stretch && ps.height.is_auto() {
-            stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, span_h - bm.top - bm.bottom))
+        let ps_h_auto = ps.height.is_auto()
+        let ps_j_self = ps.justify_self
+        let ps_pos = ps.position
+        let ps_z = ps.z_index
+        if eff_align == AlignItems.Stretch && ps_h_auto {
+            let target_h = std.f64.max(b.rect.h, span_h - bm.top - bm.bottom)
+            if target_h > b.rect.h + 0.01 && b.kind == BoxKind.Flex {
+                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, .Some(b.rect.w), .Some(target_h))
+            } else {
+                stretch_box_height(mut state, mut b, target_h)
+            }
         }
         let y_off = match eff_align {
             AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
             AlignItems.Center => (span_h - b.rect.h) * 0.5
             _ => bm.top
         }
-        let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        let eff_j = if ps_j_self != JustifyItems.Auto { ps_j_self } else { s_justify_items }
         let x_off = match eff_j {
             JustifyItems.End => std.f64.max(bm.left, span_w - b.rect.w - bm.right)
             JustifyItems.Center => std.f64.max(bm.left, (span_w - b.rect.w) * 0.5)
@@ -8744,6 +8766,10 @@ priv fn layout_grid_box_impl(
         let tx = (if s_is_rtl { col_x[p.col + p.col_span - 1u64] } else { col_x[p.col] }) + x_off
         let ty = row_y[p.row] + y_off
         shift_box_tree(mut state, mut b, tx - b.rect.x, ty - b.rect.y)
+        if ps_pos == Position.Static && ps_z != Z_INDEX_AUTO {
+            let eidx = box_extra_ensure(mut b, mut state.extras)
+            state.extras[eidx].z_index = ps_z
+        }
         apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
         children_boxes.push(move b)
     }
