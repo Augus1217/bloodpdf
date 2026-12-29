@@ -2036,3 +2036,170 @@ test "non-ASCII pair cache distinguishes colliding glyph keys across subset rese
     assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 258) == 0.0
     assert font_pair_kern_1000_ro(reg.ttfs[0], 0, 0, 1, 2) == -80.0
 }
+
+priv fn font_test_ttf_to_woff1(ttf: [u8]) -> (Vec<u8>, u64) {
+    let flavor = font_u32_be(ttf, 0)
+    let num_tables_u16 = font_u16_be(ttf, 4)
+    let num_tables = num_tables_u16.to_u64()
+    let tags: Vec<u32> = []
+    let csums: Vec<u32> = []
+    let orig_lens: Vec<u32> = []
+    let payloads: Vec<Vec<u8>> = []
+    let compressed_count: u64 = 0
+
+    let total_sfnt: u64 = 12 + num_tables * 16
+    for i in 0..num_tables {
+        let toff = 12 + i * 16
+        let tag = font_u32_be(ttf, toff)
+        let csum = font_u32_be(ttf, toff + 4)
+        let off = font_u32_be(ttf, toff + 8).to_u64()
+        let len = font_u32_be(ttf, toff + 12)
+        let len_u = len.to_u64()
+        let raw_slice = ttf[off..off + len_u]
+        let comp = zlib_compress(raw_slice)
+        let stored: Vec<u8> = if comp.len() < len_u {
+            compressed_count += 1
+            move comp
+        } else {
+            let v: Vec<u8> = Vec.with_capacity<u8>(len_u)
+            for k in 0..len_u { v.push(raw_slice[k]) }
+            move v
+        }
+        tags.push(tag)
+        csums.push(csum)
+        orig_lens.push(len)
+        payloads.push(move stored)
+        total_sfnt += (len_u + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+
+    let data_off: u64 = 44 + num_tables * 20
+    let offsets: Vec<u32> = []
+    let cur = data_off
+    for i in 0..num_tables {
+        offsets.push(cur.to_u32())
+        let cl = payloads[i].len()
+        cur += (cl + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+    let total_woff = cur
+
+    let out = std.bytes.Bytes.with_capacity(total_woff)
+    out.push_u32_be(0x774F_4646u32) // "wOFF"
+    out.push_u32_be(flavor)
+    out.push_u32_be(total_woff.to_u32())
+    out.push_u16_be(num_tables_u16)
+    out.push_u16_be(0u16) // reserved
+    out.push_u32_be(total_sfnt.to_u32())
+    out.push_u16_be(1u16) // majorVersion
+    out.push_u16_be(0u16) // minorVersion
+    out.push_u32_be(0u32); out.push_u32_be(0u32); out.push_u32_be(0u32) // meta
+    out.push_u32_be(0u32); out.push_u32_be(0u32) // priv
+
+    for i in 0..num_tables {
+        out.push_u32_be(tags[i])
+        out.push_u32_be(offsets[i])
+        out.push_u32_be(payloads[i].len().to_u32())
+        out.push_u32_be(orig_lens[i])
+        out.push_u32_be(csums[i])
+    }
+    for i in 0..num_tables {
+        out.push_bytes(payloads[i].view_of())
+        while (out.len() & 3u64) != 0 {
+            out.push_byte(0u8)
+        }
+    }
+    (out.into_vec(), compressed_count)
+}
+
+priv fn font_test_b64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < data.len() {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1 < data.len()
+        let has2 = i + 2 < data.len()
+        let b1 = if has1 { data[i + 1].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2].to_u32() } else { 0u32 }
+        let tri = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alpha.byte(((tri >> 18) & 63u32).to_u64()))
+        out.push_byte(alpha.byte(((tri >> 12) & 63u32).to_u64()))
+        out.push_byte(if has1 { alpha.byte(((tri >> 6) & 63u32).to_u64()) } else { '=' })
+        out.push_byte(if has2 { alpha.byte((tri & 63u32).to_u64()) } else { '=' })
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+test "issue 43 woff1 decoder register_ttf_owned @font-face and woff2 error" {
+    let ttf_raw = font_test_build_synthetic_ttf()
+    let (woff_bytes, comp_cnt) = font_test_ttf_to_woff1(ttf_raw.view_of())
+    assert woff_bytes.len() >= 44
+    assert comp_cnt > 0 // Verify zlib_decompress path is actually exercised
+
+    // 1. Register WOFF1 directly via register_ttf_owned and verify exact metric parity with TTF
+    let reg_ttf = FontRegistry.new()
+    let reg_woff = FontRegistry.new()
+    let fid_ttf = try {
+        reg_ttf.register_ttf_owned(FontInput {
+            family: "SynthParity", weight: 400, style: FontStyle.Normal, data: ttf_raw
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let fid_woff = try {
+        reg_woff.register_ttf_owned(FontInput {
+            family: "SynthParity", weight: 400, style: FontStyle.Normal, data: woff_bytes.clone()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    assert reg_ttf.measure_text(fid_ttf, "AV ğüşöç €₺✓", 14.0, 0.0) == reg_woff.measure_text(fid_woff, "AV ğüşöç €₺✓", 14.0, 0.0)
+    let _ = reg_woff.shape_run(fid_woff, "AV ğüşöç", 14.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let res = reg_woff.finalize_resources()
+    assert res.len() == 1 && !res[0].ttf_bytes.is_empty()
+
+    // 2. Full render_html_to_pdf with @font-face data:font/woff;base64,... and data:application/font-woff;base64,...
+    let woff_b64 = font_test_b64_encode(woff_bytes.view_of())
+    let html1 = """
+        <style>
+            @font-face {
+                font-family: "WoffDirect";
+                src: url("data:font/woff;base64,$woff_b64") format("woff");
+            }
+            @font-face {
+                font-family: "WoffAppFallback";
+                src: url("data:font/woff2;base64,d09GMg==") format("woff2"),
+                     url("data:application/font-woff;base64,$woff_b64") format("woff");
+            }
+        </style>
+        <p style="font-family: 'WoffDirect'">AV ğüşöç</p>
+        <p style="font-family: 'WoffAppFallback'">AV €₺✓</p>
+    """
+    let r1 = render_html_to_pdf_default(html1)
+    assert r1.warnings.is_empty()
+    assert r1.page_count == 1
+    let pdf_txt = std.text.from_utf8_lossy(r1.pdf_bytes.view_of())
+    assert pdf_txt.starts_with("%PDF-1.7")
+    assert pdf_txt.contains("/Subtype /Type0")
+
+    // 3. Raw WOFF2 ("wOF2") emits helpful PdfError message
+    let woff2_stub: Vec<u8> = [0x77u8, 0x4Fu8, 0x46u8, 0x32u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let woff2_err = try {
+        let _ = parse_truetype_owned(move woff2_stub)?
+        ""
+    } catch { PdfError { message } => message }
+    assert woff2_err.contains("WOFF2") && woff2_err.contains("fontDecoder")
+
+    // 4. WOFF1 with CFF 'OTTO' flavor is rejected cleanly
+    let woff_otto = woff_bytes.clone()
+    woff_otto[4] = 0x4Fu8; woff_otto[5] = 0x54u8; woff_otto[6] = 0x54u8; woff_otto[7] = 0x4Fu8
+    let otto_err = try {
+        let _ = parse_truetype_owned(move woff_otto)?
+        ""
+    } catch { PdfError { message } => message }
+    assert otto_err.contains("OTTO")
+
+    // 5. Truncated WOFF1 is rejected cleanly
+    let woff_trunc: Vec<u8> = [0x77u8, 0x4Fu8, 0x46u8, 0x46u8, 0u8, 1u8, 0u8, 0u8]
+    let trunc_err = try {
+        let _ = parse_truetype_owned(move woff_trunc)?
+        ""
+    } catch { PdfError { message } => message }
+    assert !trunc_err.is_empty()
+}
