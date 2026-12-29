@@ -19,6 +19,7 @@ namespace bloodpdf
 
 pub const BOX_FLAG_LAZY_TABLE: u8 = 1u8
 pub const BOX_FLAG_SVG_TEXT: u8 = 2u8
+pub const BOX_FLAG_EMPTY_CELL_HIDDEN: u8 = 4u8
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
@@ -373,6 +374,21 @@ pub fn shift_box_tree_pools_depth(
             if extras[eidx].content_rect_override is .Some(cr) {
                 extras[eidx].content_rect_override = .Some(Rect { x: cr.x + dx, y: cr.y + dy, w: cr.w, h: cr.h })
             }
+            if extras[eidx].table_grid_rect is .Some(gr) {
+                extras[eidx].table_grid_rect = .Some(Rect { x: gr.x + dx, y: gr.y + dy, w: gr.w, h: gr.h })
+            }
+            if dx != 0.0 && extras[eidx].collapsed_row_edges.is_some() {
+                if std.mem.take(mut extras[eidx].collapsed_row_edges) is .Some(cre) {
+                    for cx in mut cre.col_xs {
+                        cx = cx + dx
+                    }
+                    extras[eidx].collapsed_row_edges = .Some(move cre)
+                }
+            }
+            for bg_l in mut extras[eidx].table_part_bgs {
+                bg_l.rect = Rect { x: bg_l.rect.x + dx, y: bg_l.rect.y + dy, w: bg_l.rect.w, h: bg_l.rect.h }
+                bg_l.origin = Rect { x: bg_l.origin.x + dx, y: bg_l.origin.y + dy, w: bg_l.origin.w, h: bg_l.origin.h }
+            }
             if dy != 0.0 && extras[eidx].line_baseline_y >= 0.0 {
                 extras[eidx].line_baseline_y = extras[eidx].line_baseline_y + dy
             }
@@ -522,7 +538,7 @@ pub fn blink_leading_space(is_ttf: bool, line_h: f64, ascent: f64, descent: f64)
 }
 
 priv fn border_side_w(side: BorderSide) -> f64 {
-    if side.style == BorderStyle.None || side.width <= 0.0 {
+    if side.style == BorderStyle.None || side.style == BorderStyle.Hidden || side.width <= 0.0 {
         0.0
     } else {
         blink_clamp_line_width(side.width)
@@ -715,10 +731,145 @@ priv fn is_table_cell_node(dom: DomTree, node_id: u32, s: ComputedStyle) -> bool
 
 priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     match va {
-        VerticalAlign.Top => 0.0
+        VerticalAlign.Top | VerticalAlign.Baseline => 0.0
         VerticalAlign.Bottom => extra_h
         _ => extra_h * 0.5
     }
+}
+
+priv fn find_box_first_baseline(b: LayoutBox, runs: TextRunPool, styles: StylePool, depth: u32) -> Option<f64> {
+    if depth >= 16u32 {
+        return .None
+    }
+    if b.run_len > 0u16 {
+        let r0 = runs.get(b.run_start.to_u64())
+        return .Some(r0.y)
+    }
+    for i in 0..b.children.len() {
+        let ch = b.children[i]
+        let csid = ch.style_id.to_u64()
+        if csid < styles.styles.len() {
+            let pos = styles.styles[csid].position
+            if pos == Position.Absolute || pos == Position.Fixed {
+                continue
+            }
+        }
+        if find_box_first_baseline(ch, runs, styles, depth + 1u32) is .Some(by) {
+            return .Some(by)
+        }
+    }
+    .None
+}
+
+priv fn cell_natural_content_h(b: LayoutBox, runs: TextRunPool, edges: EdgePool, styles: StylePool, fonts: FontRegistry) -> f64 {
+    let ce = edges.edges[b.edges_id.to_u64()]
+    let top_in = ce.border.top + ce.padding.top
+    let bot_in = ce.border.bottom + ce.padding.bottom
+    if !b.children.is_empty() {
+        let max_end = b.rect.y + top_in
+        for i in 0..b.children.len() {
+            let ch = b.children[i]
+            let csid = ch.style_id.to_u64()
+            if csid < styles.styles.len() {
+                let pos = styles.styles[csid].position
+                if pos == Position.Absolute || pos == Position.Fixed {
+                    continue
+                }
+            }
+            let cm = edges.edges[ch.edges_id.to_u64()].margin
+            max_end = std.f64.max(max_end, ch.rect.y + ch.rect.h + std.f64.max(0.0, cm.bottom))
+        }
+        return (max_end - b.rect.y) + bot_in
+    }
+    if b.run_len > 0u16 {
+        let cs = styles.styles[b.style_id.to_u64()]
+        let r0 = runs.get(b.run_start.to_u64())
+        let rst = runs.get_run_style(r0.run_style_idx)
+        let lh = resolve_line_height_for_font(fonts, rst.font_id.to_u32(), cs)
+        return top_in + lh + bot_in
+    }
+    top_in + bot_in
+}
+
+priv fn shift_cell_inflow_contents_y(mut state: LayoutState, mut cell_box: LayoutBox, dy: f64) -> () {
+    if dy <= 0.001 {
+        return
+    }
+    let rs = cell_box.run_start.to_u64()
+    for ri in 0..cell_box.run_len.to_u64() {
+        state.runs.shift_run(rs + ri, 0.0, dy)
+    }
+    for ch in mut cell_box.children {
+        let csid = ch.style_id.to_u64()
+        let is_abs = csid < state.styled.pool.styles.len()
+            && (state.styled.pool.styles[csid].position == Position.Absolute
+                || state.styled.pool.styles[csid].position == Position.Fixed)
+        if !is_abs {
+            shift_box_tree(mut state, mut ch, 0.0, dy)
+        }
+    }
+}
+
+priv fn apply_row_baseline_alignment(
+    mut state: LayoutState,
+    fonts: FontRegistry,
+    tr: TableRowInfo,
+    mut cells: Vec<LayoutBox>,
+    cur_rh: f64,
+) -> f64 {
+    let nc = cells.len()
+    let has_base = for ci in 0..nc {
+        if ci < tr.cells.len() && tr.cells[ci].vertical_align == VerticalAlign.Baseline {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_base {
+        return cur_rh
+    }
+    let cell_asc: Vec<Option<f64>> = Vec.filled<Option<f64>>(nc, .None)
+    let cell_nat_h: Vec<f64> = Vec.filled<f64>(nc, 0.0)
+    let max_ascent = -1.0
+    let max_descent = 0.0
+    for ci in 0..nc {
+        if ci >= tr.cells.len() || tr.cells[ci].vertical_align != VerticalAlign.Baseline {
+            continue
+        }
+        let cb = cells[ci]
+        let nat_h = cell_natural_content_h(cb, state.runs, state.edges, state.styled.pool, fonts)
+        cell_nat_h[ci] = nat_h
+        if find_box_first_baseline(cb, state.runs, state.styled.pool, 0u32) is .Some(by) {
+            let asc = by - cb.rect.y
+            cell_asc[ci] = .Some(asc)
+            if asc > max_ascent {
+                max_ascent = asc
+            }
+            if tr.cells[ci].rowspan <= 1u16 {
+                let desc = std.f64.max(0.0, nat_h - asc)
+                if desc > max_descent {
+                    max_descent = desc
+                }
+            }
+        }
+    }
+    if max_ascent < 0.0 {
+        return cur_rh
+    }
+    let out_rh = std.f64.max(cur_rh, max_ascent + max_descent)
+    for ci in 0..nc {
+        if cell_asc[ci] is .Some(asc) {
+            let dy = max_ascent - asc
+            if dy > 0.01 {
+                shift_cell_inflow_contents_y(mut state, mut cells[ci], dy)
+                let needed_h = cell_nat_h[ci] + dy
+                if needed_h > cells[ci].rect.h {
+                    cells[ci].rect.h = needed_h
+                }
+            }
+        }
+    }
+    out_rh
 }
 
 priv fn expand_cell_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
@@ -12273,9 +12424,8 @@ priv fn layout_table_captions(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     caption_ids: [u32],
-    tbl_cap_side: CaptionSide,
     want_bottom: bool,
-    final_cw: f64,
+    table_outer_w: f64,
     avail_h: f64,
     href: str,
     mut cur_y: f64,
@@ -12284,14 +12434,319 @@ priv fn layout_table_captions(
     for ci in 0..caption_ids.len() {
         let cap_id = caption_ids[ci]
         let cap_sid = state.styled.node_style_id(cap_id)
-        let is_bot = state.styled.pool.styles[cap_sid.to_u64()].caption_side == CaptionSide.Bottom || tbl_cap_side == CaptionSide.Bottom
+        // TBL-16: caption-side is an inherited property, so check ONLY the caption's own computed caption_side
+        let is_bot = state.styled.pool.styles[cap_sid.to_u64()].caption_side == CaptionSide.Bottom
         if is_bot == want_bottom {
-            let cap_b = layout_block_box_inner(mut state, mut fonts, cap_id, final_cw, avail_h, href, .Some(final_cw))
+            let cap_b = layout_block_box_inner(mut state, mut fonts, cap_id, table_outer_w, avail_h, href, .Some(table_outer_w))
             let cm = box_margin(cap_b, state.edges)
             shift_box_tree(mut state, mut cap_b, cm.left - cap_b.rect.x, cur_y + cm.top - cap_b.rect.y)
             cur_y = cur_y + cm.top + cap_b.rect.h + cm.bottom
             section_boxes.push(move cap_b)
         }
+    }
+}
+
+@derive(Copy)
+priv struct GridEdgeSlot {
+    side: BorderSide
+    box_order: u32
+    is_set: bool
+    do_not_fill: bool
+}
+
+priv fn GridEdgeSlot.empty() -> GridEdgeSlot {
+    GridEdgeSlot {
+        side: BorderSide.none()
+        box_order: 0xFFFF_FFFFu32
+        is_set: false
+        do_not_fill: false
+    }
+}
+
+priv struct CollapsedBorderGrid {
+    num_rows: u64
+    num_cols: u64
+    is_rtl: bool
+    h_edges: Vec<GridEdgeSlot>   // (num_rows + 1) * num_cols
+    v_edges: Vec<GridEdgeSlot>   // num_rows * (num_cols + 1)
+}
+
+priv fn border_collapse_style_rank(st: BorderStyle) -> i32 {
+    match st {
+        BorderStyle.Double => 8
+        BorderStyle.Solid => 7
+        BorderStyle.Dashed => 6
+        BorderStyle.Dotted => 5
+        BorderStyle.Ridge => 4
+        BorderStyle.Outset => 3
+        BorderStyle.Groove => 2
+        BorderStyle.Inset => 1
+        BorderStyle.None | BorderStyle.Hidden => 0
+    }
+}
+
+priv fn grid_edge_merge(mut slot: GridEdgeSlot, src: BorderSide, box_order: u32) -> () {
+    if slot.do_not_fill {
+        return
+    }
+    let src_c = table_clamp_border_side(src)
+    if src_c.style == BorderStyle.None {
+        return
+    }
+    if !slot.is_set {
+        slot.side = src_c
+        slot.box_order = box_order
+        slot.is_set = true
+        return
+    }
+    if slot.side.style == BorderStyle.Hidden {
+        return
+    }
+    if src_c.style == BorderStyle.Hidden {
+        slot.side = src_c
+        slot.box_order = box_order
+        return
+    }
+    if src_c.width > slot.side.width + 0.0001 {
+        slot.side = src_c
+        slot.box_order = box_order
+        return
+    }
+    if src_c.width + 0.0001 < slot.side.width {
+        return
+    }
+    if border_collapse_style_rank(src_c.style) > border_collapse_style_rank(slot.side.style) {
+        slot.side = src_c
+        slot.box_order = box_order
+    }
+}
+
+priv fn grid_edge_eff_w(slot: GridEdgeSlot) -> f64 {
+    if !slot.is_set || slot.side.style == BorderStyle.None || slot.side.style == BorderStyle.Hidden {
+        0.0
+    } else {
+        slot.side.width
+    }
+}
+
+priv fn grid_edge_to_paint(slot: GridEdgeSlot) -> CollapsedGridEdge {
+    if !slot.is_set || slot.side.style == BorderStyle.None {
+        CollapsedGridEdge { side: BorderSide.none(), box_order: 0xFFFF_FFFFu32 }
+    } else if slot.side.style == BorderStyle.Hidden {
+        CollapsedGridEdge { side: slot.side, box_order: slot.box_order }
+    } else if slot.side.width <= 0.0 {
+        CollapsedGridEdge { side: BorderSide.none(), box_order: 0xFFFF_FFFFu32 }
+    } else {
+        CollapsedGridEdge { side: slot.side, box_order: slot.box_order }
+    }
+}
+
+priv fn merge_grid_box_borders(
+    mut grid: CollapsedBorderGrid,
+    r0: u64,
+    c0: u64,
+    rspan: u64,
+    cspan: u64,
+    st: ComputedStyle,
+    box_order: u32,
+    mark_interior_do_not_fill: bool,
+) -> () {
+    let r1 = std.num.min(grid.num_rows, r0 + rspan)
+    let c1 = std.num.min(grid.num_cols, c0 + cspan)
+    if r1 <= r0 || c1 <= c0 {
+        return
+    }
+    let nc = grid.num_cols
+    let vstride = nc + 1u64
+    let start_b = if grid.is_rtl { st.border_right } else { st.border_left }
+    let end_b = if grid.is_rtl { st.border_left } else { st.border_right }
+    for c in c0..c1 {
+        grid_edge_merge(mut grid.h_edges[r0 * nc + c], st.border_top, box_order)
+        grid_edge_merge(mut grid.h_edges[r1 * nc + c], st.border_bottom, box_order)
+    }
+    for r in r0..r1 {
+        grid_edge_merge(mut grid.v_edges[r * vstride + c0], start_b, box_order)
+        grid_edge_merge(mut grid.v_edges[r * vstride + c1], end_b, box_order)
+    }
+    if mark_interior_do_not_fill {
+        if r1 > r0 + 1u64 {
+            for r in (r0 + 1u64)..r1 {
+                for c in c0..c1 {
+                    grid.h_edges[r * nc + c].do_not_fill = true
+                }
+            }
+        }
+        if c1 > c0 + 1u64 {
+            for r in r0..r1 {
+                for c in (c0 + 1u64)..c1 {
+                    grid.v_edges[r * vstride + c].do_not_fill = true
+                }
+            }
+        }
+    }
+}
+
+priv fn style_has_any_border(st: ComputedStyle) -> bool {
+    let bs = [st.border_top, st.border_right, st.border_bottom, st.border_left]
+    for i in 0..4u64 {
+        if bs[i].style == BorderStyle.Hidden || (bs[i].style != BorderStyle.None && bs[i].width > 0.0) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn style_has_any_bg(st: ComputedStyle) -> bool {
+    !st.background_color.is_transparent()
+        || st.background_gradient.is_some()
+        || st.background_radial_gradient.is_some()
+        || !st.background_image_url.is_empty()
+}
+
+// Blink TableBorders::ComputeTableBorders (table_borders.cc:121-243)
+priv fn build_collapsed_border_grid(
+    state: LayoutState,
+    ordered_secs: [TableSectionInfo],
+    col_spans: [(u64, u64, u32)],
+    colgroup_spans: [(u64, u64, u32)],
+    tbl_style: ComputedStyle,
+    num_cols: u64,
+    total_rows: u64,
+    is_rtl: bool,
+) -> CollapsedBorderGrid {
+    let grid = CollapsedBorderGrid {
+        num_rows: total_rows
+        num_cols
+        is_rtl
+        h_edges: Vec.filled<GridEdgeSlot>((total_rows + 1u64) * num_cols, GridEdgeSlot.empty())
+        v_edges: Vec.filled<GridEdgeSlot>(total_rows * (num_cols + 1u64), GridEdgeSlot.empty())
+    }
+    let box_order: u32 = 1u32
+
+    // 1. kCell (highest priority)
+    let gr: u64 = 0u64
+    for si in 0..ordered_secs.len() {
+        let rows = ordered_secs[si].rows
+        let nr = rows.len()
+        for ri in 0..nr {
+            let cells = rows[ri].cells
+            for ci in 0..cells.len() {
+                let cell = cells[ci]
+                let c0 = cell.col.to_u64()
+                let rspan = std.num.min(cell.rowspan.to_u64(), nr - ri)
+                let cspan = std.num.min(cell.colspan.to_u64(), if c0 < num_cols { num_cols - c0 } else { 0u64 })
+                if !cell.is_anon && rspan > 0u64 && cspan > 0u64 {
+                    let csid = state.styled.node_style_id(cell.node_id)
+                    let cs = state.styled.pool.styles[csid.to_u64()]
+                    merge_grid_box_borders(mut grid, gr + ri, c0, rspan, cspan, cs, box_order, true)
+                }
+                box_order = box_order + 1u32
+            }
+        }
+        gr = gr + nr
+    }
+
+    // 2. kRow
+    gr = 0u64
+    for si in 0..ordered_secs.len() {
+        let rows = ordered_secs[si].rows
+        for ri in 0..rows.len() {
+            if rows[ri].node_id != DOM_NONE {
+                let rsid = state.styled.node_style_id(rows[ri].node_id)
+                let rs = state.styled.pool.styles[rsid.to_u64()]
+                if style_has_any_border(rs) {
+                    merge_grid_box_borders(mut grid, gr + ri, 0u64, 1u64, num_cols, rs, box_order, false)
+                }
+            }
+            box_order = box_order + 1u32
+        }
+        gr = gr + rows.len()
+    }
+
+    // 3. kSection
+    gr = 0u64
+    for si in 0..ordered_secs.len() {
+        let nr = ordered_secs[si].rows.len()
+        if nr > 0u64 && ordered_secs[si].node_id.is_some() {
+            let ss = state.styled.pool.styles[ordered_secs[si].style_id.to_u64()]
+            if style_has_any_border(ss) {
+                merge_grid_box_borders(mut grid, gr, 0u64, nr, num_cols, ss, box_order, false)
+            }
+        }
+        box_order = box_order + 1u32
+        gr = gr + nr
+    }
+
+    // 4. kColumn (<col> has precedence over <colgroup>)
+    for ci in 0..col_spans.len() {
+        let (c0, span, csid) = col_spans[ci]
+        let cs = state.styled.pool.styles[csid.to_u64()]
+        if style_has_any_border(cs) {
+            for dc in 0..span {
+                let c = c0 + dc
+                if c < num_cols {
+                    merge_grid_box_borders(mut grid, 0u64, c, total_rows, 1u64, cs, box_order, false)
+                }
+            }
+        }
+        box_order = box_order + 1u32
+    }
+
+    // 5. kColgroup
+    for cgi in 0..colgroup_spans.len() {
+        let (c0, span, cgsid) = colgroup_spans[cgi]
+        let cgs = state.styled.pool.styles[cgsid.to_u64()]
+        if style_has_any_border(cgs) && c0 < num_cols {
+            let cspan = std.num.min(span, num_cols - c0)
+            merge_grid_box_borders(mut grid, 0u64, c0, total_rows, cspan, cgs, box_order, false)
+        }
+        box_order = box_order + 1u32
+    }
+
+    // 6. kTable (lowest priority)
+    if style_has_any_border(tbl_style) {
+        merge_grid_box_borders(mut grid, 0u64, 0u64, total_rows, num_cols, tbl_style, box_order, false)
+    }
+
+    grid
+}
+
+priv fn make_row_collapsed_edges(
+    grid: CollapsedBorderGrid,
+    gr: u64,
+    col_x: [f64],
+    col_w: [f64],
+    is_rtl: bool,
+) -> TableRowCollapsedEdges {
+    let nc = grid.num_cols
+    let vstride = nc + 1u64
+    let col_xs: Vec<f64> = Vec.with_capacity<f64>(vstride)
+    if is_rtl {
+        for c in 0..nc {
+            col_xs.push(col_x[c] + col_w[c])
+        }
+        col_xs.push(if nc > 0u64 { col_x[nc - 1u64] } else { 0.0 })
+    } else {
+        for c in 0..nc {
+            col_xs.push(col_x[c])
+        }
+        col_xs.push(if nc > 0u64 { col_x[nc - 1u64] + col_w[nc - 1u64] } else { 0.0 })
+    }
+    let top_edges: Vec<CollapsedGridEdge> = Vec.with_capacity<CollapsedGridEdge>(nc)
+    let bot_edges: Vec<CollapsedGridEdge> = Vec.with_capacity<CollapsedGridEdge>(nc)
+    for c in 0..nc {
+        top_edges.push(grid_edge_to_paint(grid.h_edges[gr * nc + c]))
+        bot_edges.push(grid_edge_to_paint(grid.h_edges[(gr + 1u64) * nc + c]))
+    }
+    let vert_edges: Vec<CollapsedGridEdge> = Vec.with_capacity<CollapsedGridEdge>(vstride)
+    for c in 0..vstride {
+        vert_edges.push(grid_edge_to_paint(grid.v_edges[gr * vstride + c]))
+    }
+    TableRowCollapsedEdges {
+        col_xs: move col_xs
+        top_edges: move top_edges
+        bot_edges: move bot_edges
+        vert_edges: move vert_edges
     }
 }
 
@@ -12335,7 +12790,7 @@ priv fn layout_table_box_impl(
     let spacing_h = if is_collapse { 0.0 } else { s.border_spacing_h }
     let spacing_v = if is_collapse { 0.0 } else { s.border_spacing_v }
     let tbl_layout = s.table_layout
-    let tbl_cap_side = s.caption_side
+    let is_fixed_layout = tbl_layout == TableLayout.Fixed && table_has_explicit_w
     let tbl_bt = table_clamp_border_side(s.border_top)
     let tbl_bb = table_clamp_border_side(s.border_bottom)
     let tbl_bl = table_clamp_border_side(s.border_left)
@@ -12344,6 +12799,10 @@ priv fn layout_table_box_impl(
     let caption_ids: Vec<u32> = []
     let col_hints: Vec<Length> = []
     let col_bgs: Vec<Color> = []
+    let col_spans: Vec<(u64, u64, u32)> = []
+    let colgroup_spans: Vec<(u64, u64, u32)> = []
+    let col_cursor: u64 = 0u64
+    let has_col_bg_or_bdr = false
     let header_sections: Vec<TableSectionInfo> = []
     let body_sections: Vec<TableSectionInfo> = []
     let footer_sections: Vec<TableSectionInfo> = []
@@ -12369,6 +12828,7 @@ priv fn layout_table_box_impl(
         if ctag == "caption" || cs.display == Display.TableCaption {
             caption_ids.push(cid)
         } else if ctag == "colgroup" || cs.display == Display.TableColumnGroup {
+            let cg_start = col_cursor
             let had_col_child = false
             let col_id = state.dom.first_child(cid)
             while col_id != DOM_NONE {
@@ -12377,7 +12837,7 @@ priv fn layout_table_box_impl(
                 let col_s = state.styled.pool.styles[col_sid.to_u64()]
                 if col_n.kind == NodeKind.Element && (state.dom.node_tag_is(col_id, "col") || col_s.display == Display.TableColumn) {
                     had_col_child = true
-                    let span = parse_attr_u32(state.dom, col_id, "span", 1u32).to_u64()
+                    let span = std.num.max(1u64, parse_attr_u32(state.dom, col_id, "span", 1u32).to_u64())
                     let w_len = if !col_s.width.is_auto() {
                         col_s.width
                     } else if parse_attr_length_pt(state.dom, col_id, "width") is .Some(aw) {
@@ -12385,16 +12845,20 @@ priv fn layout_table_box_impl(
                     } else {
                         Length.auto()
                     }
-                    let cbg = if !col_s.background_color.is_transparent() { col_s.background_color } else { cs.background_color }
+                    col_spans.push((col_cursor, span, col_sid))
+                    if style_has_any_bg(col_s) || style_has_any_border(col_s) {
+                        has_col_bg_or_bdr = true
+                    }
                     for _ in 0..span {
                         col_hints.push(w_len)
-                        col_bgs.push(cbg)
+                        col_bgs.push(Color.transparent())
                     }
+                    col_cursor = col_cursor + span
                 }
                 col_id = state.dom.next_sibling(col_id)
             }
             if !had_col_child {
-                let span = parse_attr_u32(state.dom, cid, "span", 1u32).to_u64()
+                let span = std.num.max(1u64, parse_attr_u32(state.dom, cid, "span", 1u32).to_u64())
                 let w_len = if !cs.width.is_auto() {
                     cs.width
                 } else if parse_attr_length_pt(state.dom, cid, "width") is .Some(aw) {
@@ -12404,15 +12868,28 @@ priv fn layout_table_box_impl(
                 }
                 for _ in 0..span {
                     col_hints.push(w_len)
-                    col_bgs.push(cs.background_color)
+                    col_bgs.push(Color.transparent())
+                }
+                col_cursor = col_cursor + span
+            }
+            let cg_span = col_cursor - cg_start
+            if cg_span > 0u64 {
+                colgroup_spans.push((cg_start, cg_span, csid))
+                if style_has_any_bg(cs) || style_has_any_border(cs) {
+                    has_col_bg_or_bdr = true
                 }
             }
         } else if ctag == "col" || cs.display == Display.TableColumn {
-            let span = parse_attr_u32(state.dom, cid, "span", 1u32).to_u64()
+            let span = std.num.max(1u64, parse_attr_u32(state.dom, cid, "span", 1u32).to_u64())
+            col_spans.push((col_cursor, span, csid))
+            if style_has_any_bg(cs) || style_has_any_border(cs) {
+                has_col_bg_or_bdr = true
+            }
             for _ in 0..span {
                 col_hints.push(cs.width)
-                col_bgs.push(cs.background_color)
+                col_bgs.push(Color.transparent())
             }
+            col_cursor = col_cursor + span
         } else if ctag == "thead" || cs.display == Display.TableHeaderGroup {
             let rows = collect_table_group_rows(state, cid, mut num_cols)
             header_sections.push(TableSectionInfo { kind: BoxKind.TableHeaderGroup, node_id: .Some(cid), style_id: csid, rows: move rows })
@@ -12434,8 +12911,6 @@ priv fn layout_table_box_impl(
             has_direct_cells = true
             loose_rows.push(node_id)
         } else if !is_skipped_tag(ctag) && cs.position != Position.Absolute && cs.position != Position.Fixed && !(ctag == "td" || ctag == "th" || cs.display == Display.TableCell) {
-            // CSS 2.1 §17.2.1: wrap non-table-internal child (e.g. nested <table> inside <figure style="display: table">)
-            // in an anonymous table-row and table-cell.
             if !loose_rows.is_empty() {
                 let lrows = collect_table_section_rows(state, loose_rows.view_of(), mut num_cols)
                 loose_rows = []
@@ -12492,59 +12967,127 @@ priv fn layout_table_box_impl(
     for sec in move body_sections { ordered_secs.push(move sec) }
     for sec in move footer_sections { ordered_secs.push(move sec) }
 
+    let total_rows: u64 = 0u64
+    let has_large_body_sec = false
+    let has_tr_or_sec_borders = false
+    for si in 0..ordered_secs.len() {
+        let nr = ordered_secs[si].rows.len()
+        total_rows = total_rows + nr
+        if ordered_secs[si].kind == BoxKind.TableBodyGroup && nr >= 128u64 {
+            has_large_body_sec = true
+        }
+        if ordered_secs[si].node_id.is_some() && style_has_any_border(state.styled.pool.styles[ordered_secs[si].style_id.to_u64()]) {
+            has_tr_or_sec_borders = true
+        }
+        if is_collapse && nr < 256u64 {
+            for ri in 0..nr {
+                let rn = ordered_secs[si].rows[ri].node_id
+                if rn != DOM_NONE {
+                    let rsid = state.styled.node_style_id(rn)
+                    if style_has_any_border(state.styled.pool.styles[rsid.to_u64()]) {
+                        has_tr_or_sec_borders = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if has_col_bg_or_bdr || has_tr_or_sec_borders {
+        table_allow_lazy = false
+    }
+
+    let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl
+    let use_collapsed_grid = is_collapse && total_rows > 0u64 && !(table_allow_lazy && has_large_body_sec)
+    let collapsed_grid_opt: Option<CollapsedBorderGrid> = if use_collapsed_grid {
+        .Some(build_collapsed_border_grid(
+            state,
+            ordered_secs.view_of(),
+            col_spans.view_of(),
+            colgroup_spans.view_of(),
+            s,
+            num_cols,
+            total_rows,
+            tbl_is_rtl,
+        ))
+    } else {
+        .None
+    }
+
     let tbl_half_t = 0.0
     let tbl_half_b = 0.0
     let tbl_half_l = 0.0
     let tbl_half_r = 0.0
     if is_collapse {
-        let max_t = tbl_bt.width
-        let max_b = tbl_bb.width
-        let max_l = tbl_bl.width
-        let max_r = tbl_br.width
-        let first_sec_seen = false
-        let last_nonempty_sec: Option<u64> = .None
-        for si in 0..ordered_secs.len() {
-            let rows = ordered_secs[si].rows
-            if rows.is_empty() { continue }
-            last_nonempty_sec = .Some(si)
-            if !first_sec_seen {
-                first_sec_seen = true
-                for ci in 0..rows[0].cells.len() {
-                    if rows[0].cells[ci].is_anon { continue }
-                    let csid = state.styled.node_style_id(rows[0].cells[ci].node_id)
-                    max_t = std.f64.max(max_t, border_side_w(state.styled.pool.styles[csid.to_u64()].border_top))
+        if collapsed_grid_opt is .Some(grid) {
+            let max_t = 0.0
+            let max_b = 0.0
+            let max_l = 0.0
+            let max_r = 0.0
+            for c in 0..num_cols {
+                max_t = std.f64.max(max_t, grid_edge_eff_w(grid.h_edges[c]))
+                max_b = std.f64.max(max_b, grid_edge_eff_w(grid.h_edges[total_rows * num_cols + c]))
+            }
+            let vstride = num_cols + 1u64
+            let c_left = if tbl_is_rtl { num_cols } else { 0u64 }
+            let c_right = if tbl_is_rtl { 0u64 } else { num_cols }
+            for r in 0..total_rows {
+                max_l = std.f64.max(max_l, grid_edge_eff_w(grid.v_edges[r * vstride + c_left]))
+                max_r = std.f64.max(max_r, grid_edge_eff_w(grid.v_edges[r * vstride + c_right]))
+            }
+            tbl_half_t = max_t * 0.5
+            tbl_half_b = max_b * 0.5
+            tbl_half_l = max_l * 0.5
+            tbl_half_r = max_r * 0.5
+        } else {
+            let max_t = border_side_w(tbl_bt)
+            let max_b = border_side_w(tbl_bb)
+            let max_l = border_side_w(tbl_bl)
+            let max_r = border_side_w(tbl_br)
+            let first_sec_seen = false
+            let last_nonempty_sec: Option<u64> = .None
+            for si in 0..ordered_secs.len() {
+                let rows = ordered_secs[si].rows
+                if rows.is_empty() { continue }
+                last_nonempty_sec = .Some(si)
+                if !first_sec_seen {
+                    first_sec_seen = true
+                    for ci in 0..rows[0].cells.len() {
+                        if rows[0].cells[ci].is_anon { continue }
+                        let csid = state.styled.node_style_id(rows[0].cells[ci].node_id)
+                        max_t = std.f64.max(max_t, border_side_w(state.styled.pool.styles[csid.to_u64()].border_top))
+                    }
+                }
+                let n_r = rows.len()
+                let sample_end_lr = if n_r > 128u64 { 128u64 } else { n_r }
+                for ri in 0..sample_end_lr {
+                    for ci in 0..rows[ri].cells.len() {
+                        let cell = rows[ri].cells[ci]
+                        if cell.is_anon { continue }
+                        let csid = state.styled.node_style_id(cell.node_id)
+                        let cs = state.styled.pool.styles[csid.to_u64()]
+                        if cell.col == 0u32 {
+                            max_l = std.f64.max(max_l, border_side_w(cs.border_left))
+                        }
+                        if cell.col.to_u64() + cell.colspan.to_u64() >= num_cols {
+                            max_r = std.f64.max(max_r, border_side_w(cs.border_right))
+                        }
+                    }
                 }
             }
-            let n_r = rows.len()
-            let sample_end_lr = if n_r > 128u64 { 128u64 } else { n_r }
-            for ri in 0..sample_end_lr {
-                for ci in 0..rows[ri].cells.len() {
-                    let cell = rows[ri].cells[ci]
-                    if cell.is_anon { continue }
-                    let csid = state.styled.node_style_id(cell.node_id)
-                    let cs = state.styled.pool.styles[csid.to_u64()]
-                    if cell.col == 0u32 {
-                        max_l = std.f64.max(max_l, border_side_w(cs.border_left))
-                    }
-                    if cell.col.to_u64() + cell.colspan.to_u64() >= num_cols {
-                        max_r = std.f64.max(max_r, border_side_w(cs.border_right))
-                    }
+            if last_nonempty_sec is .Some(lsi) {
+                let lrows = ordered_secs[lsi].rows
+                let last_r = lrows.len() - 1u64
+                for ci in 0..lrows[last_r].cells.len() {
+                    if lrows[last_r].cells[ci].is_anon { continue }
+                    let csid = state.styled.node_style_id(lrows[last_r].cells[ci].node_id)
+                    max_b = std.f64.max(max_b, border_side_w(state.styled.pool.styles[csid.to_u64()].border_bottom))
                 }
             }
+            tbl_half_t = max_t * 0.5
+            tbl_half_b = max_b * 0.5
+            tbl_half_l = max_l * 0.5
+            tbl_half_r = max_r * 0.5
         }
-        if last_nonempty_sec is .Some(lsi) {
-            let lrows = ordered_secs[lsi].rows
-            let last_r = lrows.len() - 1u64
-            for ci in 0..lrows[last_r].cells.len() {
-                if lrows[last_r].cells[ci].is_anon { continue }
-                let csid = state.styled.node_style_id(lrows[last_r].cells[ci].node_id)
-                max_b = std.f64.max(max_b, border_side_w(state.styled.pool.styles[csid.to_u64()].border_bottom))
-            }
-        }
-        tbl_half_t = max_t * 0.5
-        tbl_half_b = max_b * 0.5
-        tbl_half_l = max_l * 0.5
-        tbl_half_r = max_r * 0.5
     }
 
     let eff_pad = if is_collapse { EdgeValues.zero() } else { pad }
@@ -12567,58 +13110,167 @@ priv fn layout_table_box_impl(
     let eff_cw = std.f64.max(0.0, table_target_outer - eff_h_chrome)
     let avail_cols_w = std.f64.max(10.0, eff_cw - spacing_h * (num_cols + 1u64).to_f64())
 
+    // TBL-16: measure caption min-content width before column sizing so wide captions expand table grid
+    let caption_min_w = 0.0
+    for ci in 0..caption_ids.len() {
+        let cap_id = caption_ids[ci]
+        let cap_iw = measure_node_intrinsic(state, fonts, cap_id, 0u32)
+        caption_min_w = std.f64.max(caption_min_w, cap_iw.min_w)
+    }
+    let min_cols_from_cap = std.f64.max(0.0, caption_min_w - eff_h_chrome - spacing_h * (num_cols + 1u64).to_f64())
+
     let col_pct: Vec<Option<f64>> = Vec.filled<Option<f64>>(num_cols, .None)
     let col_fixed: Vec<Option<f64>> = Vec.filled<Option<f64>>(num_cols, .None)
     for c in 0..std.num.min(num_cols, col_hints.len()) {
         if col_hints[c].kind == LengthKind.Percent && col_hints[c].pct > 0.0 {
             col_pct[c] = .Some(col_hints[c].pct)
         } else if col_hints[c].resolve_opt(avail_cols_w) is .Some(v) {
-            col_fixed[c] = .Some(v)
+            if v > 0.0 {
+                col_fixed[c] = .Some(v)
+            }
         }
     }
 
     let col_min: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
     let col_max: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_pct_bp: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
 
     measure_section_cols(
-        state, fonts, ordered_secs.view_of(), avail_cols_w, is_collapse,
-        tbl_bl.width, tbl_br.width, mut col_pct, mut col_fixed, mut col_min, mut col_max,
+        state, fonts, ordered_secs.view_of(), avail_cols_w, spacing_h, is_collapse, is_fixed_layout,
+        border_side_w(tbl_bl), border_side_w(tbl_br),
+        mut col_pct, mut col_fixed, mut col_min, mut col_max, mut col_pct_bp,
     )
 
-    let pct_accum = 0.0
-    for c in 0..num_cols {
-        if col_pct[c] is .Some(p) {
-            let clamped_p = std.f64.clamp(p, 0.0, std.f64.max(0.0, 100.0 - pct_accum))
-            col_pct[c] = .Some(clamped_p)
-            pct_accum = pct_accum + clamped_p
+    // Clamp percentage columns (Blink: auto clamps sequentially to 100%, fixed scales down if > 100%)
+    if is_fixed_layout {
+        let total_p = 0.0
+        for c in 0..num_cols {
+            if col_pct[c] is .Some(p) { total_p = total_p + p }
+        }
+        if total_p > 100.0 {
+            for c in 0..num_cols {
+                if col_pct[c] is .Some(p) { col_pct[c] = .Some(p * 100.0 / total_p) }
+            }
+        }
+    } else {
+        let pct_accum = 0.0
+        for c in 0..num_cols {
+            if col_pct[c] is .Some(p) {
+                let clamped_p = std.f64.clamp(p, 0.0, std.f64.max(0.0, 100.0 - pct_accum))
+                col_pct[c] = .Some(clamped_p)
+                pct_accum = pct_accum + clamped_p
+            }
         }
     }
 
     let col_w: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
-    if tbl_layout == TableLayout.Fixed {
-        let used = 0.0
-        let auto_count: u64 = 0
+    if is_fixed_layout {
+        // TBL-05: Blink SynchronizeAssignableTableInlineSizeAndColumnsFixed
+        let total_fixed = 0.0
+        let fixed_cnt: u64 = 0
+        let pct_cnt: u64 = 0
+        let auto_cnt: u64 = 0
         for c in 0..num_cols {
-            if col_pct[c] is .Some(p) {
-                let ew = (p / 100.0) * avail_cols_w
-                col_w[c] = ew
-                used = used + ew
-            } else if col_fixed[c] is .Some(ew) {
-                col_w[c] = ew
-                used = used + ew
+            if col_pct[c].is_some() {
+                pct_cnt = pct_cnt + 1u64
+            } else if col_fixed[c] is .Some(fw) {
+                total_fixed = total_fixed + fw
+                fixed_cnt = fixed_cnt + 1u64
             } else {
-                auto_count = auto_count + 1u64
+                auto_cnt = auto_cnt + 1u64
             }
         }
-        if auto_count > 0u64 {
-            let each = std.f64.max(12.0, (avail_cols_w - used) / auto_count.to_f64())
+        let target_w = std.f64.max(avail_cols_w, std.f64.max(total_fixed, min_cols_from_cap))
+        let total_pct = 0.0
+        for c in 0..num_cols {
+            if col_pct[c] is .Some(p) {
+                total_pct = total_pct + (p / 100.0) * target_w
+            }
+        }
+        let assigned = 0.0
+        if fixed_cnt > 0u64 {
+            let target_fixed = std.f64.max(0.0, target_w - total_pct)
+            let scale = if (total_fixed < target_fixed && auto_cnt == 0u64) || total_fixed > target_w {
+                if total_fixed > 0.001 { target_fixed / total_fixed } else { 1.0 }
+            } else {
+                1.0
+            }
             for c in 0..num_cols {
-                if col_pct[c] is .None && col_fixed[c] is .None {
+                if col_pct[c].is_none() {
+                    if col_fixed[c] is .Some(fw) {
+                        let w = fw * scale
+                        col_w[c] = w
+                        assigned = assigned + w
+                    }
+                }
+            }
+        }
+        if pct_cnt > 0u64 && assigned < target_w {
+            let rem = std.f64.max(0.0, target_w - assigned)
+            let scale = if (total_pct < rem && auto_cnt == 0u64) || total_pct > rem {
+                if total_pct > 0.001 { rem / total_pct } else { 1.0 }
+            } else {
+                1.0
+            }
+            for c in 0..num_cols {
+                if col_pct[c] is .Some(p) {
+                    let w = (p / 100.0) * target_w * scale
+                    col_w[c] = w
+                    assigned = assigned + w
+                }
+            }
+        }
+        if auto_cnt > 0u64 {
+            let each = std.f64.max(0.0, (target_w - assigned) / auto_cnt.to_f64())
+            for c in 0..num_cols {
+                if col_pct[c].is_none() && col_fixed[c].is_none() {
                     col_w[c] = each
                 }
             }
         }
     } else {
+        // TBL-13: Blink ComputeGridInlineMinMax for auto-width tables with % columns
+        let pct_base_w = avail_cols_w
+        if !table_has_explicit_w {
+            let sum_min = 0.0
+            let sum_max = 0.0
+            let non_pct_max_sum = 0.0
+            let pct_sum = 0.0
+            let pct_max_est = 0.0
+            for c in 0..num_cols {
+                let cmin = col_min[c]
+                let cmax = std.f64.max(cmin, col_max[c])
+                col_max[c] = cmax
+                let eff_max = if col_pct[c].is_none() {
+                    if col_fixed[c] is .Some(fw) { std.f64.max(cmin, fw) } else { cmax }
+                } else {
+                    cmax
+                }
+                sum_min = sum_min + cmin
+                sum_max = sum_max + eff_max
+                if col_pct[c] is .Some(p) {
+                    pct_sum = pct_sum + p
+                    if p > 0.001 && cmax > 0.0 {
+                        let est = (100.0 / p) * std.f64.max(0.0, cmax - col_pct_bp[c])
+                        pct_max_est = std.f64.max(pct_max_est, est)
+                    }
+                } else {
+                    non_pct_max_sum = non_pct_max_sum + eff_max
+                }
+            }
+            let grid_max = sum_max
+            if pct_sum > 0.001 {
+                let clamped_ps = std.f64.min(pct_sum, 100.0)
+                let from_non_pct = if non_pct_max_sum > 0.001 {
+                    if clamped_ps >= 99.999 { avail_cols_w } else { (100.0 / (100.0 - clamped_ps)) * non_pct_max_sum }
+                } else {
+                    0.0
+                }
+                grid_max = std.f64.max(grid_max, std.f64.max(from_non_pct, pct_max_est))
+            }
+            pct_base_w = std.f64.max(min_cols_from_cap, std.f64.clamp(avail_cols_w, sum_min, std.f64.max(sum_min, grid_max)))
+        }
+
         let pct_w: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
         let fixed_w: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
         let guess_min = 0.0
@@ -12640,7 +13292,7 @@ priv fn layout_table_box_impl(
             let cmax = std.f64.max(cmin, col_max[c])
             col_max[c] = cmax
             if col_pct[c] is .Some(p) {
-                let pw = std.f64.max(cmin, (p / 100.0) * avail_cols_w)
+                let pw = std.f64.max(cmin, (p / 100.0) * pct_base_w)
                 pct_w[c] = pw
                 pct_cnt = pct_cnt + 1u64
                 total_pct_w = total_pct_w + pw
@@ -12671,19 +13323,16 @@ priv fn layout_table_box_impl(
         }
 
         let target_w = if table_has_explicit_w {
-            std.f64.max(avail_cols_w, guess_min)
+            std.f64.max(avail_cols_w, std.f64.max(guess_min, min_cols_from_cap))
         } else {
-            std.f64.clamp(avail_cols_w, guess_min, std.f64.max(guess_min, guess_max))
+            std.f64.max(min_cols_from_cap, std.f64.clamp(pct_base_w, guess_min, std.f64.max(guess_min, guess_max)))
         }
 
         if target_w <= guess_min + 0.001 {
-            // CSS Tables 3: a specified width is still bounded below by the
-            // minimum width of the grid, even for a percentage-width table.
             for c in 0..num_cols {
                 col_w[c] = col_min[c]
             }
         } else {
-            // stage: 0=pct grow, 1=fixed grow, 2=auto grow, 3=excess auto, 4=excess fixed, 5=excess pct
             let stage: u8 = if target_w <= guess_pct + 0.001 { 0u8 }
                 else if target_w <= guess_spec + 0.001 { 1u8 }
                 else if target_w <= guess_max + 0.001 { 2u8 }
@@ -12736,13 +13385,15 @@ priv fn layout_table_box_impl(
         actual_cols_w = actual_cols_w + col_w[c]
     }
     let final_cw = if table_has_explicit_w { std.f64.max(eff_cw, actual_cols_w) } else { actual_cols_w }
-    let box_w = final_cw + eff_h_chrome
+    let box_w = std.f64.max(final_cw + eff_h_chrome, caption_min_w)
+    if box_w > final_cw + eff_h_chrome {
+        final_cw = box_w - eff_h_chrome
+    }
 
     if forced_outer_w is .None {
         resolve_auto_h_margins(ml_auto, mr_auto, avail_w, box_w, mut margin)
     }
 
-    let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl
     let col_x: Vec<f64> = Vec.with_capacity<f64>(num_cols)
     if tbl_is_rtl {
         let cx = eff_border_l + eff_pad.left + final_cw - spacing_h
@@ -12759,6 +13410,19 @@ priv fn layout_table_box_impl(
         }
     }
 
+    // TBL-04: exact width of rows/sections from col 0 left edge to last col right edge (excluding outer spacing_h!)
+    let rows_w = if num_cols > 0u64 {
+        let min_x = col_x[0]
+        let max_x = col_x[0] + col_w[0]
+        for c in 1..num_cols {
+            min_x = std.f64.min(min_x, col_x[c])
+            max_x = std.f64.max(max_x, col_x[c] + col_w[c])
+        }
+        std.f64.max(0.0, max_x - min_x)
+    } else {
+        0.0
+    }
+
     let n_secs = ordered_secs.len()
     let sec_first_top: Vec<Vec<BorderSide>> = Vec.with_capacity<Vec<BorderSide>>(n_secs)
     let sec_last_bot: Vec<Vec<BorderSide>> = Vec.with_capacity<Vec<BorderSide>>(n_secs)
@@ -12769,28 +13433,30 @@ priv fn layout_table_box_impl(
         let rows = ordered_secs[si].rows
         if !rows.is_empty() {
             sec_nonempty.push(true)
-            for ci in 0..rows[0].cells.len() {
-                let cell = rows[0].cells[ci]
-                if cell.is_anon { continue }
-                let csid = state.styled.node_style_id(cell.node_id)
-                let bt = table_clamp_border_side(state.styled.pool.styles[csid.to_u64()].border_top)
-                let c0 = cell.col.to_u64()
-                let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
-                for c in c0..end_c {
-                    ftop[c] = table_win_border(ftop[c], bt)
-                }
-            }
-            for ri in 0..rows.len() {
-                for ci in 0..rows[ri].cells.len() {
-                    let cell = rows[ri].cells[ci]
+            if collapsed_grid_opt.is_none() {
+                for ci in 0..rows[0].cells.len() {
+                    let cell = rows[0].cells[ci]
                     if cell.is_anon { continue }
-                    if ri + cell.rowspan.to_u64() >= rows.len() {
-                        let csid = state.styled.node_style_id(cell.node_id)
-                        let bb = table_clamp_border_side(state.styled.pool.styles[csid.to_u64()].border_bottom)
-                        let c0 = cell.col.to_u64()
-                        let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
-                        for c in c0..end_c {
-                            lbot[c] = table_win_border(lbot[c], bb)
+                    let csid = state.styled.node_style_id(cell.node_id)
+                    let bt = table_clamp_border_side(state.styled.pool.styles[csid.to_u64()].border_top)
+                    let c0 = cell.col.to_u64()
+                    let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
+                    for c in c0..end_c {
+                        ftop[c] = table_win_border(ftop[c], bt)
+                    }
+                }
+                for ri in 0..rows.len() {
+                    for ci in 0..rows[ri].cells.len() {
+                        let cell = rows[ri].cells[ci]
+                        if cell.is_anon { continue }
+                        if ri + cell.rowspan.to_u64() >= rows.len() {
+                            let csid = state.styled.node_style_id(cell.node_id)
+                            let bb = table_clamp_border_side(state.styled.pool.styles[csid.to_u64()].border_bottom)
+                            let c0 = cell.col.to_u64()
+                            let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
+                            for c in c0..end_c {
+                                lbot[c] = table_win_border(lbot[c], bb)
+                            }
                         }
                     }
                 }
@@ -12802,16 +13468,39 @@ priv fn layout_table_box_impl(
         sec_last_bot.push(move lbot)
     }
 
-    let section_boxes: Vec<LayoutBox> = []
-    let cur_y = eff_border_t + eff_pad.top + spacing_v
+    // TBL-03: build <colgroup> -> <col> background layers (painted UNDER section/row/cell!)
+    let has_col_bg_layers = for cgi in 0..colgroup_spans.len() {
+        if style_has_any_bg(state.styled.pool.styles[colgroup_spans[cgi].2.to_u64()]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_col_bg_layers {
+        has_col_bg_layers = for ci in 0..col_spans.len() {
+            if style_has_any_bg(state.styled.pool.styles[col_spans[ci].2.to_u64()]) {
+                break true
+            }
+        } else {
+            false
+        }
+    }
 
-    layout_table_captions(mut state, mut fonts, caption_ids.view_of(), tbl_cap_side, false, final_cw, avail_h, href, mut cur_y, mut section_boxes)
+    // TBL-16: top captions sit OUTSIDE the table grid border/background box!
+    let section_boxes: Vec<LayoutBox> = []
+    let cur_y = 0.0
+    layout_table_captions(mut state, mut fonts, caption_ids.view_of(), false, box_w, avail_h, href, mut cur_y, mut section_boxes)
+
+    let grid_y0 = cur_y
+    cur_y = grid_y0 + eff_border_t + eff_pad.top + spacing_v
 
     let sections_start_idx = section_boxes.len()
     let empty_sides: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())
     let prev_nonempty_idx: Option<u64> = .None
+    let sec_global_row: u64 = 0u64
     let si: u64 = 0
     for sec in move ordered_secs {
+        let sec_nr = sec.rows.len()
         let next_nonempty_idx: Option<u64> = .None
         for nj in (si + 1u64)..n_secs {
             if sec_nonempty[nj] {
@@ -12844,9 +13533,12 @@ priv fn layout_table_box_impl(
             tbl_bb,
             tbl_bl,
             tbl_br,
-            final_cw,
+            rows_w,
             avail_h,
             href,
+            collapsed_grid_opt,
+            sec_global_row,
+            has_col_bg_layers,
         )
         if sec_nonempty[si] {
             prev_nonempty_idx = .Some(si)
@@ -12854,13 +13546,14 @@ priv fn layout_table_box_impl(
         shift_box_tree(mut state, mut sb, 0.0, cur_y - sb.rect.y)
         cur_y = cur_y + sb.rect.h + (if sb.rect.h > 0.0 { spacing_v } else { 0.0 })
         section_boxes.push(move sb)
+        sec_global_row = sec_global_row + sec_nr
         si = si + 1u64
     }
     let sections_end_idx = section_boxes.len()
 
     // CSS 2.1 §17.5.3: explicit height / min-height on <table> is a MINIMUM height;
     // when taller than natural row height, distribute extra height across rows.
-    let pre_bot_ch = std.f64.max(0.0, cur_y - (eff_border_t + eff_pad.top))
+    let pre_bot_ch = std.f64.max(0.0, cur_y - (grid_y0 + eff_border_t + eff_pad.top))
     let tbl_eff_bdr = EdgeValues { top: eff_border_t, right: eff_border_r, bottom: eff_border_b, left: eff_border_l }
     let tbl_min_ch = resolve_block_final_ch(true, state.styled.pool.styles[sid.to_u64()], pre_bot_ch, final_cw, avail_h, eff_pad, tbl_eff_bdr, false)
     let extra_tbl_h = tbl_min_ch - pre_bot_ch
@@ -12868,28 +13561,83 @@ priv fn layout_table_box_impl(
         cur_y = cur_y + distribute_table_extra_height(mut state, mut fonts, mut section_boxes, sections_start_idx, sections_end_idx, extra_tbl_h)
     }
 
-    layout_table_captions(mut state, mut fonts, caption_ids.view_of(), tbl_cap_side, true, final_cw, avail_h, href, mut cur_y, mut section_boxes)
+    let auto_grid_ch = std.f64.max(0.0, cur_y - (grid_y0 + eff_border_t + eff_pad.top))
+    let grid_h = std.f64.max(auto_grid_ch, tbl_min_ch) + eff_v_chrome
+    let grid_y1 = grid_y0 + grid_h
 
-    let auto_ch = std.f64.max(0.0, cur_y - (eff_border_t + eff_pad.top))
-    let box_h = std.f64.max(auto_ch, tbl_min_ch) + eff_v_chrome
-
-    let tbl_sid = if is_collapse {
-        let ms = state.styled.pool.get(sid)
-        ms.border_top = BorderSide.none()
-        ms.border_right = BorderSide.none()
-        ms.border_bottom = BorderSide.none()
-        ms.border_left = BorderSide.none()
-        state.styled.pool.intern(move ms)
-    } else {
-        sid
+    // TBL-03: attach <colgroup> and <col> background layers onto every section box in CSS 2.1 §17.5.1 order
+    if has_col_bg_layers && sections_end_idx > sections_start_idx {
+        let cols_y0 = grid_y0 + eff_border_t + eff_pad.top + spacing_v
+        let cols_h = std.f64.max(0.0, cur_y - cols_y0 - (if cur_y > cols_y0 { spacing_v } else { 0.0 }))
+        let base_col_layers: Vec<TablePartBgLayer> = []
+        // First <colgroup> layers (paint under <col>)
+        for cgi in 0..colgroup_spans.len() {
+            let (c0, span, cgsid) = colgroup_spans[cgi]
+            if c0 >= num_cols { continue }
+            let end_c = std.num.min(num_cols, c0 + span)
+            if style_has_any_bg(state.styled.pool.styles[cgsid.to_u64()]) {
+                let x0 = col_x[c0]
+                let x1 = col_x[c0] + col_w[c0]
+                for c in (c0 + 1u64)..end_c {
+                    x0 = std.f64.min(x0, col_x[c])
+                    x1 = std.f64.max(x1, col_x[c] + col_w[c])
+                }
+                let r = Rect { x: x0, y: cols_y0, w: std.f64.max(0.0, x1 - x0), h: cols_h }
+                base_col_layers.push(TablePartBgLayer {
+                    style_id: cgsid
+                    rect: r
+                    origin: r
+                    col_start: c0.to_u32()
+                    col_end: end_c.to_u32()
+                })
+            }
+        }
+        // Then <col> layers (paint over <colgroup>, under section/row/cell)
+        for ci in 0..col_spans.len() {
+            let (c0, span, csid) = col_spans[ci]
+            if c0 >= num_cols { continue }
+            let end_c = std.num.min(num_cols, c0 + span)
+            if style_has_any_bg(state.styled.pool.styles[csid.to_u64()]) {
+                for c in c0..end_c {
+                    let r = Rect { x: col_x[c], y: cols_y0, w: col_w[c], h: cols_h }
+                    base_col_layers.push(TablePartBgLayer {
+                        style_id: csid
+                        rect: r
+                        origin: r
+                        col_start: c.to_u32()
+                        col_end: (c + 1u64).to_u32()
+                    })
+                }
+            }
+        }
+        if !base_col_layers.is_empty() {
+            for sbi in sections_start_idx..sections_end_idx {
+                let eidx = box_extra_ensure(mut section_boxes[sbi], mut state.extras)
+                for li in 0..base_col_layers.len() {
+                    state.extras[eidx].table_part_bgs.push(base_col_layers[li].clone())
+                }
+            }
+        }
     }
 
+    // TBL-16: bottom captions sit OUTSIDE the table grid border/background box!
+    cur_y = grid_y1
+    layout_table_captions(mut state, mut fonts, caption_ids.view_of(), true, box_w, avail_h, href, mut cur_y, mut section_boxes)
+
+    let box_h = cur_y
+
+    // TBL-19: keep original sid (with s.border_*) on BoxKind.Table so overflow: hidden clips to padding-box!
+    // Uncollapsed table border painting is suppressed in run_paint_stack when border_collapse == Collapse.
     let tbl_eid = state.edges.intern(BoxEdges {
         margin
         padding: eff_pad
         border: EdgeValues { top: eff_border_t, right: eff_border_r, bottom: eff_border_b, left: eff_border_l }
     })
-    let b = make_layout_box(BoxKind.Table, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, tbl_sid, tbl_eid, 0u32, 0u16, move section_boxes)
+    let b = make_layout_box(BoxKind.Table, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, tbl_eid, 0u32, 0u16, move section_boxes)
+    if !caption_ids.is_empty() {
+        let teidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[teidx].table_grid_rect = .Some(Rect { x: 0.0, y: grid_y0, w: box_w, h: grid_h })
+    }
     attach_node_metadata(mut state, mut b, node_id, href)
     attach_bg_image(mut state, mut fonts, mut b)
     b
@@ -12987,20 +13735,34 @@ priv fn measure_section_cols(
     fonts: FontRegistry,
     sections: [TableSectionInfo],
     avail_cols_w: f64,
+    spacing_h: f64,
     is_collapse: bool,
+    is_fixed_layout: bool,
     tbl_bl_w: f64,
     tbl_br_w: f64,
     mut col_pct: Vec<Option<f64>>,
     mut col_fixed: Vec<Option<f64>>,
     mut col_min: Vec<f64>,
     mut col_max: Vec<f64>,
+    mut col_pct_bp: Vec<f64>,
 ) -> () {
     let span_cells: Vec<TableCellInfo> = []
+    let fixed_scanned = false
     for si in 0..sections.len() {
         let rows = sections[si].rows
         let n_rows = rows.len()
-        // Cap column width sampling at first 128 rows so 128-row streaming matches full-DOM column widths 1:1!
-        let sample_end = if n_rows > 128u64 { 128u64 } else { n_rows }
+        if n_rows == 0u64 {
+            continue
+        }
+        if is_fixed_layout && fixed_scanned {
+            break
+        }
+        // TBL-05: In table-layout: fixed, only inspect the first row of the first non-empty section!
+        // In auto layout, cap column width sampling at first 128 rows so 128-row streaming matches full-DOM 1:1.
+        let sample_end = if is_fixed_layout { 1u64 } else if n_rows > 128u64 { 128u64 } else { n_rows }
+        if is_fixed_layout {
+            fixed_scanned = true
+        }
         for ri in 0..sample_end {
             let cells = rows[ri].cells
             for ci in 0..cells.len() {
@@ -13014,9 +13776,11 @@ priv fn measure_section_cols(
                     continue
                 }
                 if cell.is_anon {
-                    let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
-                    col_min[c] = std.f64.max(col_min[c], iw.min_w)
-                    col_max[c] = std.f64.max(col_max[c], std.f64.max(iw.min_w, iw.max_w))
+                    if !is_fixed_layout {
+                        let iw = measure_node_intrinsic(state, fonts, cell.node_id, 0u32)
+                        col_min[c] = std.f64.max(col_min[c], iw.min_w)
+                        col_max[c] = std.f64.max(col_max[c], std.f64.max(iw.min_w, iw.max_w))
+                    }
                     continue
                 }
                 let csid = state.styled.node_style_id(cell.node_id)
@@ -13027,34 +13791,49 @@ priv fn measure_section_cols(
                 let eff_bh = if is_collapse { 0.5 * (cell_bl + cell_br) } else { cell_bl + cell_br }
                 let content_box_add = cell_pad.left + cell_pad.right + eff_bh
 
-                if cs.width.kind == LengthKind.Percent && cs.width.pct > 0.0 {
-                    if col_pct[c] is .None {
-                        col_pct[c] = .Some(cs.width.pct)
-                    }
-                } else if cs.width.resolve_opt(avail_cols_w) is .Some(w) {
-                    let bw = if cs.box_sizing == BoxSizing.BorderBox { w } else { w + content_box_add }
-                    let prev_f = col_fixed[c] ?? 0.0
-                    col_fixed[c] = .Some(std.f64.max(prev_f, bw))
-                } else {
-                    if parse_attr_pct_opt(state.dom, cell.node_id, "width") is .Some(ap) {
+                let can_set_fixed = !is_fixed_layout || (col_pct[c].is_none() && col_fixed[c].is_none())
+                if can_set_fixed {
+                    if cs.width.kind == LengthKind.Percent && cs.width.pct > 0.0 {
                         if col_pct[c] is .None {
-                            col_pct[c] = .Some(ap)
+                            col_pct[c] = .Some(cs.width.pct)
+                            if cs.box_sizing == BoxSizing.ContentBox {
+                                col_pct_bp[c] = std.f64.max(col_pct_bp[c], content_box_add)
+                            }
                         }
-                    } else if parse_attr_length_pt(state.dom, cell.node_id, "width") is .Some(aw) {
-                        let bw = if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add }
-                        let prev_f = col_fixed[c] ?? 0.0
-                        col_fixed[c] = .Some(std.f64.max(prev_f, bw))
+                    } else if cs.width.resolve_opt(avail_cols_w) is .Some(w) {
+                        let bw = if cs.box_sizing == BoxSizing.BorderBox { w } else { w + content_box_add }
+                        if !is_fixed_layout || bw > 0.0 {
+                            let prev_f = col_fixed[c] ?? 0.0
+                            col_fixed[c] = .Some(std.f64.max(prev_f, bw))
+                        }
+                    } else {
+                        if parse_attr_pct_opt(state.dom, cell.node_id, "width") is .Some(ap) {
+                            if col_pct[c] is .None {
+                                col_pct[c] = .Some(ap)
+                                if cs.box_sizing == BoxSizing.ContentBox {
+                                    col_pct_bp[c] = std.f64.max(col_pct_bp[c], content_box_add)
+                                }
+                            }
+                        } else if parse_attr_length_pt(state.dom, cell.node_id, "width") is .Some(aw) {
+                            let bw = if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add }
+                            if !is_fixed_layout || bw > 0.0 {
+                                let prev_f = col_fixed[c] ?? 0.0
+                                col_fixed[c] = .Some(std.f64.max(prev_f, bw))
+                            }
+                        }
                     }
                 }
 
-                let iw = measure_cell_content_intrinsic(state, fonts, cell.node_id)
-                let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
-                let extra_tbl_l = if is_collapse && c == 0u64 { std.f64.max(0.0, 0.5 * (tbl_bl_w - cell_bl)) } else { 0.0 }
-                let extra_tbl_r = if is_collapse && c + 1u64 >= col_min.len() { std.f64.max(0.0, 0.5 * (tbl_br_w - cell_br)) } else { 0.0 }
-                let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim) + extra_tbl_l + extra_tbl_r
-                let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim + extra_tbl_l + extra_tbl_r)
-                col_min[c] = std.f64.max(col_min[c], cell_min)
-                col_max[c] = std.f64.max(col_max[c], cell_max)
+                if !is_fixed_layout {
+                    let iw = measure_cell_content_intrinsic(state, fonts, cell.node_id)
+                    let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
+                    let extra_tbl_l = if is_collapse && c == 0u64 { std.f64.max(0.0, 0.5 * (tbl_bl_w - cell_bl)) } else { 0.0 }
+                    let extra_tbl_r = if is_collapse && c + 1u64 >= col_min.len() { std.f64.max(0.0, 0.5 * (tbl_br_w - cell_br)) } else { 0.0 }
+                    let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim) + extra_tbl_l + extra_tbl_r
+                    let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim + extra_tbl_l + extra_tbl_r)
+                    col_min[c] = std.f64.max(col_min[c], cell_min)
+                    col_max[c] = std.f64.max(col_max[c], cell_max)
+                }
             }
         }
     }
@@ -13115,7 +13894,7 @@ priv fn measure_section_cols(
         }
     }
 
-    // Pass 2b: Spanning cells content min/max and fixed widths (never override pct-constrained columns!)
+    // Pass 2b: Spanning cells content min/max and fixed widths (TBL-20: subtract inner border-spacing!)
     for si in 0..span_cells.len() {
         let cell = span_cells[si]
         let c0 = cell.col.to_u64()
@@ -13128,10 +13907,50 @@ priv fn measure_section_cols(
         let eff_bh = if is_collapse { 0.5 * (cell_bl + cell_br) } else { cell_bl + cell_br }
         let content_box_add = cell_pad.left + cell_pad.right + eff_bh
         let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
+        let inner_sp = if end_c > c0 + 1u64 { spacing_h * (end_c - c0 - 1u64).to_f64() } else { 0.0 }
+
+        if is_fixed_layout {
+            let sp_fixed_opt: Option<f64> = if cs.width.kind != LengthKind.Percent {
+                if cs.width.resolve_opt(avail_cols_w) is .Some(w) {
+                    .Some(if cs.box_sizing == BoxSizing.BorderBox { w } else { w + content_box_add })
+                } else if parse_attr_pct_opt(state.dom, cell.node_id, "width").is_none() {
+                    if parse_attr_length_pt(state.dom, cell.node_id, "width") is .Some(aw) {
+                        .Some(if cs.box_sizing == BoxSizing.BorderBox { aw } else { aw + content_box_add })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if sp_fixed_opt is .Some(raw_fw) {
+                let adj_fw = std.f64.max(0.0, raw_fw - inner_sp)
+                let unconst_cnt: u64 = 0
+                let existing_fw = 0.0
+                for c in c0..end_c {
+                    if col_pct[c].is_none() && col_fixed[c].is_none() {
+                        unconst_cnt = unconst_cnt + 1u64
+                    } else if col_fixed[c] is .Some(fw) {
+                        existing_fw = existing_fw + fw
+                    }
+                }
+                if unconst_cnt > 0u64 && adj_fw > existing_fw {
+                    let each = (adj_fw - existing_fw) / unconst_cnt.to_f64()
+                    for c in c0..end_c {
+                        if col_pct[c].is_none() && col_fixed[c].is_none() {
+                            col_fixed[c] = .Some(each)
+                        }
+                    }
+                }
+            }
+            continue
+        }
 
         let iw = measure_cell_content_intrinsic(state, fonts, cell.node_id)
-        let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim)
-        let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim)
+        let cell_min = std.f64.max(0.0, iw.min_w - collapse_trim - inner_sp)
+        let cell_max = std.f64.max(cell_min, iw.max_w - collapse_trim - inner_sp)
 
         let cur_min = 0.0
         let cur_max = 0.0
@@ -13192,20 +14011,23 @@ priv fn measure_section_cols(
         } else {
             .None
         }
-        if sp_fixed_opt is .Some(sp_fw) && sp_fw > cur_eff + 0.001 {
-            if auto_cnt > 0u64 {
-                let add = (sp_fw - cur_eff) / auto_cnt.to_f64()
-                for c in c0..end_c {
-                    if col_pct[c] is .None && col_fixed[c] is .None {
-                        col_fixed[c] = .Some(col_max[c] + add)
+        if sp_fixed_opt is .Some(raw_sp_fw) {
+            let sp_fw = std.f64.max(0.0, raw_sp_fw - inner_sp)
+            if sp_fw > cur_eff + 0.001 {
+                if auto_cnt > 0u64 {
+                    let add = (sp_fw - cur_eff) / auto_cnt.to_f64()
+                    for c in c0..end_c {
+                        if col_pct[c] is .None && col_fixed[c] is .None {
+                            col_fixed[c] = .Some(col_max[c] + add)
+                        }
                     }
-                }
-            } else if fixed_only_cnt > 0u64 {
-                let add = (sp_fw - cur_eff) / fixed_only_cnt.to_f64()
-                for c in c0..end_c {
-                    if col_pct[c] is .None {
-                        if col_fixed[c] is .Some(fw) {
-                            col_fixed[c] = .Some(fw + add)
+                } else if fixed_only_cnt > 0u64 {
+                    let add = (sp_fw - cur_eff) / fixed_only_cnt.to_f64()
+                    for c in c0..end_c {
+                        if col_pct[c] is .None {
+                            if col_fixed[c] is .Some(fw) {
+                                col_fixed[c] = .Some(fw + add)
+                            }
                         }
                     }
                 }
@@ -13215,7 +14037,9 @@ priv fn measure_section_cols(
 }
 
 priv fn table_clamp_border_side(b: BorderSide) -> BorderSide {
-    if b.style == BorderStyle.None || b.width <= 0.0 {
+    if b.style == BorderStyle.Hidden {
+        BorderSide { width: 0.0, style: BorderStyle.Hidden, color: Color.transparent() }
+    } else if b.style == BorderStyle.None || b.width <= 0.0 {
         BorderSide.none()
     } else {
         BorderSide { width: blink_clamp_line_width(b.width), style: b.style, color: b.color }
@@ -13223,25 +14047,24 @@ priv fn table_clamp_border_side(b: BorderSide) -> BorderSide {
 }
 
 priv fn border_collapse_rank(b: BorderSide) -> i32 {
+    if b.style == BorderStyle.Hidden {
+        return 1_000_000_000i32
+    }
     if b.style == BorderStyle.None || b.width <= 0.0 {
         return 0
     }
     let w_rank = (blink_clamp_line_width(b.width) * 100.0).to_i32() * 10
-    let s_rank = match b.style {
-        BorderStyle.Double => 8
-        BorderStyle.Solid => 7
-        BorderStyle.Dashed => 6
-        BorderStyle.Dotted => 5
-        BorderStyle.Ridge => 4
-        BorderStyle.Outset => 3
-        BorderStyle.Groove => 2
-        BorderStyle.Inset => 1
-        BorderStyle.None => 0
-    }
+    let s_rank = border_collapse_style_rank(b.style)
     w_rank + s_rank
 }
 
 priv fn table_win_border(a: BorderSide, b: BorderSide) -> BorderSide {
+    if a.style == BorderStyle.Hidden {
+        return a
+    }
+    if b.style == BorderStyle.Hidden {
+        return b
+    }
     if a.width <= 0.0 || a.style == BorderStyle.None {
         return b
     }
@@ -13323,6 +14146,9 @@ priv fn resolve_cell_style_cached(
 }
 
 priv fn resolve_collapse_side(cell_side: BorderSide, nbr_side: BorderSide, strict_win: bool) -> (BorderSide, bool) {
+    if cell_side.style == BorderStyle.Hidden || nbr_side.style == BorderStyle.Hidden {
+        return (BorderSide.none(), false)
+    }
     let c_none = cell_side.width <= 0.0 || cell_side.style == BorderStyle.None
     let n_none = nbr_side.width <= 0.0 || nbr_side.style == BorderStyle.None
     if c_none {
@@ -13472,9 +14298,8 @@ priv fn table_rowspan_h_neighbor(
     is_left: bool,
 ) -> BorderSide {
     let out = BorderSide.none()
-    let check_start = if ri > 8u64 { ri - 8u64 } else { 0u64 }
     let side = if is_left { 3u8 } else { 2u8 }
-    for ar in check_start..ri {
+    for ar in 0..ri {
         let a_cells = rows[ar].cells
         for ai in 0..a_cells.len() {
             let ac = a_cells[ai]
@@ -13514,7 +14339,11 @@ priv fn layout_table_row_cells(
     avail_h: f64,
     inherited_href: str,
     mut cell_style_cache: Vec<CellStyleCacheEntry>,
+    collapsed_grid_opt: Option<CollapsedBorderGrid>,
+    global_row: u64,
+    record_col_spans: bool,
 ) -> (Vec<LayoutBox>, f64) {
+    let _ = col_bgs
     let n_rows = rows.len()
     let num_cols = col_w.len()
     let tr = rows[ri]
@@ -13525,7 +14354,7 @@ priv fn layout_table_row_cells(
         let cell = tr.cells[ci]
         let c0 = cell.col.to_u64()
         let cspan = cell.colspan.to_u64()
-        let rspan = cell.rowspan.to_u64()
+        let rspan = std.num.min(cell.rowspan.to_u64(), n_rows - ri)
         let end_c = std.num.min(num_cols, c0 + cspan)
         let span_w = 0.0
         for c in c0..end_c {
@@ -13537,126 +14366,169 @@ priv fn layout_table_row_cells(
 
         let cell_sid = if cell.is_anon { 0u32 } else { state.styled.node_style_id(cell.node_id) }
         let cs_cell = state.styled.pool.styles[cell_sid.to_u64()]
+        let cell_empty_cells = cs_cell.empty_cells
         let cell_bt_side = if cell.is_anon { BorderSide.none() } else { table_clamp_border_side(cs_cell.border_top) }
         let cell_bb_side = if cell.is_anon { BorderSide.none() } else { table_clamp_border_side(cs_cell.border_bottom) }
         let cell_bl_side = if cell.is_anon { BorderSide.none() } else { table_clamp_border_side(cs_cell.border_left) }
         let cell_br_side = if cell.is_anon { BorderSide.none() } else { table_clamp_border_side(cs_cell.border_right) }
-        let cell_bt_full = cell_bt_side.width
-        let cell_bb_full = cell_bb_side.width
-        let cell_bl_full = cell_bl_side.width
-        let cell_br_full = cell_br_side.width
+        let cell_bt_full = border_side_w(cell_bt_side)
+        let cell_bb_full = border_side_w(cell_bb_side)
+        let cell_bl_full = border_side_w(cell_bl_side)
+        let cell_br_full = border_side_w(cell_br_side)
 
         let win_top = cell_bt_side
         let win_bot = cell_bb_side
         let win_left = cell_bl_side
         let win_right = cell_br_side
-        let paint_top = win_top.width > 0.0
-        let paint_bot = win_bot.width > 0.0
-        let paint_left = win_left.width > 0.0
-        let paint_right = win_right.width > 0.0
+        let paint_top = border_side_w(win_top) > 0.0
+        let paint_bot = border_side_w(win_bot) > 0.0
+        let paint_left = border_side_w(win_left) > 0.0
+        let paint_right = border_side_w(win_right) > 0.0
+
+        let half_wt = cell_bt_full
+        let half_wb = cell_bb_full
+        let half_wl = cell_bl_full
+        let half_wr = cell_br_full
+        let use_grid = false
 
         if is_collapse {
-            if ri == 0u64 {
-                if has_prev_sec {
-                    let prev_b = BorderSide.none()
-                    for c in c0..std.num.min(end_c, prev_sec_bot.len()) {
-                        prev_b = table_win_border(prev_b, prev_sec_bot[c])
+            if collapsed_grid_opt is .Some(grid) {
+                use_grid = true
+                let r0 = global_row
+                let r1 = std.num.min(grid.num_rows, r0 + rspan)
+                let g_nc = grid.num_cols
+                let vstride = g_nc + 1u64
+                let max_t = 0.0
+                let max_b = 0.0
+                for c in c0..end_c {
+                    if r0 <= grid.num_rows && c < g_nc {
+                        max_t = std.f64.max(max_t, grid_edge_eff_w(grid.h_edges[r0 * g_nc + c]))
                     }
-                    let (wt, pt) = resolve_collapse_side(cell_bt_side, prev_b, true)
-                    win_top = wt; paint_top = pt
-                } else {
-                    win_top = table_win_border(cell_bt_side, tbl_bt)
-                    paint_top = win_top.width > 0.0
+                    if r1 <= grid.num_rows && c < g_nc {
+                        max_b = std.f64.max(max_b, grid_edge_eff_w(grid.h_edges[r1 * g_nc + c]))
+                    }
                 }
+                let max_s = 0.0
+                let max_e = 0.0
+                for r in r0..r1 {
+                    if c0 <= g_nc {
+                        max_s = std.f64.max(max_s, grid_edge_eff_w(grid.v_edges[r * vstride + c0]))
+                    }
+                    if end_c <= g_nc {
+                        max_e = std.f64.max(max_e, grid_edge_eff_w(grid.v_edges[r * vstride + end_c]))
+                    }
+                }
+                half_wt = max_t * 0.5
+                half_wb = max_b * 0.5
+                half_wl = if is_rtl { max_e * 0.5 } else { max_s * 0.5 }
+                half_wr = if is_rtl { max_s * 0.5 } else { max_e * 0.5 }
+                // Grid paints all collapsed borders on TableRow; suppress per-cell border painting!
+                paint_top = false
+                paint_bot = false
+                paint_left = false
+                paint_right = false
             } else {
-                let above_b = BorderSide.none()
-                let fast_ok = !has_rowspan && cspan == 1u64 && ci < rows[ri - 1u64].cells.len()
-                    && rows[ri - 1u64].cells[ci].col.to_u64() == c0
-                    && rows[ri - 1u64].cells[ci].colspan == 1u16
-                    && rows[ri - 1u64].cells[ci].rowspan == 1u16
-                if fast_ok {
-                    above_b = table_node_clamped_border(state, rows[ri - 1u64].cells[ci].node_id, 1u8)
+                if ri == 0u64 {
+                    if has_prev_sec {
+                        let prev_b = BorderSide.none()
+                        for c in c0..std.num.min(end_c, prev_sec_bot.len()) {
+                            prev_b = table_win_border(prev_b, prev_sec_bot[c])
+                        }
+                        let (wt, pt) = resolve_collapse_side(cell_bt_side, prev_b, true)
+                        win_top = wt; paint_top = pt
+                    } else {
+                        win_top = table_win_border(cell_bt_side, tbl_bt)
+                        paint_top = border_side_w(win_top) > 0.0
+                    }
                 } else {
-                    let check_start = if has_rowspan { (if ri > 8u64 { ri - 8u64 } else { 0u64 }) } else { ri - 1u64 }
-                    for ar in check_start..ri {
-                        let a_cells = rows[ar].cells
-                        for ai in 0..a_cells.len() {
-                            let ac = a_cells[ai]
-                            let ac0 = ac.col.to_u64()
-                            if ar + ac.rowspan.to_u64() == ri && ac0 < end_c && ac0 + ac.colspan.to_u64() > c0 {
-                                above_b = table_win_border(above_b, table_node_clamped_border(state, ac.node_id, 1u8))
+                    let above_b = BorderSide.none()
+                    let fast_ok = !has_rowspan && cspan == 1u64 && ci < rows[ri - 1u64].cells.len()
+                        && rows[ri - 1u64].cells[ci].col.to_u64() == c0
+                        && rows[ri - 1u64].cells[ci].colspan == 1u16
+                        && rows[ri - 1u64].cells[ci].rowspan == 1u16
+                    if fast_ok {
+                        above_b = table_node_clamped_border(state, rows[ri - 1u64].cells[ci].node_id, 1u8)
+                    } else {
+                        let check_start = if has_rowspan { 0u64 } else { ri - 1u64 }
+                        for ar in check_start..ri {
+                            let a_cells = rows[ar].cells
+                            for ai in 0..a_cells.len() {
+                                let ac = a_cells[ai]
+                                let ac0 = ac.col.to_u64()
+                                if ar + ac.rowspan.to_u64() == ri && ac0 < end_c && ac0 + ac.colspan.to_u64() > c0 {
+                                    above_b = table_win_border(above_b, table_node_clamped_border(state, ac.node_id, 1u8))
+                                }
                             }
                         }
                     }
+                    let (wt, pt) = resolve_collapse_side(cell_bt_side, above_b, true)
+                    win_top = wt; paint_top = pt
                 }
-                let (wt, pt) = resolve_collapse_side(cell_bt_side, above_b, true)
-                win_top = wt; paint_top = pt
-            }
 
-            let below_r = ri + rspan
-            if below_r < n_rows {
-                let below_t = BorderSide.none()
-                let b_cells = rows[below_r].cells
-                if !has_rowspan && cspan == 1u64 && ci < b_cells.len() && b_cells[ci].col.to_u64() == c0 && b_cells[ci].colspan == 1u16 {
-                    below_t = table_node_clamped_border(state, b_cells[ci].node_id, 0u8)
-                } else {
-                    for bi in 0..b_cells.len() {
-                        let bc = b_cells[bi]
-                        let bc0 = bc.col.to_u64()
-                        if bc0 < end_c && bc0 + bc.colspan.to_u64() > c0 {
-                            below_t = table_win_border(below_t, table_node_clamped_border(state, bc.node_id, 0u8))
+                let below_r = ri + rspan
+                if below_r < n_rows {
+                    let below_t = BorderSide.none()
+                    let b_cells = rows[below_r].cells
+                    if !has_rowspan && cspan == 1u64 && ci < b_cells.len() && b_cells[ci].col.to_u64() == c0 && b_cells[ci].colspan == 1u16 {
+                        below_t = table_node_clamped_border(state, b_cells[ci].node_id, 0u8)
+                    } else {
+                        for bi in 0..b_cells.len() {
+                            let bc = b_cells[bi]
+                            let bc0 = bc.col.to_u64()
+                            if bc0 < end_c && bc0 + bc.colspan.to_u64() > c0 {
+                                below_t = table_win_border(below_t, table_node_clamped_border(state, bc.node_id, 0u8))
+                            }
                         }
                     }
-                }
-                let (wb, pb) = resolve_collapse_side(cell_bb_side, below_t, false)
-                win_bot = wb; paint_bot = pb
-            } else if has_next_sec {
-                let next_t = BorderSide.none()
-                for c in c0..std.num.min(end_c, next_sec_top.len()) {
-                    next_t = table_win_border(next_t, next_sec_top[c])
-                }
-                let (wb, pb) = resolve_collapse_side(cell_bb_side, next_t, false)
-                win_bot = wb; paint_bot = pb
-            } else {
-                win_bot = table_win_border(cell_bb_side, tbl_bb)
-                paint_bot = win_bot.width > 0.0
-            }
-
-            if c0 == 0u64 {
-                win_left = table_win_border(cell_bl_side, tbl_bl)
-                paint_left = win_left.width > 0.0
-            } else {
-                let left_r = if ci > 0u64 && tr.cells[ci - 1u64].col.to_u64() + tr.cells[ci - 1u64].colspan.to_u64() == c0 {
-                    table_node_clamped_border(state, tr.cells[ci - 1u64].node_id, 3u8)
-                } else if has_rowspan {
-                    table_rowspan_h_neighbor(state, rows, ri, c0, true)
+                    let (wb, pb) = resolve_collapse_side(cell_bb_side, below_t, false)
+                    win_bot = wb; paint_bot = pb
+                } else if has_next_sec {
+                    let next_t = BorderSide.none()
+                    for c in c0..std.num.min(end_c, next_sec_top.len()) {
+                        next_t = table_win_border(next_t, next_sec_top[c])
+                    }
+                    let (wb, pb) = resolve_collapse_side(cell_bb_side, next_t, false)
+                    win_bot = wb; paint_bot = pb
                 } else {
-                    BorderSide.none()
+                    win_bot = table_win_border(cell_bb_side, tbl_bb)
+                    paint_bot = border_side_w(win_bot) > 0.0
                 }
-                let (wl, pl) = resolve_collapse_side(cell_bl_side, left_r, true)
-                win_left = wl; paint_left = pl
-            }
 
-            if end_c >= num_cols {
-                win_right = table_win_border(cell_br_side, tbl_br)
-                paint_right = win_right.width > 0.0
-            } else {
-                let right_l = if ci + 1u64 < nc && tr.cells[ci + 1u64].col.to_u64() == end_c {
-                    table_node_clamped_border(state, tr.cells[ci + 1u64].node_id, 2u8)
-                } else if has_rowspan {
-                    table_rowspan_h_neighbor(state, rows, ri, end_c, false)
+                if c0 == 0u64 {
+                    win_left = table_win_border(cell_bl_side, tbl_bl)
+                    paint_left = border_side_w(win_left) > 0.0
                 } else {
-                    BorderSide.none()
+                    let left_r = if ci > 0u64 && tr.cells[ci - 1u64].col.to_u64() + tr.cells[ci - 1u64].colspan.to_u64() == c0 {
+                        table_node_clamped_border(state, tr.cells[ci - 1u64].node_id, 3u8)
+                    } else if has_rowspan {
+                        table_rowspan_h_neighbor(state, rows, ri, c0, true)
+                    } else {
+                        BorderSide.none()
+                    }
+                    let (wl, pl) = resolve_collapse_side(cell_bl_side, left_r, true)
+                    win_left = wl; paint_left = pl
                 }
-                let (wr, pr) = resolve_collapse_side(cell_br_side, right_l, false)
-                win_right = wr; paint_right = pr
+
+                if end_c >= num_cols {
+                    win_right = table_win_border(cell_br_side, tbl_br)
+                    paint_right = border_side_w(win_right) > 0.0
+                } else {
+                    let right_l = if ci + 1u64 < nc && tr.cells[ci + 1u64].col.to_u64() == end_c {
+                        table_node_clamped_border(state, tr.cells[ci + 1u64].node_id, 2u8)
+                    } else if has_rowspan {
+                        table_rowspan_h_neighbor(state, rows, ri, end_c, false)
+                    } else {
+                        BorderSide.none()
+                    }
+                    let (wr, pr) = resolve_collapse_side(cell_br_side, right_l, false)
+                    win_right = wr; paint_right = pr
+                }
+                half_wt = border_side_w(win_top) * 0.5
+                half_wb = border_side_w(win_bot) * 0.5
+                half_wl = border_side_w(win_left) * 0.5
+                half_wr = border_side_w(win_right) * 0.5
             }
         }
-
-        let half_wt = if is_collapse { win_top.width * 0.5 } else { cell_bt_full }
-        let half_wb = if is_collapse { win_bot.width * 0.5 } else { cell_bb_full }
-        let half_wl = if is_collapse { win_left.width * 0.5 } else { cell_bl_full }
-        let half_wr = if is_collapse { win_right.width * 0.5 } else { cell_br_full }
 
         let cell_layout_w = if is_collapse {
             span_w + (cell_bl_full - half_wl) + (cell_br_full - half_wr)
@@ -13786,12 +14658,12 @@ priv fn layout_table_row_cells(
             }
         }
 
-        let col_bg = if c0 < col_bgs.len() { col_bgs[c0] } else { Color.transparent() }
-        if is_collapse || !col_bg.is_transparent() {
-            let p_bt = if is_collapse { (if paint_top { win_top } else { BorderSide.none() }) } else { state.styled.pool.styles[cb.style_id.to_u64()].border_top }
-            let p_bb = if is_collapse { (if paint_bot { win_bot } else { BorderSide.none() }) } else { state.styled.pool.styles[cb.style_id.to_u64()].border_bottom }
-            let p_bl = if is_collapse { (if paint_left { win_left } else { BorderSide.none() }) } else { state.styled.pool.styles[cb.style_id.to_u64()].border_left }
-            let p_br = if is_collapse { (if paint_right { win_right } else { BorderSide.none() }) } else { state.styled.pool.styles[cb.style_id.to_u64()].border_right }
+        // TBL-03: never copy col_bgs onto cell background_color; <col>/<colgroup> paint under section/row/cell!
+        if is_collapse {
+            let p_bt = if !use_grid && paint_top { win_top } else { BorderSide.none() }
+            let p_bb = if !use_grid && paint_bot { win_bot } else { BorderSide.none() }
+            let p_bl = if !use_grid && paint_left { win_left } else { BorderSide.none() }
+            let p_br = if !use_grid && paint_right { win_right } else { BorderSide.none() }
             cb.style_id = resolve_cell_style_cached(
                 mut state,
                 mut cell_style_cache,
@@ -13800,9 +14672,26 @@ priv fn layout_table_row_cells(
                 p_bb,
                 p_bl,
                 p_br,
-                col_bg,
+                Color.transparent(),
                 is_collapse,
             )
+        }
+        // TBL-17: empty-cells: hide suppresses border & background of empty cells in separate mode
+        if !is_collapse && !cell.is_anon && cell_empty_cells == EmptyCells.Hide
+            && cb.run_len == 0u16 && cb.children.is_empty()
+        {
+            let has_media = cb.extra_id != BOX_EXTRA_NONE
+                && cb.extra_id.to_u64() < state.extras.len()
+                && (state.extras[cb.extra_id.to_u64()].image_id.is_some()
+                    || !state.extras[cb.extra_id.to_u64()].svg_commands.is_empty())
+            if !has_media {
+                cb.flags = cb.flags | BOX_FLAG_EMPTY_CELL_HIDDEN
+            }
+        }
+        if record_col_spans {
+            let ceidx = box_extra_ensure(mut cb, mut state.extras)
+            state.extras[ceidx].cell_col_start = c0.to_u32()
+            state.extras[ceidx].cell_col_end = end_c.to_u32()
         }
         cb.kind = BoxKind.TableCell
         if rspan == 1u64 {
@@ -13810,6 +14699,8 @@ priv fn layout_table_row_cells(
         }
         cells_out.push(move cb)
     }
+    // TBL-07: true vertical-align: baseline alignment across cells in the row
+    cur_rh = apply_row_baseline_alignment(mut state, fonts, tr, mut cells_out, cur_rh)
     if tr.node_id != DOM_NONE {
         let tr_sid = state.styled.node_style_id(tr.node_id)
         let tr_st = state.styled.pool.styles[tr_sid.to_u64()]
@@ -13880,6 +14771,9 @@ priv fn layout_table_single_row_placed(
     row_x: f64,
     row_y: f64,
     mut cell_style_cache: Vec<CellStyleCacheEntry>,
+    collapsed_grid_opt: Option<CollapsedBorderGrid>,
+    global_row: u64,
+    record_col_spans: bool,
 ) -> LayoutBox {
     let num_cols = col_w.len()
     let tr = rows[ri]
@@ -13887,6 +14781,7 @@ priv fn layout_table_single_row_placed(
         mut state, mut fonts, rows, ri, col_x, col_w, col_bgs, spacing_h, is_collapse, is_rtl, false,
         has_prev_sec, has_next_sec, prev_sec_bot, next_sec_top,
         tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
+        collapsed_grid_opt, global_row, record_col_spans,
     )
     let tr_sid = if tr.node_id != DOM_NONE { state.styled.node_style_id(tr.node_id) } else { 0u32 }
     for ci in 0..cells_out.len() {
@@ -13901,8 +14796,13 @@ priv fn layout_table_single_row_placed(
         0u16,
         move cells_out,
     )
+    if collapsed_grid_opt is .Some(grid) {
+        let reidx = box_extra_ensure(mut row_box, mut state.extras)
+        state.extras[reidx].collapsed_row_edges = .Some(make_row_collapsed_edges(grid, global_row, col_x, col_w, is_rtl))
+    }
     if tr.node_id != DOM_NONE {
         attach_node_metadata(mut state, mut row_box, tr.node_id, inherited_href)
+        attach_bg_image(mut state, mut fonts, mut row_box)
     }
     row_box
 }
@@ -14042,6 +14942,9 @@ priv fn layout_one_lazy_row_in_state(
         lazy.sections[sec_idx].row_x,
         0.0,
         mut lazy.cell_style_cache,
+        .None,
+        0u64,
+        false,
     )
     // Rows are visited in order, but a page break can force the same row to be laid out again.
     if ri < lazy.sections[sec_idx].reported_rows {
@@ -14396,6 +15299,9 @@ pub fn lazy_table_layout_eof_tail(
                         lazy.sections[sec_idx].table_w,
                         lazy.sections[sec_idx].avail_h,
                         lazy.sections[sec_idx].inherited_href,
+                        .None,
+                        0u64,
+                        false,
                     )
                     extra_footers.push(move fb)
                 }
@@ -14478,6 +15384,9 @@ priv fn layout_table_section(
     table_w: f64,
     avail_h: f64,
     inherited_href: str,
+    collapsed_grid_opt: Option<CollapsedBorderGrid>,
+    sec_global_row: u64,
+    record_col_spans: bool,
 ) -> LayoutBox {
     let n_rows = sec.rows.len()
     let num_cols = col_w.len()
@@ -14591,13 +15500,16 @@ priv fn layout_table_section(
                 row_x,
                 single_cur_y,
                 mut cell_style_cache,
+                collapsed_grid_opt,
+                sec_global_row + ri,
+                record_col_spans,
             )
             let cur_rh = row_box.rect.h
             row_boxes.push(move row_box)
             single_cur_y = single_cur_y + cur_rh + spacing_v
         }
         let sec_h = if n_rows > 0u64 { std.f64.max(0.0, single_cur_y - spacing_v) } else { 0.0 }
-        return make_layout_box(
+        let sec_b = make_layout_box(
             sec.kind,
             Rect { x: row_x, y: 0.0, w: table_w, h: sec_h },
             sec.style_id,
@@ -14606,9 +15518,16 @@ priv fn layout_table_section(
             0u16,
             move row_boxes,
         )
+        if sec.node_id is .Some(snid) {
+            attach_bg_image(mut state, mut fonts, mut sec_b)
+            let _ = snid
+        }
+        return sec_b
     }
 
     let row_h: Vec<f64> = Vec.filled<f64>(n_rows, 0.0)
+    let row_constrained: Vec<bool> = Vec.filled<bool>(n_rows, false)
+    let row_has_rowspan_start: Vec<bool> = Vec.filled<bool>(n_rows, false)
     let row_cell_boxes: Vec<Vec<LayoutBox>> = Vec.with_capacity<Vec<LayoutBox>>(n_rows)
     let row_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(n_rows)
 
@@ -14617,28 +15536,103 @@ priv fn layout_table_section(
             mut state, mut fonts, sec.rows.view_of(), ri, col_x, col_w, col_bgs, spacing_h, is_collapse, is_rtl, true,
             has_prev_sec, has_next_sec, prev_sec_bot, next_sec_top,
             tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
+            collapsed_grid_opt, sec_global_row + ri, record_col_spans,
         )
         row_h[ri] = cur_rh
+        let tr = sec.rows[ri]
+        if tr.node_id != DOM_NONE {
+            let tr_st = state.styled.pool.styles[state.styled.node_style_id(tr.node_id).to_u64()]
+            if tr_st.height.kind == LengthKind.Pt {
+                row_constrained[ri] = true
+            }
+        }
+        for ci in 0..tr.cells.len() {
+            let cell = tr.cells[ci]
+            let eff_rs = std.num.min(cell.rowspan.to_u64(), n_rows - ri)
+            if eff_rs > 1u64 {
+                row_has_rowspan_start[ri] = true
+            } else if !cell.is_anon {
+                let cs = state.styled.pool.styles[state.styled.node_style_id(cell.node_id).to_u64()]
+                if cs.height.kind == LengthKind.Pt {
+                    row_constrained[ri] = true
+                }
+            }
+        }
         row_cell_boxes.push(move cells_out)
     }
 
+    // TBL-06: Blink DistributeRowspanCellToRows -> DistributeExcessBlockSizeToRows
+    let rspan_cells: Vec<(u64, u64, u64, f64)> = []
     for ri in 0..n_rows {
         let tr = sec.rows[ri]
         for ci in 0..tr.cells.len() {
             let cell = tr.cells[ci]
-            let rspan = cell.rowspan.to_u64()
+            let rspan = std.num.min(cell.rowspan.to_u64(), n_rows - ri)
             if rspan > 1u64 {
-                let end_r = std.num.min(n_rows, ri + rspan)
-                let span_h = 0.0
-                for r in ri..end_r {
-                    span_h = span_h + row_h[r]
+                rspan_cells.push((ri, ri + rspan, rspan, row_cell_boxes[ri][ci].rect.h))
+            }
+        }
+    }
+    // Sort by (end_r, rspan) ascending as in Blink table_layout_utils.cc:1548
+    for i in 1..rspan_cells.len() {
+        let key = rspan_cells[i]
+        let j = i
+        while j > 0u64 && (rspan_cells[j - 1u64].1 > key.1 || (rspan_cells[j - 1u64].1 == key.1 && rspan_cells[j - 1u64].2 > key.2)) {
+            rspan_cells[j] = rspan_cells[j - 1u64]
+            j = j - 1u64
+        }
+        rspan_cells[j] = key
+    }
+    for k in 0..rspan_cells.len() {
+        let (ri, end_r, _, ch) = rspan_cells[k]
+        let span_h = 0.0
+        for r in ri..end_r {
+            span_h = span_h + row_h[r]
+        }
+        if end_r > ri + 1u64 {
+            span_h = span_h + spacing_v * (end_r - ri - 1u64).to_f64()
+        }
+        if ch <= span_h + 0.001 || end_r <= ri {
+            continue
+        }
+        let excess = ch - span_h
+        // Step 2: rows in (ri+1)..end_r that start another rowspan
+        let orig_rs_cnt: u64 = 0u64
+        for r in (ri + 1u64)..end_r {
+            if row_has_rowspan_start[r] { orig_rs_cnt = orig_rs_cnt + 1u64 }
+        }
+        if orig_rs_cnt > 0u64 {
+            let add = excess / orig_rs_cnt.to_f64()
+            for r in (ri + 1u64)..end_r {
+                if row_has_rowspan_start[r] { row_h[r] = row_h[r] + add }
+            }
+            continue
+        }
+        // Step 3: unconstrained non-empty rows grow proportionally to current height
+        let unconst_sum = 0.0
+        let non_empty_sum = 0.0
+        for r in ri..end_r {
+            if row_h[r] > 0.001 {
+                non_empty_sum = non_empty_sum + row_h[r]
+                if !row_constrained[r] {
+                    unconst_sum = unconst_sum + row_h[r]
                 }
-                if end_r > ri + 1u64 {
-                    span_h = span_h + spacing_v * (end_r - ri - 1u64).to_f64()
+            }
+        }
+        if unconst_sum > 0.001 {
+            for r in ri..end_r {
+                if !row_constrained[r] && row_h[r] > 0.001 {
+                    row_h[r] = row_h[r] + excess * (row_h[r] / unconst_sum)
                 }
-                let ch = row_cell_boxes[ri][ci].rect.h
-                if ch > span_h && end_r > ri {
-                    row_h[end_r - 1u64] = row_h[end_r - 1u64] + (ch - span_h)
+            }
+        } else if non_empty_sum <= 0.001 {
+            // Step 4: all spanned rows are empty -> add to last spanned row
+            row_h[end_r - 1u64] = row_h[end_r - 1u64] + excess
+        } else {
+            // Step 5: all non-empty rows are constrained -> grow proportionally across all non-empty rows
+            for r in ri..end_r {
+                if row_h[r] > 0.001 {
+                    row_h[r] = row_h[r] + excess * (row_h[r] / non_empty_sum)
                 }
             }
         }
@@ -14673,8 +15667,13 @@ priv fn layout_table_section(
             0u16,
             move cells_in,
         )
+        if collapsed_grid_opt is .Some(grid) {
+            let reidx = box_extra_ensure(mut row_box, mut state.extras)
+            state.extras[reidx].collapsed_row_edges = .Some(make_row_collapsed_edges(grid, sec_global_row + ri, col_x, col_w, is_rtl))
+        }
         if tr.node_id != DOM_NONE {
             attach_node_metadata(mut state, mut row_box, tr.node_id, inherited_href)
+            attach_bg_image(mut state, mut fonts, mut row_box)
         }
         row_boxes.push(move row_box)
         cur_y = cur_y + rh + spacing_v
@@ -14682,7 +15681,7 @@ priv fn layout_table_section(
     }
 
     let sec_h = if n_rows > 0u64 { std.f64.max(0.0, cur_y - spacing_v) } else { 0.0 }
-    make_layout_box(
+    let sec_b = make_layout_box(
         sec.kind,
         Rect { x: row_x, y: 0.0, w: table_w, h: sec_h },
         sec.style_id,
@@ -14691,6 +15690,11 @@ priv fn layout_table_section(
         0u16,
         move row_boxes,
     )
+    if sec.node_id is .Some(snid) {
+        attach_bg_image(mut state, mut fonts, mut sec_b)
+        let _ = snid
+    }
+    sec_b
 }
 
 // ============================================================================

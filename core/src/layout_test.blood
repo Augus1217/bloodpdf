@@ -1873,12 +1873,42 @@ test "layout wave2 table caption-side bottom rowspan-0 colgroup background and b
     // rowspan="0" spans all 3 rows (exact sum of row heights)
     let c2 = lt_must_id(lo, "c2")
     assert lt_approx(c0.rect.h, c1.rect.h + c2.rect.h + c3.rect.h, 0.5)
-    // <col> background propagated to transparent cell c0
-    assert lo.style_pool.styles[c0.style_id.to_u64()].background_color == Color.rgb(254u8, 243u8, 199u8)
-    // Border-collapse conflict: 4pt (Blink ClampLineWidth -> 5px = 3.75pt) red on c1 beats 1pt (0.75pt) blue on c0
-    assert lo.style_pool.styles[c0.style_id.to_u64()].border_right.style == BorderStyle.None
+    // TBL-03: <col> background lives in section table_part_bgs (paints UNDER section/row/cell, NOT copied onto cell!)
+    assert lo.style_pool.styles[c0.style_id.to_u64()].background_color.is_transparent()
+    let tbl = lt_must_id(lo, "tbl")
+    let found_col_bg = false
+    for ci in 0..tbl.children.len() {
+        let sec = tbl.children[ci]
+        if sec.kind == BoxKind.TableBodyGroup && sec.extra_id != BOX_EXTRA_NONE {
+            let bgs = lo.extras[sec.extra_id.to_u64()].table_part_bgs.view_of()
+            for li in 0..bgs.len() {
+                if lo.style_pool.styles[bgs[li].style_id.to_u64()].background_color == Color.rgb(254u8, 243u8, 199u8) {
+                    found_col_bg = true
+                }
+            }
+        }
+    }
+    assert found_col_bg
+    // TBL-01/11: Border-collapse conflict resolved in 2D row collapsed grid:
+    // 4pt (Blink ClampLineWidth -> 5px = 3.75pt) red on c1 beats 1pt (0.75pt) blue on c0
     assert lt_approx(box_border(c0, lo.edge_pool).right, 1.875, 0.01)
-    assert lt_approx(lo.style_pool.styles[c1.style_id.to_u64()].border_left.width, 3.75, 0.01)
+    let found_v_edge = false
+    for ci in 0..tbl.children.len() {
+        let sec = tbl.children[ci]
+        if sec.kind == BoxKind.TableBodyGroup && !sec.children.is_empty() {
+            let r0 = sec.children[0]
+            if r0.extra_id != BOX_EXTRA_NONE {
+                if lo.extras[r0.extra_id.to_u64()].collapsed_row_edges is .Some(cre) {
+                    if cre.vert_edges.len() >= 2u64 {
+                        assert lt_approx(cre.vert_edges[1].side.width, 3.75, 0.01)
+                        assert cre.vert_edges[1].side.color == Color.rgb(255u8, 0u8, 0u8)
+                        found_v_edge = true
+                    }
+                }
+            }
+        }
+    }
+    assert found_v_edge
 }
 
 test "layout wave2 multi-column layout balances columns and paints column-rule lines" {
@@ -4480,4 +4510,167 @@ test "wave4 blink parity inline chrome, whitespace, nowrap, vertical-align, elli
     let r24_1 = lt_runs(t24.children[1], lo)
     assert r24_0.len() == 2u64 && r24_1.len() == 2u64
     assert lt_approx(r24_0[1].x, r24_1[1].x, 0.2)
+}
+
+test "layout blink table parity collapsed grid fixed auto rowspan valign caption empty-cells (TBL-01..20)" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+
+      /* TBL-01 & TBL-12: tr/section/col/table collapse + border-style: hidden */
+      #t01 { border-collapse: collapse; width: 300px; border: 4px solid #dc2626; }
+      #t01 col.sep { border-right: 4px solid #9333ea; }
+      #t01 tbody tr { border-bottom: 2px solid #dc2626; }
+      #t01 tfoot { border-top: 4px solid #16a34a; }
+      #t01 td.hid { border-style: hidden; }
+      #t01 td { padding: 4px; }
+
+      /* TBL-05: fixed layout (4 rules) */
+      #t05_auto { table-layout: fixed; border-collapse: collapse; }
+      #t05_scale { table-layout: fixed; width: 360px; border-collapse: collapse; }
+      #t05_row2 { table-layout: fixed; width: 360px; border-collapse: collapse; }
+      #t05_zero { table-layout: fixed; width: 300px; border-collapse: collapse; }
+
+      /* TBL-06: proportional rowspan excess height distribution */
+      #t06 { border-collapse: collapse; width: 200px; }
+      #t06 td { padding: 4px; border: 1px solid #111; }
+      #t06 td.rs3 { height: 180px; }
+
+      /* TBL-07: baseline alignment + tr/tbody inheritance */
+      #t07 { border-collapse: collapse; width: 300px; }
+      #t07 td { vertical-align: baseline; padding: 6px; height: 60px; }
+
+      /* TBL-11: rowspan > 8 + distinct multi-segment span borders */
+      #t11 { border-collapse: collapse; width: 300px; }
+      #t11 td { border: 1px solid #cbd5e1; padding: 2px; }
+      #t11 td.rs10 { border-right: 5px solid #dc2626; }
+      #t11 td.r9 { border-left: 5px solid #2563eb; }
+
+      /* TBL-13: auto-width table with % column */
+      #t13 { border-collapse: collapse; }
+      #t13 td { padding: 4px; border: 1px solid #111; }
+
+      /* TBL-16 & TBL-20: caption outside grid + wide caption expands + override + colspan spacing */
+      #t16 { caption-side: bottom; border: 3px solid #dc2626; width: 200px; }
+      #t16 caption { caption-side: top; }
+      #t16w { border-collapse: separate; border-spacing: 16px; border: 2px solid #111; }
+      #t16w caption { white-space: nowrap; }
+      #t20 { border-collapse: separate; border-spacing: 20px; }
+      #t20 td { padding: 4px; border: 1px solid #111; }
+
+      /* TBL-17: empty-cells: hide */
+      #t17 { border-collapse: separate; border-spacing: 4px; empty-cells: hide; }
+      #t17 td { padding: 4px; border: 1px solid #111; background: #fde047; }
+    </style></head><body>
+      <table id="t01">
+        <colgroup><col class="sep"><col></colgroup>
+        <tbody>
+          <tr id="t01_r0"><td>A1</td><td class="hid">B1</td></tr>
+          <tr id="t01_r1"><td>A2</td><td>B2</td></tr>
+        </tbody>
+        <tfoot><tr id="t01_rf"><td>F1</td><td>F2</td></tr></tfoot>
+      </table>
+
+      <table id="t05_auto"><tr><td>Short</td><td>Longer</td></tr></table>
+      <table id="t05_scale"><tr><td id="s0" style="width:60px">A</td><td id="s1" style="width:100px">B</td></tr></table>
+      <table id="t05_row2">
+        <tr><td id="r2_c0">A</td><td id="r2_c1">B</td></tr>
+        <tr><td style="width:280px">Ignored</td><td>B</td></tr>
+      </table>
+      <table id="t05_zero"><tr><td style="width:50%">50</td><td style="width:50%">50</td><td id="z_auto">Auto</td></tr></table>
+
+      <table id="t06">
+        <tr id="t06_r0"><td rowspan="3" class="rs3">RS3</td><td>R1</td></tr>
+        <tr id="t06_r1"><td>R2</td></tr>
+        <tr id="t06_r2"><td>R3</td></tr>
+      </table>
+
+      <table id="t07">
+        <tr><td id="t07_big" style="font-size:28px">Big</td><td id="t07_sm" style="font-size:12px">Small</td></tr>
+      </table>
+
+      <table id="t11">
+        <tr><td rowspan="10" class="rs10">Span10</td><td>R0</td></tr>
+        <tr><td>R1</td></tr><tr><td>R2</td></tr><tr><td>R3</td></tr><tr><td>R4</td></tr>
+        <tr><td>R5</td></tr><tr><td>R6</td></tr><tr><td>R7</td></tr><tr><td>R8</td></tr>
+        <tr id="t11_r9"><td class="r9">R9</td></tr>
+      </table>
+
+      <table id="t13"><tr><td style="width:50%">50%</td><td>Auto text</td></tr></table>
+
+      <table id="t16"><caption id="cap16">Top Override</caption><tr><td id="c16">A</td></tr></table>
+      <table id="t16w"><caption id="cap16w">VeryLongUnbreakableCaptionTextExpandsTableWidth</caption><tr><td>A</td><td>B</td></tr></table>
+      <table id="t20"><tr><td colspan="2">SpanningHeaderTextHere</td></tr><tr><td>A</td><td>B</td></tr></table>
+
+      <table id="t17"><tr><td id="e_fill">X</td><td id="e_empty"></td><td id="e_ws">   </td><td id="e_nbsp">&nbsp;</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 2000.0)
+
+    // TBL-01 & TBL-12: col purple border wins col 1 vertical edge, tfoot 4px green beats tr 2px red, hidden suppresses
+    let r0 = lt_must_id(lo, "t01_r0")
+    let r1 = lt_must_id(lo, "t01_r1")
+    let rf = lt_must_id(lo, "t01_rf")
+    assert r0.extra_id != BOX_EXTRA_NONE && r1.extra_id != BOX_EXTRA_NONE && rf.extra_id != BOX_EXTRA_NONE
+    if lo.extras[r1.extra_id.to_u64()].collapsed_row_edges is .Some(cre1) {
+        assert cre1.vert_edges[1].side.color == Color.rgb(147u8, 51u8, 234u8)
+        assert cre1.bot_edges[0].side.color == Color.rgb(22u8, 163u8, 74u8)
+    } else {
+        assert false
+    }
+    if lo.extras[r0.extra_id.to_u64()].collapsed_row_edges is .Some(cre0) {
+        // Hidden cell suppresses its top/right/bottom/left collapsed edges!
+        assert cre0.top_edges[1].side.style == BorderStyle.Hidden
+        assert cre0.bot_edges[1].side.style == BorderStyle.Hidden
+    } else {
+        assert false
+    }
+
+    // TBL-05: fixed layout rules
+    assert lt_must_id(lo, "t05_auto").rect.w < 150.0
+    assert lt_approx(lt_must_id(lo, "t05_scale").rect.w, 270.0, 1.0)
+    assert lt_approx(lt_must_id(lo, "r2_c0").rect.w, lt_must_id(lo, "r2_c1").rect.w, 1.0)
+    assert lt_must_id(lo, "z_auto").rect.w < 1.0
+
+    // TBL-06: rowspan excess height distributed evenly across 3 equal rows (~60px = 45pt each)
+    let rh0 = lt_must_id(lo, "t06_r0").rect.h
+    let rh1 = lt_must_id(lo, "t06_r1").rect.h
+    let rh2 = lt_must_id(lo, "t06_r2").rect.h
+    assert lt_approx(rh0, rh1, 1.0) && lt_approx(rh1, rh2, 1.0) && rh0 > 40.0
+
+    // TBL-07: baseline alignment shifts Small down to match Big's first baseline
+    let big_run = lt_runs(lt_must_id(lo, "t07_big"), lo)[0]
+    let sm_run = lt_runs(lt_must_id(lo, "t07_sm"), lo)[0]
+    assert lt_approx(big_run.y, sm_run.y, 0.5)
+
+    // TBL-11: rowspan=10 red border beats R9 blue border (no 8-row cap!)
+    let t11_r9 = lt_must_id(lo, "t11_r9")
+    if lo.extras[t11_r9.extra_id.to_u64()].collapsed_row_edges is .Some(cre9) {
+        assert cre9.vert_edges[1].side.color == Color.rgb(220u8, 38u8, 38u8)
+    } else {
+        assert false
+    }
+
+    // TBL-13: auto-width table with 50% col shrink-wraps (~2x auto col), not full 400pt page width
+    assert lt_must_id(lo, "t13").rect.w < 200.0
+
+    // TBL-16: caption-side: top override + table_grid_rect excludes caption + wide caption expands table
+    let cap16 = lt_must_id(lo, "cap16")
+    let c16 = lt_must_id(lo, "c16")
+    assert cap16.rect.y < c16.rect.y
+    let t16 = lt_must_id(lo, "t16")
+    assert t16.extra_id != BOX_EXTRA_NONE && lo.extras[t16.extra_id.to_u64()].table_grid_rect is .Some(gr16)
+        && gr16.y >= cap16.rect.y + cap16.rect.h - 0.5
+    let t16w = lt_must_id(lo, "t16w")
+    let cap16w = lt_must_id(lo, "cap16w")
+    assert t16w.rect.w >= cap16w.rect.w - 0.5 && t16w.rect.w > 180.0
+
+    // TBL-20: colspan=2 with 20px (15pt) spacing stays compact (doesn't over-widen by +15pt)
+    assert lt_must_id(lo, "t20").rect.w < 160.0
+
+    // TBL-17: empty-cells: hide hides empty and whitespace-only cells, keeps filled and &nbsp;
+    assert (lt_must_id(lo, "e_fill").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+    assert (lt_must_id(lo, "e_empty").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
+    assert (lt_must_id(lo, "e_ws").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
+    assert (lt_must_id(lo, "e_nbsp").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
 }
