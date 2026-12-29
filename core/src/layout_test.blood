@@ -1243,6 +1243,90 @@ test "layout visuals border-radius box-shadow linear-gradient opacity and transf
     assert first_shadow_idx >= 0 && gradient_idx > first_shadow_idx
 }
 
+test "inline MathML stacks live text around a fraction rule and paints a radical path" {
+    let page = lt_paint_single_page(
+        "<p>before <math><msqrt><mfrac><mn>7</mn><mn>9</mn></mfrac></msqrt></math> after</p>",
+        300.0, 200.0,
+    )
+    let numerator = -1.0
+    let denominator = -1.0
+    let rules = 0u32
+    let radical = false
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.DrawText { run } => {
+                if run.text == "7" { numerator = run.y }
+                if run.text == "9" { denominator = run.y }
+            }
+            DrawCommand.DrawLine { x1, x2, y1, y2, .. } => {
+                if x2 > x1 && y1 == y2 { rules += 1 }
+            }
+            DrawCommand.DrawPath { .. } => radical = true
+            DrawCommand.DrawImage { .. } => assert false
+            _ => ()
+        }
+    }
+    assert numerator > 0.0 && denominator > numerator
+    assert rules == 2 && radical
+}
+
+test "MathML hidden attribute wins over display block" {
+    let html = "<math hidden display='block' id='gone'><mi>x</mi></math><math id='shown'><mn>1</mn></math>"
+    let lo = lt_run_layout(html, 200.0, 200.0)
+    assert lt_find_by_id(lo, "gone").is_none()
+    assert lt_find_by_id(lo, "shown").is_some()
+}
+
+test "MathML intrinsic widths respect absolute constraints before flex wrapping" {
+    let html = """
+        <style>body{margin:0}.row{display:flex;flex-wrap:wrap;width:200pt;align-items:flex-start}
+        math{display:block;min-width:auto;max-width:20pt}span{display:block;width:180pt;height:12pt}</style><body>
+        <div class="row"><math id="first"><mn>123456789012345</mn></math><span id="next">next</span></div>
+        <div class="row"><math id="fixed" style="width:100pt;box-sizing:border-box;padding:2pt"><mn>123456789</mn></math><span id="last">last</span></div>
+        <div class="row"><div id="wrap"><math style="min-width:20pt"><mn>1</mn></math></div><span>next</span></div>
+        </body>
+    """
+    let lo = lt_run_layout(html, 200.0, 300.0)
+    let first = lt_must_id(lo, "first")
+    let fixed = lt_must_id(lo, "fixed")
+    assert lt_approx(lt_must_id(lo, "next").rect.x, 20.0, 0.1)
+    assert lt_approx(first.rect.y, lt_must_id(lo, "next").rect.y, 0.1)
+    assert lt_approx(fixed.rect.y, lt_must_id(lo, "last").rect.y, 0.1)
+    assert lt_approx(first.rect.w, 20.0, 0.1) && lt_approx(fixed.rect.w, 20.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "wrap").rect.w, 20.0, 0.1)
+}
+
+test "MathML height reserves space and respects minimum maximum and box sizing" {
+    let html = """
+        <style>body{margin:0}math{display:block}</style>
+        <math id="fixed" style="height:100pt"><mi>x</mi></math>
+        <math id="minimum" style="min-height:40pt;padding:3pt"><mi>y</mi></math>
+        <math id="maximum" style="max-height:10pt;box-sizing:border-box;padding:1pt"><mfrac><mn>1</mn><mn>2</mn></mfrac></math>
+        <div id="after">end</div>
+    """
+    let lo = lt_run_layout(html, 300.0, 300.0)
+    assert lt_approx(lt_must_id(lo, "fixed").rect.h, 100.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "minimum").rect.h, 46.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "maximum").rect.h, 10.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "after").rect.y, 156.0, 0.1)
+    let inline = lt_run_layout("<p>A<math id='inline' style='height:50pt'><mi>x</mi></math>B</p>", 200.0, 200.0)
+    let eq = lt_must_id(inline, "inline")
+    assert lt_approx(eq.rect.h, 50.0, 0.1)
+    assert inline.extras[eq.extra_id.to_u64()].svg_commands[0] is DrawCommand.DrawText { run } &&
+        run.y > 25.0 && run.y < 35.0
+}
+
+test "display MathML centers in its container and scales down to fit narrow columns" {
+    let html = "<style>body{margin:0}</style><math id='eq' display='block'><mn>123456789</mn></math>"
+    let wide = lt_run_layout(html, 300.0, 200.0)
+    let normal = lt_must_id(wide, "eq")
+    assert lt_approx(normal.rect.x * 2.0 + normal.rect.w, 300.0, 0.1)
+    let narrow = lt_run_layout(html, 24.0, 200.0)
+    let small = lt_must_id(narrow, "eq")
+    assert small.rect.w <= 24.0 && small.rect.h < normal.rect.h
+    assert lt_approx(small.rect.h / small.rect.w, normal.rect.h / normal.rect.w, 0.01)
+}
+
 test "layout replaced svg and data-uri img preserve aspect ratio sizing" {
     let png_uri = lt_make_rgb_png_data_uri(4u32, 2u32) // 2:1 aspect ratio
     let html = """

@@ -337,6 +337,7 @@ priv struct HtmlBuilder {
     open_stack: Vec<u32>
     capped_stack: Vec<HtmlCappedTag>
     svg_depth: u32
+    math_depth: u32
     strip_next_newline: bool
     styles: Vec<str>
     meta: DocumentMeta
@@ -347,6 +348,7 @@ priv struct HtmlBuilder {
     id_tr: u16
     id_class: u16
     id_rowspan: u32
+    id_math: u16
 }
 
 priv fn html_intern_str(mut pool: Vec<str>, mut flags: Vec<u8>, mut map: Map<str, u32>, s: str) -> u16 {
@@ -406,6 +408,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
     let id_tr = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tr")
     let id_class = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "class")
     let id_rowspan = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "rowspan").to_u32()
+    let id_math = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "math")
 
     let nodes: Vec<DomNode> = Vec.with_capacity<DomNode>(est_nodes)
     let last_child: Vec<u32> = Vec.with_capacity<u32>(est_nodes)
@@ -433,6 +436,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         open_stack
         capped_stack: []
         svg_depth: 0
+        math_depth: 0
         strip_next_newline: false
         styles: []
         meta: DocumentMeta.default()
@@ -442,12 +446,15 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         id_tr
         id_class
         id_rowspan
+        id_math
     }
 }
 
 priv fn HtmlBuilder.push_open(mut b: HtmlBuilder, node_id: u32, tag_id: u16, is_svg: bool) -> bool {
     if is_svg {
         b.svg_depth += 1
+    } else if tag_id == b.id_math {
+        b.math_depth += 1
     }
     if b.open_stack.len() < MAX_DOM_DEPTH {
         b.open_stack.push(node_id)
@@ -463,10 +470,12 @@ priv fn HtmlBuilder.pop_capped_top(mut b: HtmlBuilder) {
         return
     }
     let last_idx = b.capped_stack.len() - 1
-    let was_svg = b.capped_stack[last_idx].is_svg
+    let popped = b.capped_stack[last_idx]
     b.capped_stack.truncate(last_idx)
-    if was_svg && b.svg_depth > 0 {
+    if popped.is_svg && b.svg_depth > 0 {
         b.svg_depth -= 1
+    } else if popped.tag_id == b.id_math && b.math_depth > 0 {
+        b.math_depth -= 1
     }
 }
 
@@ -593,6 +602,8 @@ priv fn HtmlBuilder.pop_top(mut b: HtmlBuilder) {
     b.open_stack.truncate(last_idx)
     if b.nodes[popped_id.to_u64()].is_svg && b.svg_depth > 0 {
         b.svg_depth -= 1
+    } else if b.nodes[popped_id.to_u64()].tag_id == b.id_math && b.math_depth > 0 {
+        b.math_depth -= 1
     }
 }
 
@@ -769,10 +780,7 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
         let top_node = b.nodes[top_id.to_u64()]
         let top_tag: view str = b.tag_pool[top_node.tag_id.to_u64()]
         if top_tag == raw_tag {
-            b.open_stack.truncate(top_idx)
-            if top_node.is_svg && b.svg_depth > 0 {
-                b.svg_depth -= 1
-            }
+            b.pop_top()
             return
         }
     }
@@ -1607,7 +1615,9 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
             let tfl = p.builder.tag_flags[stored_tid.to_u64()]
             let is_void = !in_svg && (tfl & HTML_TF_VOID) != 0u8
-            let should_self_close = is_void || (in_svg && self_closing)
+            // Foreign elements honor the slash. Keep HTML's non-void behavior outside math.
+            let should_self_close = is_void || (self_closing &&
+                (in_svg || stored_tid == p.builder.id_math || p.builder.math_depth > 0))
             let node_id = p.builder.append_node(NodeKind.Element, stored_tid, in_svg, attr_start, attr_len)
 
             if p.stream_tbody_id != DOM_NONE && !in_svg {
