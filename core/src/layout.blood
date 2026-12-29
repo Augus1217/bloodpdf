@@ -677,6 +677,14 @@ priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, 
     cell_box.rect.h = cell_box.rect.h + extra_h
 }
 
+// The size keyword uses the box selected by box-sizing, before min/max
+// constraints. The result is a CSS height, not necessarily a content height.
+priv fn resolve_auto_height(s: ComputedStyle, auto_ch: f64, avail_h: f64, v_chrome: f64) -> Option<f64> {
+    let .Some(calc) = s.calc_height else { return .None }
+    let size = if s.box_sizing == BoxSizing.BorderBox { auto_ch + v_chrome } else { auto_ch }
+    calc.evaluate(size, avail_h)
+}
+
 priv fn resolve_block_final_ch(
     is_cell: bool,
     s: ComputedStyle,
@@ -687,10 +695,15 @@ priv fn resolve_block_final_ch(
     border: EdgeValues,
     ar_always: bool,
 ) -> f64 {
+    let height = if s.calc_height.is_some() {
+        resolve_auto_height(s, auto_ch, avail_h, pad.top + pad.bottom + border.top + border.bottom)
+    } else {
+        s.height.resolve_opt(avail_h)
+    }
     if is_cell {
         // CSS 2.1 §17.5.3: height/min-height on table cells are MINIMUM heights (never clip content).
         let ch = auto_ch
-        if s.height.resolve_opt(avail_h) is .Some(hh) {
+        if height is .Some(hh) {
             ch = std.f64.max(ch, to_content_h(s, hh, pad, border))
         }
         if s.min_height.resolve_opt(avail_h) is .Some(mn) {
@@ -698,7 +711,7 @@ priv fn resolve_block_final_ch(
         }
         return std.f64.max(0.0, ch)
     }
-    if s.height.resolve_opt(avail_h) is .Some(hh) {
+    if height is .Some(hh) {
         clamp_content_height(s, to_content_h(s, hh, pad, border), avail_h, pad, border)
     } else if s.aspect_ratio > 0.001 && cw > 0.0 {
         // The ratio sets the height; content taller than that still grows the
@@ -7434,7 +7447,7 @@ priv fn stretch_box_height(mut state: LayoutState, mut b: LayoutBox, target_h: f
     let cur_cr = box_content_rect(b, state.edges, state.extras.view_of())
     let dh = target_h - b.rect.h
     b.rect.h = target_h
-    box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: cur_cr.h + dh }, state.edges, mut state.extras)
+    box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: std.f64.max(0.0, cur_cr.h + dh) }, state.edges, mut state.extras)
     realign_stretched_flex(mut state, mut b, dh)
 }
 
@@ -7453,48 +7466,84 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
     }
     let is_col = st.flex_direction == FlexDirection.Column || st.flex_direction == FlexDirection.ColumnReverse
     if is_col {
+        // A column stretched by a row parent gets a second main-axis size.
+        // Consume its additional free space before applying auto margins / justify-content.
+        let available_h = box_content_rect(b, state.edges, state.extras.view_of()).h
+        let grows: Vec<f64> = []
+        let limits: Vec<f64> = []
+        let sum_grow: f64 = 0.0
+        let count = 0u64
         let auto_slots: u64 = 0
-        for ci in 0..n {
-            let csid = b.children[ci].style_id.to_u64()
-            if csid < state.styled.pool.styles.len() {
-                let cs = state.styled.pool.styles[csid]
-                if cs.flex_grow > 0.0 {
-                    return
-                }
-                if cs.margin_top.is_auto() { auto_slots = auto_slots + 1u64 }
-                if cs.margin_bottom.is_auto() { auto_slots = auto_slots + 1u64 }
-            }
+        for child in b.children {
+            let cs = state.styled.pool.styles[child.style_id.to_u64()]
+            if cs.position == Position.Absolute || cs.position == Position.Fixed { continue }
+            count += 1u64
+            if cs.margin_top.is_auto() { auto_slots = auto_slots + 1u64 }
+            if cs.margin_bottom.is_auto() { auto_slots = auto_slots + 1u64 }
+            let grow = if child.kind == BoxKind.Anonymous { 0.0 } else { cs.flex_grow }
+            let edges = state.edges.edges[child.edges_id.to_u64()]
+            let chrome = edges.padding.top + edges.padding.bottom + edges.border.top + edges.border.bottom
+            let max_h = clamp_content_height(cs, child.rect.h + dh - chrome, available_h, edges.padding, edges.border) + chrome
+            grows.push(grow)
+            limits.push(std.f64.max(0.0, max_h - child.rect.h))
+            sum_grow += grow
         }
+        // Freeze items at their maximum and redistribute their unused share.
+        let free = dh * std.f64.min(1.0, sum_grow)
+        while sum_grow > 0.0 {
+            let unit = free / sum_grow
+            let capped = false
+            for i in 0..count {
+                if grows[i] > 0.0 && unit * grows[i] > limits[i] {
+                    free -= limits[i]
+                    sum_grow -= grows[i]
+                    grows[i] = 0.0
+                    capped = true
+                }
+            }
+            if !capped { break }
+        }
+        let used: f64 = 0.0
+        let ci = 0u64
+        for child in mut b.children {
+            let cs = state.styled.pool.styles[child.style_id.to_u64()]
+            if cs.position == Position.Absolute || cs.position == Position.Fixed { continue }
+            let add = if grows[ci] > 0.0 { free * grows[ci] / sum_grow }
+                else if cs.flex_grow > 0.0 && child.kind != BoxKind.Anonymous { limits[ci] } else { 0.0 }
+            let target = child.rect.h + add
+            if used > 0.0 { shift_box_tree(mut state, mut child, 0.0, used) }
+            if add > 0.0 { stretch_box_height(mut state, mut child, target) }
+            used += add
+            ci += 1u64
+        }
+        let remaining = dh - used
+        if remaining <= 0.01 { return }
         if auto_slots > 0u64 {
-            let per = dh / auto_slots.to_f64()
+            let per = remaining / auto_slots.to_f64()
             let acc = 0.0
             for child in mut b.children {
-                let csid = child.style_id.to_u64()
-                if csid < state.styled.pool.styles.len() {
-                    let cs = state.styled.pool.styles[csid]
-                    if cs.margin_top.is_auto() { acc = acc + per }
-                    if acc > 0.0 {
-                        shift_box_tree(mut state, mut child, 0.0, acc)
-                    }
-                    if cs.margin_bottom.is_auto() { acc = acc + per }
-                } else if acc > 0.0 {
-                    shift_box_tree(mut state, mut child, 0.0, acc)
-                }
+                let cs = state.styled.pool.styles[child.style_id.to_u64()]
+                if cs.position == Position.Absolute || cs.position == Position.Fixed { continue }
+                if cs.margin_top.is_auto() { acc = acc + per }
+                if acc > 0.0 { shift_box_tree(mut state, mut child, 0.0, acc) }
+                if cs.margin_bottom.is_auto() { acc = acc + per }
             }
             return
         }
         let is_rev = st.flex_direction == FlexDirection.ColumnReverse
-        let nf = n.to_f64()
+        let nf = count.to_f64()
         let i: u64 = 0u64
         for child in mut b.children {
+            let pos = state.styled.pool.styles[child.style_id.to_u64()].position
+            if pos == Position.Absolute || pos == Position.Fixed { continue }
             let fi = i.to_f64()
             let dy = match st.justify_content {
-                JustifyContent.FlexStart => if is_rev { dh } else { 0.0 }
-                JustifyContent.FlexEnd => if is_rev { 0.0 } else { dh }
-                JustifyContent.Center => dh * 0.5
-                JustifyContent.SpaceBetween => if n > 1u64 { dh * fi / (nf - 1.0) } else { 0.0 }
-                JustifyContent.SpaceAround => dh / nf * (fi + 0.5)
-                JustifyContent.SpaceEvenly => dh / (nf + 1.0) * (fi + 1.0)
+                JustifyContent.FlexStart => if is_rev { remaining } else { 0.0 }
+                JustifyContent.FlexEnd => if is_rev { 0.0 } else { remaining }
+                JustifyContent.Center => remaining * 0.5
+                JustifyContent.SpaceBetween => if count > 1u64 { remaining * fi / (nf - 1.0) } else { 0.0 }
+                JustifyContent.SpaceAround => remaining / nf * (fi + 0.5)
+                JustifyContent.SpaceEvenly => remaining / (nf + 1.0) * (fi + 1.0)
             }
             if dy > 0.0 {
                 shift_box_tree(mut state, mut child, 0.0, dy)
@@ -7508,7 +7557,7 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
                 continue
             }
             let cs = state.styled.pool.styles[csid]
-            if cs.margin_top.is_auto() || cs.margin_bottom.is_auto() {
+            if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.margin_top.is_auto() || cs.margin_bottom.is_auto() {
                 continue
             }
             match resolve_item_align(st.align_items, cs.align_self) {
@@ -7581,6 +7630,8 @@ priv fn finalize_container_box(
     let st_fin = state.styled.pool.styles[sid.to_u64()]
     let final_ch = if definite_content_h is .Some(dch) {
         if is_table_cell_node(state.dom, node_id, st_fin) { std.f64.max(dch, auto_ch) } else { dch }
+    } else if resolve_auto_height(st_fin, auto_ch, avail_h, v_chrome) is .Some(hh) {
+        clamp_content_height(st_fin, to_content_h(st_fin, hh, pad, border), avail_h, pad, border)
     } else {
         clamp_content_height(st_fin, auto_ch, avail_h, pad, border)
     }
@@ -7612,6 +7663,51 @@ priv fn flex_cross_offset(
             _ => m_start
         }
     }
+}
+
+// Give just this node a used height for one layout pass. Nested flexboxes
+// and table rows must lay out at their allocated height, not be resized after
+// their children have already been positioned.
+priv fn layout_with_height(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
+    cw: f64, avail_h: f64, href: str, forced_w: Option<f64>, height: Length,
+) -> LayoutBox {
+    let sid = state.styled.node_style_id(node_id)
+    let st = state.styled.pool.get(sid)
+    st.calc_height = .None
+    st.height = height
+    let used_sid = state.styled.pool.intern(move st)
+    state.styled.node_style[node_id.to_u64()] = used_sid
+    let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
+    state.styled.node_style[node_id.to_u64()] = sid
+    b
+}
+
+priv fn measure_column_item(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
+    cw: f64, avail_h: f64, href: str,
+) -> f64 {
+    // Restore side effects of layout, including positioned descendants.
+    let saved_counters = state.counters.clone()
+    let saved_cdepth = state.counter_depth
+    let run_mark = state.runs.mark()
+    let extras_mark = state.extras.len()
+    let abs_mark = state.pending_abs.len()
+    let fixed_mark = state.fixed_boxes.len()
+    let sid = state.styled.node_style_id(node_id)
+    let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
+        || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
+        layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, .None, Length.auto())
+    } else {
+        layout_element(mut state, mut fonts, node_id, cw, avail_h, href, .None)
+    }
+    state.counters = move saved_counters
+    state.counter_depth = saved_cdepth
+    state.pending_abs.truncate(abs_mark)
+    state.fixed_boxes.truncate(fixed_mark)
+    state.extras.truncate(extras_mark)
+    state.runs.rewind(run_mark)
+    probe.rect.h
 }
 
 priv fn layout_flex_box_impl(
@@ -7651,9 +7747,10 @@ priv fn layout_flex_box_impl(
     } else {
         s.flex_direction == FlexDirection.ColumnReverse
     }
-    let main_gap = if is_row { s.column_gap } else { s.row_gap }
-    let cross_gap = if is_row { s.row_gap } else { s.column_gap }
+    let main_gap = blink_layout_unit_trunc_pt(if is_row { s.column_gap } else { s.row_gap })
+    let cross_gap = blink_layout_unit_trunc_pt(if is_row { s.row_gap } else { s.column_gap })
     let main_avail = if is_row { cw } else { child_avail_h }
+    let constrained_column = definite_ch.is_some() || s.calc_height.is_some() || s.max_height.resolve_opt(avail_h).is_some()
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -7678,9 +7775,18 @@ priv fn layout_flex_box_impl(
                 continue
             }
             let st_now = state.styled.pool.styles[sid.to_u64()]
-            let iw = measure_text_intrinsic(fonts, ctxt, st_now)
-            let tfid = fonts.resolve(st_now.font_family, st_now.font_weight, st_now.font_style)
-            let base = if is_row { iw.max_w } else { resolve_line_height_for_font(fonts, tfid, st_now) }
+            let base = if is_row {
+                measure_text_intrinsic(fonts, ctxt, st_now).max_w
+            } else {
+                let atoms: Vec<InlineAtom> = []
+                push_block_text_atoms(mut atoms, mut fonts, ctxt, st_now, sid, 0u32, href, false)
+                let mark = state.runs.mark()
+                let extras = state.extras.len()
+                let (_, height) = layout_inline_atoms(mut state, mut fonts, move atoms, 0.0, 0.0, std.f64.max(1.0, cw), sid)
+                state.runs.rewind(mark)
+                state.extras.truncate(extras)
+                height
+            }
             items.push(FlexItemInfo {
                 node_id: cid
                 is_anon_text: true
@@ -7773,32 +7879,41 @@ priv fn layout_flex_box_impl(
             } else if cs.overflow != Overflow.Visible || is_svg_tag(ctag, cn.is_svg) {
                 min_main = h_ch
             } else {
-                min_main = std.f64.max(h_ch, std.f64.min(std.f64.max(0.0, iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right)), base_main))
+                // Flexbox §4.5: the specified size suggestion comes from
+                // width, not flex-basis. A zero basis can still have a
+                // nonzero content-based automatic minimum.
+                min_main = std.f64.max(h_ch, iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right))
+                if cs.width.resolve_opt(cw) is .Some(w) {
+                    min_main = std.f64.min(min_main, if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(w, h_ch) } else { w + h_ch })
+                }
             }
             if cs.max_width.resolve_opt(cw) is .Some(mx) {
                 max_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mx, h_ch) } else { mx + h_ch }
             }
-            base_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
+            if cs.min_width.is_auto() { min_main = std.f64.min(min_main, max_main) }
         } else {
             let cs_box_sizing = cs.box_sizing
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
             let cs_h_opt = cs.height.resolve_opt(child_avail_h)
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
-            if cs_fb_opt is .Some(fb_v) {
-                base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(fb_v, v_ch) } else { fb_v + v_ch }
-            } else if cs_h_opt is .Some(h_v) {
-                base_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(h_v, v_ch) } else { h_v + v_ch }
+            let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
+            let need_min = auto_min && cs_shrink > 0.0 && constrained_column
+            let natural = if need_min || (cs_fb_opt.is_none() && cs_h_opt.is_none()) {
+                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
             } else {
-                // Measure-only pass: restore CSS counters after it, or the real
-                // layout below counts every counter-increment a second time.
-                let saved_counters = state.counters.clone()
-                let saved_cdepth = state.counter_depth
-                let probe = layout_element(mut state, mut fonts, cid, cw, child_avail_h, href, .None)
-                state.counters = move saved_counters
-                state.counter_depth = saved_cdepth
-                base_main = probe.rect.h
+                v_ch
             }
+            let cs = state.styled.pool.styles[csid.to_u64()]
+            let preferred = if cs_h_opt is .Some(h_v) {
+                to_content_h(cs, h_v, cp, cb) + v_ch
+            } else if resolve_auto_height(cs, natural - v_ch, child_avail_h, v_ch) is .Some(h_v) {
+                to_content_h(cs, h_v, cp, cb) + v_ch
+            } else {
+                natural
+            }
+            base_main = if cs_fb_opt is .Some(fb_v) { to_content_h(cs, fb_v, cp, cb) + v_ch } else { preferred }
+            min_main = if need_min { std.f64.min(natural, preferred) } else { v_ch }
             if cs_min_h_opt is .Some(mn) {
                 min_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mn, v_ch) } else { mn + v_ch }
             }
@@ -7816,7 +7931,7 @@ priv fn layout_flex_box_impl(
             order: cs_order
             dom_index: dom_idx
             base_main
-            target_main: base_main
+            target_main: std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
             min_main
             max_main
             margin_main_start: m_start
@@ -7843,6 +7958,24 @@ priv fn layout_flex_box_impl(
         }
     }
 
+    // A column's automatic main size is the sum of its hypothetical outer
+    // item sizes and gaps. Resolve calc-size and min/max before flexing.
+    if !is_row && definite_ch.is_none() {
+        let natural = if n_items > 1 { main_gap * (n_items - 1).to_f64() } else { 0.0 }
+        for item in items {
+            natural += item.base_main + item.margin_main_start + item.margin_main_end
+        }
+        let st = state.styled.pool.styles[sid.to_u64()]
+        let calculated = resolve_auto_height(st, natural, avail_h, v_chrome)
+        let content = if calculated is .Some(h) { to_content_h(st, h, pad, border) } else { natural }
+        let clamped = clamp_content_height(st, content, avail_h, pad, border)
+        if calculated.is_some() || clamped != natural {
+            main_avail = clamped
+            child_avail_h = clamped
+            definite_ch = .Some(if st.box_sizing == BoxSizing.BorderBox { clamped + v_chrome } else { clamped })
+        }
+    }
+
     // Group items into flex lines
     let flex_lines: Vec<(u64, u64)> = []
     if n_items > 0u64 {
@@ -7853,7 +7986,7 @@ priv fn layout_flex_box_impl(
             let ls: u64 = 0
             let used = 0.0
             for i in 0..n_items {
-                let item_outer = items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+                let item_outer = items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
                 let gap = if i > ls { main_gap } else { 0.0 }
                 if i > ls && used + gap + item_outer > main_avail + 0.5 {
                     flex_lines.push((ls, i))
@@ -7895,14 +8028,14 @@ priv fn layout_flex_box_impl(
 
         let init_sum = total_gaps
         for i in ls..le {
-            items[i].target_main = items[i].base_main
             items[i].frozen = false
-            init_sum = init_sum + items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+            init_sum = init_sum + items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
         }
         let growing = (main_avail - init_sum) > 0.01
 
         for i in ls..le {
-            if (growing && items[i].flex_grow <= 0.0) || (!growing && items[i].flex_shrink <= 0.0) {
+            if (growing && (items[i].flex_grow <= 0.0 || items[i].base_main > items[i].target_main))
+                || (!growing && (items[i].flex_shrink <= 0.0 || items[i].base_main < items[i].target_main)) {
                 items[i].frozen = true
             }
         }
@@ -7997,8 +8130,18 @@ priv fn layout_flex_box_impl(
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
-                let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, it.target_main), sid)
-                make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: it.target_main, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
+                // In a column the flex target is a height. The anonymous
+                // item's inline size comes from the container's cross axis.
+                let text_w = if is_row {
+                    it.target_main
+                } else if s_align_items == AlignItems.Stretch && n_lines == 1u64 {
+                    cw
+                } else {
+                    let iw = measure_text_intrinsic(fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()])
+                    std.f64.max(iw.min_w, std.f64.min(cw, iw.max_w))
+                }
+                let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, text_w), sid)
+                make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
             } else if is_row {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let eff_align = resolve_item_align(s_align_items, its.align_self)
@@ -8036,20 +8179,18 @@ priv fn layout_flex_box_impl(
                     .None
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
-                let has_def_main = its_has_fb || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
-                let forced_h: Option<f64> = if has_def_main {
-                    .Some(std.f64.max(0.0, it.target_main))
+                let has_def_main = its_has_fb || std.f64.abs(it.target_main - it.base_main) > 0.001
+                    || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
+                if has_def_main {
+                    let ip = resolve_padding(its, cw)
+                    let ib = resolve_border(its)
+                    let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
+                        std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
+                    }
+                    layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                 } else {
-                    .None
+                    layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w)
                 }
-                let cb = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, forced_h)
-                if forced_h is .Some(fh) && std.f64.abs(cb.rect.h - fh) > 0.01 {
-                    let cur_cr = box_content_rect(cb, state.edges, state.extras.view_of())
-                    let dh = fh - cb.rect.h
-                    cb.rect.h = fh
-                    box_set_content_rect(mut cb, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: std.f64.max(0.0, cur_cr.h + dh) }, state.edges, mut state.extras)
-                }
-                cb
             }
 
             let bm = box_margin(b, state.edges)
@@ -11731,6 +11872,13 @@ priv fn new_layout_state(
     }
 }
 
+priv fn layout_warn_once(mut state: LayoutState, move message: str) -> () {
+    for w in state.warnings {
+        if w == message { return }
+    }
+    state.warnings.push(move message)
+}
+
 priv fn layout_document_impl(
     move dom: DomTree,
     move styled: StyledTree,
@@ -11755,6 +11903,12 @@ priv fn layout_document_impl(
     )
     if unsupported_ligatures {
         state.warnings.push("unsupported font-variant-ligatures value, using normal ligatures")
+    }
+    for style in state.styled.pool.styles {
+        if !style.unsupported_function.is_empty() {
+            let name = style.unsupported_function
+            layout_warn_once(mut state, "unsupported CSS value for $name")
+        }
     }
     state.runs = move runs
     state.named_page_dims = move named_page_dims
