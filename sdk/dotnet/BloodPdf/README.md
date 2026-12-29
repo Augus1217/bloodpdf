@@ -54,3 +54,11 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 - Live Studio: [ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/) · [bloodpdf.bloodpkgs.org](https://bloodpdf.bloodpkgs.org/)
 - Source & Docs: [github.com/ilyasakin/bloodpdf](https://github.com/ilyasakin/bloodpdf)
 - License: MIT © 2026 İlyas Akın
+
+## Building the .NET package
+
+The default build precompiles the portable Wasm on the build host and embeds both artifacts. A compatible runtime loads the embedded native image. Other CPUs, platforms and Wasmtime versions can compile the original Wasm once at first use. Pass `-p:PrecompileWasm=false` to build a portable-only package. The SDK never deserializes native code from caller-supplied bytes or paths.
+
+Engines using the embedded renderer share the compiled module. Each engine has its own store, memory and registrations. For parallel throughput, use one long-lived engine per worker. Custom Wasm constructors continue to use independent runtimes.
+
+For server workloads, run `./scripts/build.sh --speed --wasm-only` from the repository root before `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true`. This compiles the Wasm at optimization level 3 and uses Binaryen at the same level when available. It produces larger artifacts than the download-oriented `--release` build and leaves the JS and web copies unchanged.

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Reflection;
 using System.Text;
 using Wasmtime;
 
@@ -10,7 +9,7 @@ namespace BloodPdf;
 /// </summary>
 public sealed class BloodPdfEngine : IDisposable
 {
-    private const string EmbeddedWasmResourceName = "BloodPdf.bloodpdf.wasm";
+    private readonly bool _shared;
 
     private readonly object _gate = new();
     private readonly Engine _engine;
@@ -62,7 +61,7 @@ public sealed class BloodPdfEngine : IDisposable
     /// Initializes a new <see cref="BloodPdfEngine"/> from the embedded zero-import <c>bloodpdf.wasm</c> resource.
     /// </summary>
     public BloodPdfEngine()
-        : this(LoadEmbeddedWasmBytes())
+        : this(EmbeddedRenderer.Shared.Value, null)
     {
     }
 
@@ -79,17 +78,21 @@ public sealed class BloodPdfEngine : IDisposable
     /// Verifies that the module has zero host imports before instantiation.
     /// </summary>
     public BloodPdfEngine(byte[] wasmBytes)
+        : this(null, wasmBytes ?? throw new ArgumentNullException(nameof(wasmBytes)))
     {
-        if (wasmBytes is null)
-            throw new ArgumentNullException(nameof(wasmBytes));
-        if (wasmBytes.Length == 0)
+    }
+
+    private BloodPdfEngine(EmbeddedRenderer? renderer, byte[]? wasmBytes)
+    {
+        if (wasmBytes?.Length == 0)
             throw new BloodPdfException("bloodpdf.wasm bytes cannot be empty.");
 
-        WasmBytesLength = wasmBytes.Length;
-        _engine = new Engine();
+        _shared = renderer != null;
+        WasmBytesLength = renderer?.WasmLength ?? wasmBytes!.Length;
+        _engine = renderer?.Engine ?? new Engine();
         try
         {
-            _module = Wasmtime.Module.FromBytes(_engine, "bloodpdf.wasm", wasmBytes);
+            _module = renderer?.Module ?? Wasmtime.Module.FromBytes(_engine, "bloodpdf.wasm", wasmBytes!);
 
             HostImportCount = _module.Imports.Count;
             if (HostImportCount != 0)
@@ -138,8 +141,11 @@ public sealed class BloodPdfEngine : IDisposable
         catch
         {
             _store?.Dispose();
-            _module?.Dispose();
-            _engine.Dispose();
+            if (!_shared)
+            {
+                _module?.Dispose();
+                _engine.Dispose();
+            }
             throw;
         }
     }
@@ -313,13 +319,6 @@ public sealed class BloodPdfEngine : IDisposable
             throw new ArgumentNullException(nameof(html));
 
         var sw = Stopwatch.StartNew();
-        var htmlBytes = Encoding.UTF8.GetBytes(html);
-        var cssBytes = string.IsNullOrEmpty(options?.Css)
-            ? Array.Empty<byte>()
-            : Encoding.UTF8.GetBytes(options!.Css!);
-        var headerBytes = Encoding.UTF8.GetBytes(options?.HeaderTemplate ?? string.Empty);
-        var footerBytes = Encoding.UTF8.GetBytes(options?.FooterTemplate ?? string.Empty);
-
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
         var margin = options?.Margin ?? PageMargin.Default;
@@ -329,13 +328,14 @@ public sealed class BloodPdfEngine : IDisposable
         {
             EnsureNotDisposed();
 
-            var htmlSlice = WriteBytes(htmlBytes);
-            var cssSlice = WriteBytes(cssBytes);
-            var headerSlice = WriteBytes(headerBytes);
-            var footerSlice = WriteBytes(footerBytes);
+            (int Ptr, int Len) htmlSlice = default, cssSlice = default, headerSlice = default, footerSlice = default;
             try
             {
-                if (headerBytes.Length > 0 || footerBytes.Length > 0)
+                htmlSlice = WriteUtf8(html);
+                cssSlice = WriteUtf8(options?.Css);
+                headerSlice = WriteUtf8(options?.HeaderTemplate);
+                footerSlice = WriteUtf8(options?.FooterTemplate);
+                if (headerSlice.Len > 0 || footerSlice.Len > 0)
                 {
                     var set = Convert.ToInt32(_setPageTemplates.Invoke(
                         _handle, headerSlice.Ptr, headerSlice.Len, footerSlice.Ptr, footerSlice.Len));
@@ -441,8 +441,11 @@ public sealed class BloodPdfEngine : IDisposable
             }
 
             _store.Dispose();
-            _module.Dispose();
-            _engine.Dispose();
+            if (!_shared)
+            {
+                _module.Dispose();
+                _engine.Dispose();
+            }
         }
     }
 
@@ -450,6 +453,20 @@ public sealed class BloodPdfEngine : IDisposable
     {
         if (_disposed || _handle == 0)
             throw new ObjectDisposedException(nameof(BloodPdfEngine));
+    }
+
+    private (int Ptr, int Len) WriteUtf8(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return (0, 0);
+
+        var len = Encoding.UTF8.GetByteCount(value);
+        var ptr = _bloodAlloc(len, 16);
+        if (ptr == 0)
+            throw new BloodPdfException($"Wasm blood_alloc({len}) failed.");
+
+        Encoding.UTF8.GetBytes(value.AsSpan(), _memory.GetSpan((long)(uint)ptr, len));
+        return (ptr, len);
     }
 
     private (int Ptr, int Len) WriteBytes(byte[] bytes)
@@ -543,16 +560,4 @@ public sealed class BloodPdfEngine : IDisposable
     private Action<T1, T2> RequireAction<T1, T2>(string name) =>
         _instance.GetAction<T1, T2>(name)
             ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
-
-    private static byte[] LoadEmbeddedWasmBytes()
-    {
-        var asm = typeof(BloodPdfEngine).Assembly;
-        using var stream = asm.GetManifestResourceStream(EmbeddedWasmResourceName)
-            ?? throw new BloodPdfException(
-                $"Embedded resource \"{EmbeddedWasmResourceName}\" not found in {asm.GetName().Name}.");
-
-        using var ms = new MemoryStream((int)stream.Length);
-        stream.CopyTo(ms);
-        return ms.ToArray();
-    }
 }

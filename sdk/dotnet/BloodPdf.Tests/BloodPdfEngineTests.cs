@@ -315,4 +315,43 @@ public sealed class BloodPdfEngineTests
 
         Assert.Throws<ObjectDisposedException>(() => engine.Render("<p>test</p>"));
     }
+
+    [Fact]
+    public async Task ParallelEnginesRenderIdenticalDocuments()
+    {
+        using var first = new BloodPdfEngine();
+        using var second = new BloodPdfEngine();
+        const string html = "<h1>A report</h1><p>Rendered in parallel</p>";
+        var expected = first.Render(html);
+        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
+            Task.Run(() => (i % 2 == 0 ? first : second).Render(html))));
+        Assert.All(results, pdf => Assert.Equal(expected, pdf));
+    }
+
+    [Fact]
+    public void EmbeddedEnginesOwnTheirStoresAndRegistrations()
+    {
+        using var worker = new BloodPdfEngine();
+        const string html = "<p style='font-family: Sample'>A café</p>";
+        var plain = worker.Render(html);
+        using (var other = new BloodPdfEngine())
+        {
+            other.RegisterFont("Sample", File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf")));
+            Assert.NotEqual(Sha256Hex(plain), Sha256Hex(other.Render(html)));
+            Assert.Equal(plain, worker.Render(html));
+        }
+        Assert.Equal(plain, worker.Render(html));
+    }
+
+    [Fact]
+    public void CustomModuleRemainsIndependentOfEmbeddedCode()
+    {
+        using var embedded = new BloodPdfEngine();
+        const string html = "<p>naïve café</p>";
+        var options = new RenderOptions { Css = "p { color: blue }", HeaderTemplate = "<b>été</b>" };
+        var expected = embedded.Render(html, options);
+        using (var custom = new BloodPdfEngine(Path.Combine(RepoRoot, "dist", "bloodpdf.wasm")))
+            Assert.Equal(expected, custom.Render(html, options));
+        Assert.Equal(expected, embedded.Render(html, options));
+    }
 }
