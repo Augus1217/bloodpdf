@@ -1423,6 +1423,106 @@ test "layout inline svg without viewBox keeps CSS pixel coordinates" {
     assert found
 }
 
+priv fn lt_svg_paths(lo: LayoutOutput, id: str) -> Vec<VectorPath> {
+    let out: Vec<VectorPath> = []
+    for cmd in lo.extras[lt_must_id(lo, id).extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawPath { path } { out.push(path.clone()) }
+    }
+    out
+}
+
+test "layout inline svg shapes take fill and stroke from the document cascade" {
+    let html = """
+    <html><head><style>
+      :root { --brand: #0a7f5a; }
+      .chart .bar { fill: var(--brand); }
+      .chart .bar.plan { fill: #d9dde3; }
+      .chart .line { fill: none; stroke: #1d2b36; stroke-width: 2.5; stroke-dasharray: 3 4; }
+      .chart g.faded { fill: #7c3aed; fill-opacity: .5; }
+      .chart .mix { fill: color-mix(in srgb, var(--brand) 50%, white); }
+      .chart .gone { display: none; }
+      .chart .wins { fill: orange; }
+      .chart .forced { fill: navy !important; }
+    </style></head><body><div class="chart">
+      <svg id="c" viewBox="0 0 100 100" width="100" height="100">
+        <rect class="bar" width="5" height="5"/>
+        <rect class="bar plan" width="5" height="5"/>
+        <path class="line" d="M0 0L9 9"/>
+        <g class="faded"><rect width="5" height="5"/><rect fill="red" width="5" height="5"/></g>
+        <rect class="mix" width="5" height="5"/>
+        <rect class="gone" width="5" height="5"/>
+        <rect class="wins" fill="blue" width="5" height="5"/>
+        <rect class="wins" style="fill: teal" width="5" height="5"/>
+        <rect class="forced" style="fill: teal" width="5" height="5"/>
+      </svg></div></body></html>
+    """
+    let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "c")
+    assert p.len() == 9
+    assert p[0].fill_color == .Some(Color.rgb(10, 127, 90))
+    assert p[1].fill_color == .Some(Color.rgb(217, 221, 227))
+    assert p[2].fill_color is .None
+    assert p[2].stroke_color == .Some(Color.rgb(29, 43, 54))
+    assert lt_approx(p[2].stroke_width, 2.5 * 0.75, 0.001)
+    assert p[2].dash_array.len() == 2
+    assert p[3].fill_color == .Some(Color.rgb(124, 58, 237)) && p[3].fill_opacity == 0.5
+    assert p[4].fill_color == .Some(Color.rgb(255, 0, 0)) && p[4].fill_opacity == 0.5
+    assert p[5].fill_color == .Some(Color.rgb(133, 191, 173))
+    assert p[6].fill_color == .Some(Color.rgb(255, 165, 0))
+    assert p[7].fill_color == .Some(Color.rgb(0, 128, 128))
+    assert p[8].fill_color == .Some(Color.rgb(0, 0, 128))
+}
+
+test "layout inline svg resolves var in attributes, currentColor and use instances" {
+    let html = """
+    <html><head><style>
+      :root { --brand: #0a7f5a; }
+      .icon { color: #b42318; fill: none; stroke: currentColor; }
+      .tint { fill: #112233; }
+    </style></head><body>
+      <svg id="vars" viewBox="0 0 90 10" width="90" height="10">
+        <rect width="5" height="5" fill="var(--brand)"/>
+        <rect width="5" height="5" fill="var(--missing, #ff8800)"/>
+        <rect width="5" height="5" fill="var(--missing)"/>
+        <defs><rect id="shape" width="5" height="5"/></defs>
+        <use href="#shape" class="tint"/><use href="#shape" fill="red"/>
+      </svg>
+      <svg id="icon" class="icon" viewBox="0 0 10 10" width="10" height="10"><path d="M0 0L9 9"/></svg>
+      <svg id="faded" style="opacity: .5" viewBox="0 0 10 10" width="10" height="10"><path d="M0 0L9 9" style="opacity: .5" opacity=".1"/></svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let p = lt_svg_paths(lo, "vars")
+    assert p.len() == 5
+    assert p[0].fill_color == .Some(Color.rgb(10, 127, 90))
+    assert p[1].fill_color == .Some(Color.rgb(255, 136, 0))
+    assert p[2].fill_color == .Some(Color.black())
+    assert p[3].fill_color == .Some(Color.rgb(17, 34, 51))
+    assert p[4].fill_color == .Some(Color.rgb(255, 0, 0))
+    let icon = lt_svg_paths(lo, "icon")
+    assert icon[0].fill_color is .None
+    assert icon[0].stroke_color == .Some(Color.rgb(180, 35, 24))
+    // The box paints the root's opacity. The path's style beats its attribute.
+    assert lt_svg_paths(lo, "faded")[0].fill_opacity == 0.5
+}
+
+test "layout svg gradient stops take stop-color from the document cascade" {
+    let html = """
+    <html><head><style>
+      :root { --end: #0a7f5a; }
+      .from { stop-color: #f2c14e; }
+      .to { stop-color: var(--end); stop-opacity: .5; }
+      .area { fill: url(#fade); }
+    </style></head><body><svg id="g" viewBox="0 0 10 10" width="10" height="10">
+      <linearGradient id="fade"><stop class="from" offset="0"/><stop class="to" offset="1"/></linearGradient>
+      <rect class="area" width="10" height="10"/>
+    </svg></body></html>
+    """
+    let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "g")
+    let .Some(g) = p[0].fill_gradient else { assert false; return }
+    assert g.stops[0].color == Color.rgb(242, 193, 78)
+    assert g.stops[1].color == Color.rgba(10, 127, 90, 128)
+}
+
 test "layout inline svg images share raster resources and fit their viewport" {
     let src = lt_make_rgb_png_data_uri(4, 2)
     let html = """
