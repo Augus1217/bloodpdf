@@ -629,7 +629,16 @@ priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, 
     if extra_h <= 0.0 {
         return
     }
-    let v_shift = cell_valign_shift(va, extra_h)
+    let cell_disp = state.styled.pool.styles[cell_box.style_id.to_u64()].display
+    let v_shift = if cell_disp == Display.Flex
+        || cell_disp == Display.InlineFlex
+        || cell_disp == Display.Grid
+        || cell_disp == Display.InlineGrid
+    {
+        0.0
+    } else {
+        cell_valign_shift(va, extra_h)
+    }
     for child in mut cell_box.children {
         let csid = child.style_id.to_u64()
         let is_abs = csid < state.styled.pool.styles.len()
@@ -1188,7 +1197,7 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     } else {
         0u8
     }
-    if z == 0 && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 {
+    if z == Z_INDEX_AUTO && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 {
         return
     }
     let anchor = if has_attrs {
@@ -1203,7 +1212,7 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     } else {
         ""
     }
-    if z != 0 || !anchor.is_empty() || !href.is_empty() || h_lvl > 0u8 {
+    if z != Z_INDEX_AUTO || !anchor.is_empty() || !href.is_empty() || h_lvl > 0u8 {
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].z_index = z
         if !anchor.is_empty() {
@@ -3077,6 +3086,8 @@ priv fn push_inline_atomic_atom(
     node_id: u32,
     avail_w: f64,
     avail_h: f64,
+    rel_cb_h: f64,
+    cb_is_rtl: bool,
     href: str,
 ) -> () {
     let atomic = layout_atomic_inline(mut state, mut fonts, node_id, avail_w, avail_h, href)
@@ -3113,7 +3124,7 @@ priv fn push_inline_atomic_atom(
         mut atoms, InlineAtomKind.AtomicBox { box: move atomic, baseline_offset: base_off },
         extract_inline_props(s), font_id, total_w, base_off, total_h - base_off, total_h, href,
     )
-    apply_relative_offset_atoms(mut atoms, start_idx, s, avail_w, avail_h)
+    apply_relative_offset_atoms(mut atoms, start_idx, s, avail_w, rel_cb_h, cb_is_rtl)
 }
 
 priv fn push_inline_pseudo_atoms(
@@ -3124,6 +3135,8 @@ priv fn push_inline_pseudo_atoms(
     is_before: bool,
     avail_w: f64,
     avail_h: f64,
+    rel_cb_h: f64,
+    cb_is_rtl: bool,
     href: str,
 ) -> () {
     let ps_sid_opt = if is_before {
@@ -3153,7 +3166,7 @@ priv fn push_inline_pseudo_atoms(
                     extract_inline_props(ps2), fid, tw, th, 0.0, th, href,
                 )
             }
-            apply_relative_offset_atoms(mut atoms, start_idx, state.styled.pool.styles[ps_sid.to_u64()], avail_w, avail_h)
+            apply_relative_offset_atoms(mut atoms, start_idx, state.styled.pool.styles[ps_sid.to_u64()], avail_w, rel_cb_h, cb_is_rtl)
         }
     }
 }
@@ -3166,13 +3179,15 @@ priv fn collect_inline_atoms_from_node(
     parent_sid: u32,
     avail_w: f64,
     avail_h: f64,
+    rel_cb_h: f64,
+    cb_is_rtl: bool,
     inherited_href: str,
 ) -> () {
     if state.layout_depth >= MAX_LAYOUT_DEPTH {
         return
     }
     state.layout_depth = state.layout_depth + 1u32
-    collect_inline_atoms_inner(mut state, mut fonts, mut atoms, node_id, parent_sid, avail_w, avail_h, inherited_href)
+    collect_inline_atoms_inner(mut state, mut fonts, mut atoms, node_id, parent_sid, avail_w, avail_h, rel_cb_h, cb_is_rtl, inherited_href)
     state.layout_depth = state.layout_depth - 1u32
 }
 
@@ -3184,6 +3199,8 @@ priv fn collect_inline_atoms_inner(
     parent_sid: u32,
     avail_w: f64,
     avail_h: f64,
+    rel_cb_h: f64,
+    cb_is_rtl: bool,
     inherited_href: str,
 ) -> () {
     let idx = node_id.to_u64()
@@ -3233,7 +3250,7 @@ priv fn collect_inline_atoms_inner(
         || disp == Display.InlineGrid
         || disp == Display.InlineTable
     {
-        push_inline_atomic_atom(mut state, mut fonts, mut atoms, node_id, avail_w, avail_h, href)
+        push_inline_atomic_atom(mut state, mut fonts, mut atoms, node_id, avail_w, avail_h, rel_cb_h, cb_is_rtl, href)
         return
     }
 
@@ -3252,7 +3269,7 @@ priv fn collect_inline_atoms_inner(
     }
 
     if state.styled.before_style_id(node_id).is_some() {
-        push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, true, avail_w, avail_h, href)
+        push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, true, avail_w, avail_h, rel_cb_h, cb_is_rtl, href)
     }
 
     let cid = state.dom.first_child(node_id)
@@ -3262,18 +3279,18 @@ priv fn collect_inline_atoms_inner(
             let ctxt = state.dom.node_text(cid)
             push_text_atoms(mut atoms, mut fonts, ctxt, state.styled.pool.styles[sid.to_u64()], sid, href, has_chrome)
         } else {
-            collect_inline_atoms_from_node(mut state, mut fonts, mut atoms, cid, sid, avail_w, avail_h, href)
+            collect_inline_atoms_from_node(mut state, mut fonts, mut atoms, cid, sid, avail_w, avail_h, rel_cb_h, cb_is_rtl, href)
         }
         cid = state.dom.next_sibling(cid)
     }
 
     if state.styled.after_style_id(node_id).is_some() {
-        push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, false, avail_w, avail_h, href)
+        push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, false, avail_w, avail_h, rel_cb_h, cb_is_rtl, href)
     }
     if !bidi_close.is_empty() {
         push_bidi_ctrl_atom(mut atoms, fonts, state.styled.pool.styles[sid.to_u64()], bidi_close)
     }
-    apply_relative_offset_atoms(mut atoms, rel_start_idx, state.styled.pool.styles[sid.to_u64()], avail_w, avail_h)
+    apply_relative_offset_atoms(mut atoms, rel_start_idx, state.styled.pool.styles[sid.to_u64()], avail_w, rel_cb_h, cb_is_rtl)
     counters_exit_node(mut state, prev_cdepth)
 }
 
@@ -4785,14 +4802,25 @@ priv fn resolve_abs_x(
     cb_x: f64,
     cb_w: f64,
     box_w: f64,
+    is_rtl: bool,
 ) -> f64 {
     if !left_len.is_auto() && !right_len.is_auto() {
         let l = left_len.resolve(cb_w)
         let r = right_len.resolve(cb_w)
         let free_x = cb_w - l - r - box_w
         if ml_auto && mr_auto {
-            cb_x + l + std.f64.max(0.0, free_x * 0.5)
+            if free_x >= 0.0 {
+                cb_x + l + free_x * 0.5
+            } else if is_rtl {
+                cb_x + cb_w - r - box_w
+            } else {
+                cb_x + l
+            }
         } else if ml_auto {
+            cb_x + cb_w - r - mr - box_w
+        } else if mr_auto {
+            cb_x + l + ml
+        } else if is_rtl {
             cb_x + cb_w - r - mr - box_w
         } else {
             cb_x + l + ml
@@ -4867,9 +4895,15 @@ priv fn position_absolute_box(
     let h_chrome = pad.left + pad.right + border.left + border.right
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
 
+    let tag = state.dom.node_tag(node_id)
+    let is_replaced = is_replaced_elem(tag, state.dom.nodes[node_id.to_u64()].is_svg)
+    let is_rtl = s.direction == Direction.Rtl
+
     let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
         let cw = clamp_content_width(s, to_content_w(s, w, pad, border), cb_rect.w, pad, border)
         .Some(cw + h_chrome)
+    } else if is_replaced {
+        .None
     } else if !left_len.is_auto() && !right_len.is_auto() {
         let l = left_len.resolve(cb_rect.w)
         let r = right_len.resolve(cb_rect.w)
@@ -4882,7 +4916,8 @@ priv fn position_absolute_box(
         .Some(std.f64.max(0.0, fit - ml - mr))
     }
 
-    let forced_outer_h: Option<f64> = if s.height.resolve_opt(cb_rect.h).is_none()
+    let forced_outer_h: Option<f64> = if !is_replaced
+        && s.height.resolve_opt(cb_rect.h).is_none()
         && !top_len.is_auto()
         && !bottom_len.is_auto()
     {
@@ -4896,7 +4931,7 @@ priv fn position_absolute_box(
     }
 
     let b = layout_element_sized(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w, forced_outer_h)
-    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w)
+    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, is_rtl)
     let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h)
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
     b
@@ -5008,7 +5043,7 @@ priv fn position_absolute_pseudo_box(
     }
 
     let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, cb_rect.w, cb_rect.h, href, forced_outer_w, forced_outer_h)
-    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w)
+    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, s.direction == Direction.Rtl)
     let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h)
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
     b
@@ -5059,21 +5094,31 @@ priv fn drain_pending_abs(
     }
 }
 
-priv fn compute_relative_offset(st: ComputedStyle, cb_w: f64, cb_h: f64) -> (f64, f64) {
+priv fn length_has_pct(l: Length) -> bool {
+    l.kind == LengthKind.Percent || (l.kind == LengthKind.Calc && l.pct != 0.0)
+}
+
+priv fn compute_relative_offset(st: ComputedStyle, cb_w: f64, cb_h: f64, is_rtl: bool) -> (f64, f64) {
     if st.position != Position.Relative {
         return (0.0, 0.0)
     }
-    let dx = if !st.left.is_auto() {
+    let l_ok = !st.left.is_auto()
+    let r_ok = !st.right.is_auto()
+    let dx = if l_ok && r_ok {
+        if is_rtl { -st.right.resolve(cb_w) } else { st.left.resolve(cb_w) }
+    } else if l_ok {
         st.left.resolve(cb_w)
-    } else if !st.right.is_auto() {
+    } else if r_ok {
         -st.right.resolve(cb_w)
     } else {
         0.0
     }
-    let dy = if !st.top.is_auto() {
-        st.top.resolve(cb_h)
-    } else if !st.bottom.is_auto() {
-        -st.bottom.resolve(cb_h)
+    let t_ok = !st.top.is_auto() && !(cb_h < 0.0 && length_has_pct(st.top))
+    let b_ok = !st.bottom.is_auto() && !(cb_h < 0.0 && length_has_pct(st.bottom))
+    let dy = if t_ok {
+        st.top.resolve(std.f64.max(0.0, cb_h))
+    } else if b_ok {
+        -st.bottom.resolve(std.f64.max(0.0, cb_h))
     } else {
         0.0
     }
@@ -5086,8 +5131,9 @@ priv fn apply_relative_offset_atoms(
     st: ComputedStyle,
     cb_w: f64,
     cb_h: f64,
+    is_rtl: bool,
 ) -> () {
-    let (dx, dy) = compute_relative_offset(st, cb_w, cb_h)
+    let (dx, dy) = compute_relative_offset(st, cb_w, cb_h, is_rtl)
     if dx != 0.0 || dy != 0.0 {
         for i in start_idx..atoms.len() {
             atoms[i].rel_dx = atoms[i].rel_dx + dx
@@ -5096,9 +5142,9 @@ priv fn apply_relative_offset_atoms(
     }
 }
 
-priv fn apply_relative_offset(mut state: LayoutState, mut b: LayoutBox, cb_w: f64, cb_h: f64) -> () {
+priv fn apply_relative_offset(mut state: LayoutState, mut b: LayoutBox, cb_w: f64, cb_h: f64, is_rtl: bool) -> () {
     let st = state.styled.pool.styles[b.style_id.to_u64()]
-    let (dx, dy) = compute_relative_offset(st, cb_w, cb_h)
+    let (dx, dy) = compute_relative_offset(st, cb_w, cb_h, is_rtl)
     if dx != 0.0 || dy != 0.0 {
         shift_box_tree(mut state, mut b, dx, dy)
     }
@@ -5383,7 +5429,7 @@ priv fn layout_block_float_child(
         guard = guard + 1u32
     }
     shift_box_tree(mut state, mut fl_box, placed_x - fl_box.rect.x, (fl_y + flm.top) - fl_box.rect.y)
-    apply_relative_offset(mut state, mut fl_box, flow_w, child_avail_h)
+    apply_relative_offset(mut state, mut fl_box, flow_w, child_avail_h, state.styled.pool.styles[fl_box.style_id.to_u64()].direction == Direction.Rtl)
     active_floats.push(FloatExclusion {
         side: cs_float
         rect: Rect {
@@ -5641,6 +5687,7 @@ priv struct BlockLayoutSetup {
     v_chrome: f64
     child_avail_h: f64
     forced_outer_h: Option<f64>
+    has_def_h: bool
     flow_w: f64
     mc_cols: u64
     mc_col_w: f64
@@ -5811,7 +5858,8 @@ priv fn compute_block_setup(
         && tag != "details"
         && tag != "fieldset"
 
-    let has_def_h = forced_outer_h.is_some() || s.height.resolve_opt(avail_h).is_some() || (s.min_height.resolve(avail_h) > 0.0)
+    let has_def_h = forced_outer_h.is_some() || s.height.resolve_opt(avail_h).is_some()
+    let has_min_h = s.min_height.resolve(avail_h) > 0.0
     let establishes_bfc = non_body_bfc || tag == "body"
 
     BlockLayoutSetup {
@@ -5825,6 +5873,7 @@ priv fn compute_block_setup(
         v_chrome
         child_avail_h
         forced_outer_h
+        has_def_h
         flow_w
         mc_cols
         mc_col_w
@@ -5837,6 +5886,7 @@ priv fn compute_block_setup(
         has_bot_collapse_barrier: pad.bottom > 0.0
             || border.bottom > 0.0
             || has_def_h
+            || has_min_h
             || establishes_bfc
         is_normal_ws: s.white_space == WhiteSpace.Normal
         is_body_or_cell
@@ -6276,7 +6326,9 @@ priv fn finish_block_child(
         }
         let dy = f.cursor_y + gap - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
-        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, f.setup.child_avail_h)
+        let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
+        let rel_rtl = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].direction == Direction.Rtl
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, rel_rtl)
         if f.has_prev_block {
             f.prev_margin_bottom = collapse_margins(f.prev_margin_bottom, self_m)
         } else if !prevent_top_collapse {
@@ -6299,7 +6351,9 @@ priv fn finish_block_child(
         let dx = child_x - f.children_boxes[last_idx].rect.x
         let dy = f.cursor_y - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
-        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, f.setup.child_avail_h)
+        let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
+        let rel_rtl = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].direction == Direction.Rtl
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, rel_rtl)
         f.cursor_y = f.cursor_y + f.children_boxes[last_idx].rect.h
         f.has_prev_block = true
         f.prev_margin_bottom = mb
@@ -6788,9 +6842,11 @@ priv fn layout_split_inline_node(
     let seg_start = frame.pending_inline.len()
 
     if state.styled.before_style_id(node_id).is_some() {
+        let rel_h_b = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+        let rel_rtl_b = state.styled.pool.styles[block_sid.to_u64()].direction == Direction.Rtl
         push_inline_pseudo_atoms(
             mut state, mut fonts, mut frame.pending_inline, node_id, true,
-            frame.setup.flow_w, frame.setup.child_avail_h, href,
+            frame.setup.flow_w, frame.setup.child_avail_h, rel_h_b, rel_rtl_b, href,
         )
     }
 
@@ -6837,9 +6893,11 @@ priv fn layout_split_inline_node(
                 split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
                 seg_start = frame.pending_inline.len()
             } else {
+                let rel_h = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+                let rel_rtl = state.styled.pool.styles[block_sid.to_u64()].direction == Direction.Rtl
                 collect_inline_atoms_from_node(
                     mut state, mut fonts, mut frame.pending_inline, cid, cur_sid,
-                    frame.setup.flow_w, frame.setup.child_avail_h, href,
+                    frame.setup.flow_w, frame.setup.child_avail_h, rel_h, rel_rtl, href,
                 )
             }
             cid = state.dom.next_sibling(cid)
@@ -6847,7 +6905,9 @@ priv fn layout_split_inline_node(
         }
 
         // Block-level descendant inside inline: slice chrome, flush preceding inline run, lay out full block!
-        apply_relative_offset_atoms(mut frame.pending_inline, seg_start, state.styled.pool.styles[sid.to_u64()], frame.setup.flow_w, frame.setup.child_avail_h)
+        let rel_h_sp = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+        let rel_rtl_sp = state.styled.pool.styles[block_sid.to_u64()].direction == Direction.Rtl
+        apply_relative_offset_atoms(mut frame.pending_inline, seg_start, state.styled.pool.styles[sid.to_u64()], frame.setup.flow_w, rel_h_sp, rel_rtl_sp)
         split_inline_cut_right(mut state, mut frame.pending_inline, seg_start, cur_sid, cur_chrome)
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, true)
         split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
@@ -6877,13 +6937,15 @@ priv fn layout_split_inline_node(
         cid = state.dom.next_sibling(cid)
     }
 
+    let rel_h_end = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+    let rel_rtl_end = state.styled.pool.styles[block_sid.to_u64()].direction == Direction.Rtl
     if state.styled.after_style_id(node_id).is_some() {
         push_inline_pseudo_atoms(
             mut state, mut fonts, mut frame.pending_inline, node_id, false,
-            frame.setup.flow_w, frame.setup.child_avail_h, href,
+            frame.setup.flow_w, frame.setup.child_avail_h, rel_h_end, rel_rtl_end, href,
         )
     }
-    apply_relative_offset_atoms(mut frame.pending_inline, seg_start, state.styled.pool.styles[sid.to_u64()], frame.setup.flow_w, frame.setup.child_avail_h)
+    apply_relative_offset_atoms(mut frame.pending_inline, seg_start, state.styled.pool.styles[sid.to_u64()], frame.setup.flow_w, rel_h_end, rel_rtl_end)
     counters_exit_node(mut state, prev_cdepth)
     state.layout_depth = state.layout_depth - 1u32
 }
@@ -6966,9 +7028,11 @@ priv fn layout_block_step_children(
                 let fhref_sp = frame.href.clone()
                 layout_split_inline_node(mut state, mut fonts, mut frame, cid, f_sid, fhref_sp)
             } else {
+                let rel_h_in = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+                let rel_rtl_in = state.styled.pool.styles[f_sid.to_u64()].direction == Direction.Rtl
                 collect_inline_atoms_from_node(
                     mut state, mut fonts, mut frame.pending_inline, cid, f_sid,
-                    frame.setup.flow_w, frame.setup.child_avail_h, frame.href,
+                    frame.setup.flow_w, frame.setup.child_avail_h, rel_h_in, rel_rtl_in, frame.href,
                 )
             }
             state.layout_depth = saved_d
@@ -7795,7 +7859,25 @@ priv fn layout_flex_box_impl(
                 let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, it.target_main), sid)
                 make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: it.target_main, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
             } else if is_row {
-                layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main))
+                let its = state.styled.pool.styles[it.style_id.to_u64()]
+                let eff_align = resolve_item_align(s_align_items, its.align_self)
+                let forced_h: Option<f64> = if n_lines == 1u64
+                    && definite_ch is .Some(dch)
+                    && eff_align == AlignItems.Stretch
+                    && its.height.is_auto()
+                    && !its.margin_top.is_auto()
+                    && !its.margin_bottom.is_auto()
+                {
+                    let cm = resolve_margin(its, cw)
+                    let ipad = resolve_padding(its, cw)
+                    let ibdr = resolve_border(its)
+                    let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
+                    let raw_ch = std.f64.max(0.0, dch - cm.top - cm.bottom - ivc)
+                    .Some(clamp_content_height(its, raw_ch, dch, ipad, ibdr) + ivc)
+                } else {
+                    .None
+                }
+                layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), forced_h)
             } else {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let forced_w: Option<f64> = if its.width.is_auto() {
@@ -8000,7 +8082,7 @@ priv fn layout_flex_box_impl(
                 main_cursor = main_cursor + m_start + b.rect.h + m_end + main_gap + extra_gap
             }
             shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
-            apply_relative_offset(mut state, mut b, cw, child_avail_h)
+            apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, is_rtl)
             children_boxes.push(move b)
         }
 
@@ -8662,7 +8744,7 @@ priv fn layout_grid_box_impl(
         let tx = (if s_is_rtl { col_x[p.col + p.col_span - 1u64] } else { col_x[p.col] }) + x_off
         let ty = row_y[p.row] + y_off
         shift_box_tree(mut state, mut b, tx - b.rect.x, ty - b.rect.y)
-        apply_relative_offset(mut state, mut b, cw, child_avail_h)
+        apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
         children_boxes.push(move b)
     }
 
@@ -9988,7 +10070,7 @@ priv fn try_layout_plain_table_cell(
         || s.direction != Direction.Ltr
         || s.word_break_all
         || !s.background_image_url.is_empty()
-        || s.z_index != 0
+        || s.z_index != Z_INDEX_AUTO
         || !s.height.is_auto()
         || s.min_height.resolve(avail_h) > 0.0
         || s.max_height.resolve_opt(avail_h).is_some()

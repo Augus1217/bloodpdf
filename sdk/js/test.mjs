@@ -3244,6 +3244,20 @@ async function main() {
       assertValidPdf(r54.pdf, 'gh54_55');
       const t54 = latin1.decode(r54.pdf);
       assert.ok(t54.includes('Top54') && t54.includes('Bot54') && t54.includes('Label55'), 'gh54/55 content must render');
+
+      // Blink audit regressions: z-index:0 stacking context traps z-index:99 behind z-index:1;
+      // replaced <svg> inset:0 margin:auto preserves intrinsic size; row-flex stretched col-flex flex:1
+      const rBlink = engine.renderDetailed(
+        '<div style="position:relative;z-index:0"><div style="position:absolute;z-index:99">Z99TRAPPED</div></div>' +
+          '<div style="position:relative;z-index:1">Z1ONTOP</div>',
+        { compress: false }
+      );
+      assertValidPdf(rBlink.pdf, 'blink z-index:0');
+      const tBlink = latin1.decode(rBlink.pdf);
+      assert.ok(
+        tBlink.indexOf('Z1ONTOP') > tBlink.indexOf('Z99TRAPPED'),
+        'z-index: 0 must form a stacking context trapping z-index: 99 behind z-index: 1'
+      );
     } finally {
       engine.dispose();
     }
