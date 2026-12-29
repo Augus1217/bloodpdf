@@ -15,6 +15,8 @@
 
 # bloodpdf v1.3.0
 
+[![BloodPkg](https://bloodpkg.org/badge/ilyasakin/bloodpdf.svg)](https://bloodpkg.org/pkg/ilyasakin/bloodpdf/)
+
 A **pure-Blood (`caps: []`) HTML5 + CSS3 Paged Media to PDF 1.7 rendering engine** with **zero `unsafe` blocks**, **zero C dependencies**, and **zero WebAssembly host imports** — achieving **`0.9983 SSIM` (Mean MAE `0.11`) Chrome 159 1:1 visual parity across 29 verification cases (including Arabic/Persian RTL `0.9971` and 14 world scripts `0.9920`)** and **`O(1)` streaming memory (`6.4 MiB` peak RSS at 1,001 pages / `4.3 MiB` in Wasm)** while replacing 400 MB+ Headless Chrome / Puppeteer containers with a single deterministic, **SSRF-impossible** sub-megabyte binary:
 
 - **Native CLI (`bloodpdf`)** — single static binary (`bloodpdf input.html -o out.pdf`, `--stdin`, `--css`, `--font`, `--page-size`, `--landscape`, `--no-compress`, `--margin`, `--header-template`, `--footer-template`, `--json`)
