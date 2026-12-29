@@ -2925,6 +2925,313 @@ test "gh35 rtl list markers outside inside nested margin-right and negative text
     assert hl0[0].x < hl1[0].x - 15.0
 }
 
+test "layout issue 53 absolute box with opposite offsets stretches to containing block" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      .box { position: relative; width: 300px; height: 100px; margin-bottom: 20px; border: 1px solid #000; }
+      .stripe::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 10px; background: red; }
+      .full-pseudo::before { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: blue; }
+    </style></head><body>
+      <div id="b1" class="box"><div id="a1" style="position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: red">text</div></div>
+      <div id="b2" class="box"><div id="a2" style="position: absolute; top: 0; bottom: 0; left: 0; width: 60px; background: red"></div></div>
+      <div id="b3" class="box stripe"></div>
+      <div id="b4" class="box full-pseudo"></div>
+      <div id="b5" class="box">
+        <div id="g1" style="position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: grid; grid-template-columns: 1fr 1fr">
+          <div id="gc1">A</div>
+          <div id="gc2">B</div>
+        </div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // .box content-box is 300px x 100px = 225pt x 75pt (border = 0.75pt each side)
+    let b1 = lt_must_id(lo, "b1")
+    let a1 = lt_must_id(lo, "a1")
+    assert lt_approx(a1.rect.x, b1.rect.x + 0.75, 0.2)
+    assert lt_approx(a1.rect.y, b1.rect.y + 0.75, 0.2)
+    assert lt_approx(a1.rect.w, 225.0, 0.2)
+    assert lt_approx(a1.rect.h, 75.0, 0.2)
+
+    // top: 0; bottom: 0; left: 0; width: 60px (45pt) stretches vertically to 75pt
+    let b2 = lt_must_id(lo, "b2")
+    let a2 = lt_must_id(lo, "a2")
+    assert lt_approx(a2.rect.x, b2.rect.x + 0.75, 0.2)
+    assert lt_approx(a2.rect.y, b2.rect.y + 0.75, 0.2)
+    assert lt_approx(a2.rect.w, 45.0, 0.2)
+    assert lt_approx(a2.rect.h, 75.0, 0.2)
+
+    // .stripe::after with left: 0; right: 0; bottom: 0; height: 10px (7.5pt) stretches horizontally to 225pt
+    let b3 = lt_must_id(lo, "b3")
+    assert b3.children.len() == 1u64
+    let stripe = b3.children[0]
+    assert lt_approx(stripe.rect.x, b3.rect.x + 0.75, 0.2)
+    assert lt_approx(stripe.rect.w, 225.0, 0.2)
+    assert lt_approx(stripe.rect.h, 7.5, 0.2)
+    assert lt_approx(stripe.rect.y, b3.rect.y + 0.75 + 75.0 - 7.5, 0.2)
+
+    // .full-pseudo::before with inset: 0 fills full 225pt x 75pt
+    let b4 = lt_must_id(lo, "b4")
+    assert b4.children.len() == 1u64
+    let fp = b4.children[0]
+    assert lt_approx(fp.rect.w, 225.0, 0.2)
+    assert lt_approx(fp.rect.h, 75.0, 0.2)
+
+    // position: absolute; inset: 0; display: grid; grid-template-columns: 1fr 1fr
+    let g1 = lt_must_id(lo, "g1")
+    let gc1 = lt_must_id(lo, "gc1")
+    let gc2 = lt_must_id(lo, "gc2")
+    assert lt_approx(g1.rect.w, 225.0, 0.2)
+    assert lt_approx(g1.rect.h, 75.0, 0.2)
+    assert lt_approx(gc1.rect.w, 112.5, 0.2)
+    assert lt_approx(gc2.rect.w, 112.5, 0.2)
+    assert lt_approx(gc2.rect.x - gc1.rect.x, 112.5, 0.2)
+    assert lt_approx(gc1.rect.h, 75.0, 0.2)
+    assert lt_approx(gc2.rect.h, 75.0, 0.2)
+}
+
+test "layout issue 40 margin auto centers absolutely positioned boxes" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      #p1 { position: relative; width: 200px; height: 100px; border: 1px solid #000; }
+      #c1 { position: absolute; top: 0; bottom: 0; margin: auto 0; height: 20px; width: 80px; border: 1px solid red; }
+      #p2 { position: relative; width: 300px; height: 20px; margin-top: 40px; background: #9bf; }
+      #c2 { position: absolute; left: 0; right: 0; margin: 0 auto; width: 100px; border: 1px solid red; }
+      #p3 { position: relative; width: 200px; height: 100px; margin-top: 20px; }
+      #c3 { position: absolute; top: 0; right: 0; bottom: 0; left: 0; margin: auto; width: 60px; height: 20px; }
+      #c4 { position: absolute; left: 0; right: 0; top: 0; bottom: 0; margin-left: auto; margin-top: auto; width: 40px; height: 20px; }
+    </style></head><body>
+      <div id="p1"><div id="c1">middle</div></div>
+      <div id="p2"><div id="c2">center</div></div>
+      <div id="p3"><div id="c3">both</div><div id="c4">br</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // Vertical centering: pad_rect y = p1.y + 0.75, h = 75pt; c1 border-box h = 15 + 1.5 = 16.5pt
+    let p1 = lt_must_id(lo, "p1")
+    let c1 = lt_must_id(lo, "c1")
+    let p1_cy = p1.rect.y + 0.75 + 75.0 * 0.5
+    let c1_cy = c1.rect.y + c1.rect.h * 0.5
+    assert lt_approx(c1_cy, p1_cy, 0.2)
+
+    // Horizontal centering: p2 w = 225pt; c2 border-box w = 75 + 1.5 = 76.5pt
+    let p2 = lt_must_id(lo, "p2")
+    let c2 = lt_must_id(lo, "c2")
+    let p2_cx = p2.rect.x + p2.rect.w * 0.5
+    let c2_cx = c2.rect.x + c2.rect.w * 0.5
+    assert lt_approx(c2_cx, p2_cx, 0.2)
+
+    // Both-axis margin: auto centering
+    let p3 = lt_must_id(lo, "p3")
+    let c3 = lt_must_id(lo, "c3")
+    assert lt_approx(c3.rect.x + c3.rect.w * 0.5, p3.rect.x + p3.rect.w * 0.5, 0.2)
+    assert lt_approx(c3.rect.y + c3.rect.h * 0.5, p3.rect.y + p3.rect.h * 0.5, 0.2)
+
+    // Single-side margin-left: auto and margin-top: auto flush to bottom-right
+    let c4 = lt_must_id(lo, "c4")
+    assert lt_approx(c4.rect.x + c4.rect.w, p3.rect.x + p3.rect.w, 0.2)
+    assert lt_approx(c4.rect.y + c4.rect.h, p3.rect.y + p3.rect.h, 0.2)
+}
+
+test "layout issue 41 negative top offset on absolute child inside relative td" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+    </style></head><body>
+      <table style="width: 100%; margin-top: 40px">
+        <tr id="r1" style="background: #9bf">
+          <td>x</td>
+          <td id="td1" style="position: relative; width: 300px">
+            <div id="badge" style="position: absolute; top: -10px; left: 0; width: 100px; height: 40px; border: 1px solid red; background: #fff">badge</div>
+            <div id="bot" style="position: absolute; bottom: 0; right: 0; width: 20px; height: 10px"></div>
+          </td>
+        </tr>
+        <tr id="r2" style="background: #fd9"><td>next</td><td>next</td></tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let td1 = lt_must_id(lo, "td1")
+    let badge = lt_must_id(lo, "badge")
+    let bot = lt_must_id(lo, "bot")
+    // top: -10px = -7.5pt above td1's padding edge (border is 0 so td1.rect.y - 7.5pt)
+    assert lt_approx(badge.rect.y, td1.rect.y - 7.5, 0.2)
+    assert lt_approx(badge.rect.x, td1.rect.x, 0.2)
+    // Abs child keeps Position.Absolute on its style_id for painter z-order
+    assert lo.style_pool.styles[badge.style_id.to_u64()].position == Position.Absolute
+    // bottom: 0 child tracks the expanded cell bottom
+    assert lt_approx(bot.rect.y + bot.rect.h, td1.rect.y + td1.rect.h, 0.2)
+}
+
+test "layout issue 42 display flex and grid on td are respected" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+    </style></head><body>
+      <table style="width: 100%">
+        <tr>
+          <td id="flex-td" style="display: flex; align-items: center">
+            <b id="ftitle">Title</b>
+            <div id="fbeside" style="margin-left: 16px; border: 1px solid red">beside</div>
+          </td>
+        </tr>
+        <tr>
+          <td id="grid-td" style="display: grid; grid-template-columns: 1fr 1fr">
+            <div id="ga">Left</div>
+            <div id="gb">Right</div>
+          </td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let flex_td = lt_must_id(lo, "flex-td")
+    let ftitle = lt_must_id(lo, "ftitle")
+    let fbeside = lt_must_id(lo, "fbeside")
+    assert flex_td.kind == BoxKind.TableCell
+    // Title and beside sit on ONE horizontal line, with 16px (12pt) gap between them
+    assert fbeside.rect.x > ftitle.rect.x + ftitle.rect.w + 11.5
+    assert lt_approx(fbeside.rect.x - (ftitle.rect.x + ftitle.rect.w), 12.0, 0.5)
+    // Vertically centered relative to each other
+    let t_cy = ftitle.rect.y + ftitle.rect.h * 0.5
+    let b_cy = fbeside.rect.y + fbeside.rect.h * 0.5
+    assert lt_approx(t_cy, b_cy, 0.5)
+    // beside is sized to its text, NOT stretched to full table width
+    assert fbeside.rect.w < 100.0
+
+    // display: grid on <td> splits into two equal columns side by side
+    let grid_td = lt_must_id(lo, "grid-td")
+    let ga = lt_must_id(lo, "ga")
+    let gb = lt_must_id(lo, "gb")
+    assert grid_td.kind == BoxKind.TableCell
+    assert lt_approx(ga.rect.y, gb.rect.y, 0.2)
+    assert lt_approx(ga.rect.w, gb.rect.w, 0.5)
+    assert gb.rect.x >= ga.rect.x + ga.rect.w - 0.5
+}
+
+test "layout issue 54 nested column flex sized by flex 1 distributes free space" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      .outer { display: flex; flex-direction: column; height: 180px; border: 1px solid #000; }
+    </style></head><body>
+      <div id="o1" class="outer">
+        <div id="in1" style="flex: 1; display: flex; flex-direction: column; background: #ddd">
+          <div id="top1">Top</div>
+          <div id="bot1" style="margin-top: auto">Bottom</div>
+        </div>
+      </div>
+      <div id="o2" class="outer">
+        <div id="in2" style="flex: 1; display: flex; flex-direction: column; justify-content: flex-end">
+          <div id="end1">EndA</div>
+          <div id="end2">EndB</div>
+        </div>
+      </div>
+      <div id="o3" class="outer">
+        <div id="in3" style="flex: 1; display: flex; flex-direction: column">
+          <div id="grow1" style="flex: 1">Grow</div>
+          <div id="foot1" style="height: 20px">Footer</div>
+        </div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    // Case 1: margin-top: auto pushes Bottom to the bottom of in1 (height 180px = 135pt)
+    let in1 = lt_must_id(lo, "in1")
+    let top1 = lt_must_id(lo, "top1")
+    let bot1 = lt_must_id(lo, "bot1")
+    assert lt_approx(in1.rect.h, 135.0, 0.2)
+    assert lt_approx(top1.rect.y, in1.rect.y, 0.2)
+    assert lt_approx(bot1.rect.y + bot1.rect.h, in1.rect.y + in1.rect.h, 0.5)
+    assert bot1.rect.y > top1.rect.y + top1.rect.h + 80.0
+
+    // Case 2: justify-content: flex-end pushes both items to the bottom of in2
+    let in2 = lt_must_id(lo, "in2")
+    let end1 = lt_must_id(lo, "end1")
+    let end2 = lt_must_id(lo, "end2")
+    assert lt_approx(end2.rect.y + end2.rect.h, in2.rect.y + in2.rect.h, 0.5)
+    assert end1.rect.y > in2.rect.y + 80.0
+
+    // Case 3: nested flex: 1 child fills remaining height above 20px (15pt) footer
+    let in3 = lt_must_id(lo, "in3")
+    let grow1 = lt_must_id(lo, "grow1")
+    let foot1 = lt_must_id(lo, "foot1")
+    assert lt_approx(grow1.rect.h, 120.0, 0.2)
+    assert lt_approx(foot1.rect.y, in3.rect.y + 120.0, 0.2)
+    assert lt_approx(foot1.rect.h, 15.0, 0.2)
+}
+
+test "layout issue 55 position relative on inline and input only shifts itself" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; padding: 0; }
+      p { margin: 0 0 8px 60px; }
+    </style></head><body>
+      <p id="p_span_ref"><span style="background: red">X</span>Label text</p>
+      <p id="p_span_rel"><span style="position: relative; left: -25px; background: red">X</span>Label text</p>
+      <p id="p_chk_ref"><input id="chk_ref" type="checkbox" checked>Label text</p>
+      <p id="p_chk_rel"><input id="chk_rel" type="checkbox" checked style="position: relative; left: -25px">Label text</p>
+      <p id="p_ib_ref"><span id="ib_ref" style="display: inline-block; width: 20px; height: 10px"></span>After</p>
+      <p id="p_ib_rel"><span id="ib_rel" style="display: inline-block; width: 20px; height: 10px; position: relative; right: 12px; top: 8px"></span>After</p>
+      <p id="p_plain_ref"><span>X</span>After</p>
+      <p id="p_plain_rel"><span style="position: relative; left: -20px; bottom: 4px">X</span>After</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+
+    // 1. Relative <span> with background: X moves left by 25px (18.75pt), "Label text" stays at exact in-flow x
+    let p_sr = lt_must_id(lo, "p_span_ref")
+    let p_sl = lt_must_id(lo, "p_span_rel")
+    let line_sr = p_sr.children[0]
+    let line_sl = p_sl.children[0]
+    let span_ref = line_sr.children[0]
+    let span_rel = line_sl.children[0]
+    assert lt_approx(span_rel.rect.x, span_ref.rect.x - 18.75, 0.2)
+    let x_run_ref = lt_runs(span_ref, lo)[0]
+    let x_run_rel = lt_runs(span_rel, lo)[0]
+    assert lt_approx(x_run_rel.x, x_run_ref.x - 18.75, 0.2)
+    let lbl_ref = lt_runs(line_sr, lo)[0]
+    let lbl_rel = lt_runs(line_sl, lo)[0]
+    assert lbl_ref.text == "Label text" && lbl_rel.text == "Label text"
+    assert lt_approx(lbl_rel.x, lbl_ref.x, 0.1)
+
+    // 2. Relative <input type="checkbox">: checkbox moves left by 18.75pt, "Label text" stays at exact in-flow x
+    let p_cr = lt_must_id(lo, "p_chk_ref")
+    let p_cl = lt_must_id(lo, "p_chk_rel")
+    let chk_ref = lt_must_id(lo, "chk_ref")
+    let chk_rel = lt_must_id(lo, "chk_rel")
+    assert lt_approx(chk_rel.rect.x, chk_ref.rect.x - 18.75, 0.2)
+    let chk_lbl_ref = lt_runs(p_cr.children[0], lo)[0]
+    let chk_lbl_rel = lt_runs(p_cl.children[0], lo)[0]
+    assert lt_approx(chk_lbl_rel.x, chk_lbl_ref.x, 0.1)
+
+    // 3. Relative inline-block with right: 12px (-9pt) and top: 8px (+6pt): "After" stays unshifted
+    let p_ir = lt_must_id(lo, "p_ib_ref")
+    let p_il = lt_must_id(lo, "p_ib_rel")
+    let ib_ref = lt_must_id(lo, "ib_ref")
+    let ib_rel = lt_must_id(lo, "ib_rel")
+    assert lt_approx(ib_rel.rect.x, ib_ref.rect.x - 9.0, 0.2)
+    assert lt_approx(ib_rel.rect.y - p_il.rect.y, (ib_ref.rect.y - p_ir.rect.y) + 6.0, 0.2)
+    let ib_after_ref = lt_runs(p_ir.children[0], lo)[0]
+    let ib_after_rel = lt_runs(p_il.children[0], lo)[0]
+    assert lt_approx(ib_after_rel.x, ib_after_ref.x, 0.1)
+
+    // 4. Relative plain <span> (no chrome) with left: -20px (-15pt) and bottom: 4px (-3pt): "After" stays unshifted
+    let p_pr = lt_must_id(lo, "p_plain_ref")
+    let p_pl = lt_must_id(lo, "p_plain_rel")
+    let runs_pr = lt_runs(p_pr.children[0], lo)
+    let runs_pl = lt_runs(p_pl.children[0], lo)
+    assert runs_pl.len() == 2u64
+    assert runs_pl[0].text == "X" && runs_pl[1].text == "After"
+    assert lt_approx(runs_pl[0].x, runs_pr[0].x - 15.0, 0.2)
+    assert lt_approx(runs_pl[0].y - p_pl.rect.y, (runs_pr[0].y - p_pr.rect.y) - 3.0, 0.2)
+    // "After" stays at the unshifted in-flow position right after X's advance
+    assert lt_approx(runs_pl[1].x, runs_pr[0].x + runs_pl[0].width, 0.3)
+}
+
+
 
 
 

@@ -2101,3 +2101,94 @@ test "issue 35 logical inline properties and UA list indentation resolve with in
     assert css_test_approx(bb.border_left.width, 4.0) && css_test_approx(bb.border_right.width, 4.0)
     assert bb.border_left.style == BorderStyle.Solid && bb.border_right.color == Color.rgb(0x11, 0x22, 0x33)
 }
+
+test "issue 38 css selector backslash escapes and tailwind utility classes" {
+    let css = """
+        .w-1\\/2 { width: 50%; background-color: #99bbff; }
+        .p\\:x { background-color: #ffbb99; }
+        .t-\\[2rem\\] { font-size: 2rem; }
+        .text-\\[0\\.7rem\\] { font-size: 0.7rem; }
+        .\\32 xl { font-weight: 700; }
+        .hover\\:bg-red-500\\/50 { color: #cc2244; }
+        #sec\\:1 { padding-left: 14pt; }
+        .print\\:grid-cols-3 > .w-1\\/2 { margin-top: 8pt; }
+        .card\\:main .p\\:x { padding-right: 11pt; }
+        .a\\,b, .w-1\\/2.p\\:x { border-top: 2pt solid #123456; }
+        .\\{brace\\} { color: #334455; }
+        .esc-wrap > div:not(.w-1\\/2) { margin-bottom: 6pt; }
+    """
+    let html = """
+        <div id="sec:1" class="print:grid-cols-3">
+            <div id="half" class="w-1/2">half</div>
+        </div>
+        <div class="card:main">
+            <div id="orange" class="p:x">orange</div>
+        </div>
+        <div id="big" class="t-[2rem]">big</div>
+        <div id="small" class="text-[0.7rem]">small</div>
+        <div id="twoxl" class="2xl">2xl</div>
+        <div id="hoverc" class="hover:bg-red-500/50">hover</div>
+        <div id="both" class="w-1/2 p:x">both</div>
+        <div id="comma" class="a,b">comma</div>
+        <div id="brace" class="{brace}">brace</div>
+        <div class="esc-wrap">
+            <div id="not_a" class="w-1/2">A</div>
+            <div id="not_b" class="p:x">B</div>
+        </div>
+    """
+    let dom = parse_html(html)
+    let sheet = parse_stylesheet(css)
+    let st = compute_styles(dom, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    // .w-1\/2 + child combinator .print\:grid-cols-3 > .w-1\/2
+    let shalf = st.style_of(css_find_id(dom, "half"))
+    assert css_test_approx(shalf.width.resolve(400.0), 200.0)
+    assert shalf.background_color == Color.rgb(0x99, 0xbb, 0xff)
+    assert css_test_approx(shalf.margin_top.resolve(0.0), 8.0)
+
+    // #sec\:1
+    let ssec = st.style_of(css_find_id(dom, "sec:1"))
+    assert css_test_approx(ssec.padding_left.resolve(0.0), 14.0)
+
+    // .p\:x + descendant combinator .card\:main .p\:x
+    let sorange = st.style_of(css_find_id(dom, "orange"))
+    assert sorange.background_color == Color.rgb(0xff, 0xbb, 0x99)
+    assert css_test_approx(sorange.padding_right.resolve(0.0), 11.0)
+
+    // .t-\[2rem\] and .text-\[0.7rem\] (root 12pt -> 24pt and 8.4pt)
+    let sbig = st.style_of(css_find_id(dom, "big"))
+    assert css_test_approx(sbig.font_size, 24.0)
+    let ssmall = st.style_of(css_find_id(dom, "small"))
+    assert css_test_approx(ssmall.font_size, 8.4)
+
+    // Hex escape .\32 xl -> class "2xl"
+    let stwo = st.style_of(css_find_id(dom, "twoxl"))
+    assert stwo.font_weight == 700
+
+    // Multiple escapes in single class .hover\:bg-red-500\/50
+    let shover = st.style_of(css_find_id(dom, "hoverc"))
+    assert shover.color == Color.rgb(0xcc, 0x22, 0x44)
+
+    // Comma list with escaped comma (.a\,b) and compound escaped classes (.w-1\/2.p\:x)
+    let sboth = st.style_of(css_find_id(dom, "both"))
+    assert css_test_approx(sboth.border_top.width, 2.0) && sboth.border_top.color == Color.rgb(0x12, 0x34, 0x56)
+    let scomma = st.style_of(css_find_id(dom, "comma"))
+    assert css_test_approx(scomma.border_top.width, 2.0) && scomma.border_top.color == Color.rgb(0x12, 0x34, 0x56)
+
+    // Escaped braces .\{brace\}
+    let sbrace = st.style_of(css_find_id(dom, "brace"))
+    assert sbrace.color == Color.rgb(0x33, 0x44, 0x55)
+
+    // :not(.w-1\/2)
+    let snot_a = st.style_of(css_find_id(dom, "not_a"))
+    let snot_b = st.style_of(css_find_id(dom, "not_b"))
+    assert css_test_approx(snot_a.margin_bottom.resolve(0.0), 0.0)
+    assert css_test_approx(snot_b.margin_bottom.resolve(0.0), 6.0)
+
+    // Direct matches_selector API
+    assert matches_selector(dom, css_find_id(dom, "half"), ".w-1\\/2")
+    assert matches_selector(dom, css_find_id(dom, "half"), ".print\\:grid-cols-3 > .w-1\\/2")
+    assert matches_selector(dom, css_find_id(dom, "twoxl"), ".\\32 xl")
+    assert matches_selector(dom, css_find_id(dom, "sec:1"), "#sec\\:1")
+    assert matches_selector(dom, css_find_id(dom, "big"), ".t-\\[2rem\\], .other")
+}
