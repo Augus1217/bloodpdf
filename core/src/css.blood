@@ -4759,10 +4759,10 @@ priv fn css_background_repeat(token: str) -> Option<BackgroundRepeat> {
 }
 
 priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx, shorthand: bool) {
+    let previous = std.mem.take(mut style.additional_backgrounds)
     style.background_gradient = .None
     style.background_radial_gradient = .None
     style.background_image_url = ""
-    style.additional_backgrounds = []
     if shorthand {
         style.background_color = Color.transparent()
         style.background_size = BackgroundSize.auto()
@@ -4773,9 +4773,17 @@ priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx
     for layer in css_split_top_level(val, ',') {
         let img = BackgroundImage.none()
         if !shorthand {
-            img.size = style.background_size
-            img.position = style.background_position
-            img.repeat = style.background_repeat
+            let index = if style.background_image_url.is_empty() { 0u64 }
+                else { (1u64 + style.additional_backgrounds.len()) % (1u64 + previous.len()) }
+            if index == 0 {
+                img.size = style.background_size
+                img.position = style.background_position
+                img.repeat = style.background_repeat
+            } else {
+                img.size = previous[index - 1].size
+                img.position = previous[index - 1].position
+                img.repeat = previous[index - 1].repeat
+            }
         }
         let parts = css_split_top_level(layer, '/')
         for side in 0..parts.len() {
@@ -5727,6 +5735,18 @@ priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule)
     }
 }
 
+// Longhand lists repeat independently. Pair them only after the cascade has
+// selected the images, including when a later rule changes the layer count.
+priv fn css_defer_background_list(mut lists: Vec<str>, prop: str, val: str) -> bool {
+    if prop == "background" {
+        lists = []
+    } else if packed_str_has(";background-position;background-size;background-repeat;", prop) {
+        css_kv_set(mut lists, prop.clone(), val.clone())
+        return true
+    }
+    false
+}
+
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -5818,6 +5838,7 @@ priv fn css_apply_matched_list(
         parent_font_size: parent.font_size
         ch_pt: style.font_size * ch_mult
     }
+    let lists: Vec<str> = []
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
         if p.starts_with("--") || packed_str_has(";font-size;font-family;color;direction;", p) {
@@ -5827,6 +5848,7 @@ priv fn css_apply_matched_list(
         if val.is_empty() {
             continue
         }
+        if css_defer_background_list(mut lists, p, val) { continue }
         if p == "font" {
             let saved_fs = style.font_size
             css_apply_declaration(mut style, parent, p, val, ctx)
@@ -5834,6 +5856,11 @@ priv fn css_apply_matched_list(
         } else {
             css_apply_declaration(mut style, parent, p, val, ctx)
         }
+    }
+    let i: u64 = 0
+    while i + 1 < lists.len() {
+        css_apply_declaration(mut style, parent, lists[i], lists[i + 1], ctx)
+        i += 2
     }
     defined_custom_props
 }
