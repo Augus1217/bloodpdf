@@ -4938,8 +4938,8 @@ priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href
 // A PDF clip alone leaves fully hidden text extractable. Cull positioned
 // subtrees that cannot contribute ink, including headings past the end of
 // an overflow-clipped container. Descendants may extend outside their box.
-priv fn outside_position_clip(b: LayoutBox, clip: Rect, pool: StylePool, depth: u32) -> bool {
-    let st = pool.styles[b.style_id.to_u64()]
+priv fn outside_position_clip(b: LayoutBox, clip: Rect, state: LayoutState, fonts: FontRegistry, depth: u32) -> bool {
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
     if depth >= MAX_LAYOUT_DEPTH || !st.transforms.is_empty() || !st.box_shadows.is_empty() || st.outline.width > 0.0 {
         return false
     }
@@ -4947,8 +4947,19 @@ priv fn outside_position_clip(b: LayoutBox, clip: Rect, pool: StylePool, depth: 
     if r.x < clip.x + clip.w && r.x + r.w > clip.x && r.y < clip.y + clip.h && r.y + r.h > clip.y {
         return false
     }
+    // A tight line box can lie entirely outside the clip while the
+    // ascenders of its text still reach back into it.
+    for i in 0..b.run_len.to_u64() {
+        let run = state.runs.get(b.run_start.to_u64() + i)
+        let size = state.runs.get_run_style(run.run_style_idx).font_size.to_f64()
+        let fid = state.runs.get_run_style(run.run_style_idx).font_id.to_u32()
+        if run.y - fonts.ascent_pt(fid, size) < clip.y + clip.h
+            && run.y - fonts.descent_pt(fid, size) > clip.y
+            && run.x.to_f64() - size < clip.x + clip.w
+            && run.x.to_f64() + run.width.to_f64() + size > clip.x { return false }
+    }
     for i in 0..b.children.len() {
-        if !outside_position_clip(b.children[i], clip, pool, depth + 1u32) { return false }
+        if !outside_position_clip(b.children[i], clip, state, fonts, depth + 1u32) { return false }
     }
     true
 }
@@ -4983,7 +4994,7 @@ priv fn drain_pending_abs(
         } else {
             position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of())
         }
-        if !clip || !outside_position_clip(ab, pad_rect, state.styled.pool, 0u32) {
+        if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
             children_boxes.push(move ab)
         }
     }
@@ -11341,7 +11352,10 @@ priv fn layout_document_impl(
             let idx = box_extra_ensure(mut root_box, mut state.extras)
             state.extras[idx].print_scale = scale
             let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
-            if new_right > blink_ceil_px_pt(w / scale) + 0.001 {
+            // The page and expanded layout widths are independently rounded
+            // to CSS pixels. A full-width block can occupy the rounded band
+            // without overflowing it. A run beyond it can still fit the clip.
+            if new_right > blink_ceil_px_pt(w / scale) + 0.001 && new_right * scale > content_w + 0.001 {
                 state.warnings.push("Content still overflows the printable area after shrink-to-fit")
             }
         }
