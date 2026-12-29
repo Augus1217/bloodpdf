@@ -57,7 +57,9 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 
 ## Building the .NET package
 
-The default build embeds both portable Wasm and a precompiled image for the build platform. On Linux, Windows and macOS, x64 builds target baseline x86-64 so they can run on older processors without AVX. Other architectures use the build host's CPU features. If the image is incompatible with the runtime, the SDK compiles the original Wasm once at first use. Pass `-p:PrecompileWasm=false` to build a portable-only package.
+The default build embeds both portable Wasm and a precompiled image for the build platform. On Linux, Windows and macOS, x64 builds target baseline x86-64 so they can run on older processors without AVX. Other architectures use the build host's CPU features. If the image is incompatible with the runtime, the SDK compiles the original Wasm once at first use.
+
+Building the SDK project for a different runtime identifier (for example, `dotnet build -r win-x64` on Linux) skips the native build helper and embeds only portable Wasm. Pass `-p:PrecompileWasm=false` to build a portable-only package on any host.
 
 Log `engine.IsPrecompiled` after construction to check which path ran. It is true only when Wasmtime loaded the embedded native image. It is false after fallback, in portable-only builds and for custom Wasm. Caller-supplied bytes and paths are always treated as Wasm.
 
