@@ -13,7 +13,7 @@
 
 > **Try it live in your browser:** **[ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/)** · **[bloodpdf.bloodpkgs.org](https://bloodpdf.bloodpkgs.org/)** — Interactive zero-dependency HTML/CSS-to-PDF studio powered by `bloodpdf.wasm` (0 Wasm host imports) with live editing, **13 global production presets** (enterprise SaaS invoice, multi-page financial report, media lab, product catalog, telemetry sheet, resume, technical spec, boarding pass, multilingual UTF-8, Arabic/Persian RTL invoice, 14-script World Scripts specimen, and 50/100-page stress tests), and instant PDF 1.7 preview.
 
-# bloodpdf v1.3.0
+# bloodpdf v1.4.0
 
 [![BloodPkg](https://bloodpkg.org/badge/ilyasakin/bloodpdf.svg)](https://bloodpkg.org/pkg/ilyasakin/bloodpdf/)
 
