@@ -735,7 +735,33 @@ priv fn HtmlBuilder.auto_close_before_start_id(mut b: HtmlBuilder, tag_id: u16, 
     }
 }
 
+// Only a body directly under #document or its html element is a document body.
+priv fn HtmlBuilder.document_body_depth(b: HtmlBuilder) -> u64 {
+    if b.open_stack.len() < 2 { return 0 }
+    let first = b.nodes[b.open_stack[1].to_u64()]
+    let tag: view str = b.tag_pool[first.tag_id.to_u64()]
+    if tag == "body" { return 2 }
+    if tag == "html" && b.open_stack.len() >= 3 {
+        let second = b.nodes[b.open_stack[2].to_u64()]
+        if b.tag_pool[second.tag_id.to_u64()] == "body" { return 3 }
+    }
+    0
+}
+
 priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
+    // HTML "after body" and "after after body" reprocess trailing content
+    // in the original body. Layout starts there, so siblings would be lost.
+    if raw_tag.len() == 4 && b.svg_depth == 0
+        && (std.text.eq_ignore_ascii_case(raw_tag, "body") || std.text.eq_ignore_ascii_case(raw_tag, "html"))
+    {
+        let depth = b.document_body_depth()
+        if depth > 0 {
+            b.clear_capped()
+            b.open_stack.truncate(depth)
+            return
+        }
+    }
+
     // O(1) zero-alloc fast path: 99.9% of end tags match the exact top of open_stack!
     if b.capped_stack.is_empty() && b.open_stack.len() > 1 {
         let top_idx = b.open_stack.len() - 1
@@ -1548,6 +1574,16 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             let in_svg = p.builder.svg_depth > 0 || entering_svg
             let (attr_start, attr_len, self_closing) = p.builder.parse_attributes(input, mut q, in_svg)
             pos = q
+
+            // Ignore repeated document wrappers, but still parse their contents
+            // (including style blocks) in source order.
+            if !in_svg && tag_lower.len() == 4
+                && (tag_lower == "html" || tag_lower == "head" || tag_lower == "body")
+                && p.builder.document_body_depth() > 0
+            {
+                p.builder.attrs.truncate(attr_start.to_u64())
+                continue
+            }
 
             let stored_tid: u16 = if in_svg {
                 if entering_svg { p.builder.intern_tag("svg") }
