@@ -35,6 +35,7 @@ priv struct AnchorPos {
 }
 
 priv struct RawLink {
+    tag_id: u32 = 0u32
     page_index: u32
     rect: Rect
     href: str
@@ -431,6 +432,8 @@ priv fn Paginator.new(
 ) -> Paginator {
     let first = new_page_builder_named(sheet, options, 0u32, "", false, root_dir)
     let orig_y = first.content_y
+    let encoder = PageStreamEncoder.new()
+    encoder.set_tagged(options.tagged)
     Paginator {
         sheet: sheet.clone()
         template_links: options.templates_may_hold_links()
@@ -460,7 +463,7 @@ priv fn Paginator.new(
         stream_fixed_needs_writer: false
         stream_defer_depth: 0u32
         stream_flushed_up_to: 0u64
-        stream_enc: PageStreamEncoder.new()
+        stream_enc: move encoder
         stream_cmds: []
         stream_pages: []
         lazy_ctx: .None
@@ -528,6 +531,7 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
 priv fn paint_fixed_boxes_into(
     mut cmds: Vec<DrawCommand>,
     fixed_boxes: [LayoutBox],
+    repeated: bool,
     style_pool: StylePool,
     edge_pool: EdgePool,
     mut run_pool: TextRunPool,
@@ -542,6 +546,7 @@ priv fn paint_fixed_boxes_into(
     let saved_extras = extras.len()
     for fi in 0..fixed_boxes.len() {
         let fb = clone_box_tree_pools(fixed_boxes[fi], mut run_pool, mut extras)
+        if repeated { clear_repeated_tags(mut fb, mut run_pool) }
         paint_box(mut cmds, move fb, style_pool, edge_pool, run_pool, mut extras, fonts, images)
     }
     run_pool.truncate(saved_runs)
@@ -855,7 +860,7 @@ priv fn flush_ready_pages(
                 p.run_pool, mut p.extras, fonts, images,
             )
             paint_fixed_boxes_into(
-                mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
+                mut p.stream_cmds, fixed_boxes, p.options.tagged && pg_u != 0u64, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
             )
             let fb_cmds = std.mem.take(mut p.stream_cmds)
@@ -916,7 +921,7 @@ priv fn flush_ready_pages(
                 )
             }
             paint_fixed_boxes_into(
-                mut p.stream_cmds, fixed_boxes, p.style_pool, p.edge_pool,
+                mut p.stream_cmds, fixed_boxes, p.options.tagged && pg_u != 0u64, p.style_pool, p.edge_pool,
                 mut p.run_pool, mut p.extras, fonts, images,
             )
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
@@ -1216,7 +1221,11 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
                 })
             }
             if box_carries_link(b, p.extras[eidx]) {
+                let tid = if b.run_len > 0u16 && b.run_start.to_u64() < p.run_pool.len() {
+                    p.run_pool.get(b.run_start.to_u64()).tag_id
+                } else { b.tag_id }
                 p.raw_links.push(RawLink {
+                    tag_id: tid
                     page_index
                     rect: b.rect
                     href: p.extras[eidx].link_href.clone()
@@ -1448,6 +1457,8 @@ priv fn clone_shell_box(
         b.style_id, b.edges_id, keep_top_edge, keep_bottom_edge, mut style_pool, mut edge_pool,
     )
     let out = make_layout_box(b.kind, rect, new_style_id, new_edges_id, 0u32, 0u16, move children)
+    out.tag_id = b.tag_id
+    out.flags |= b.flags & BOX_FLAG_SVG_TEXT
     box_set_content_rect(mut out, content_rect, edge_pool, mut extras)
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
@@ -3371,14 +3382,14 @@ priv fn resolve_raw_link_one(rl: RawLink, anchor_ids: Map<str, u32>, anchors: [A
         if anchor_ids.get_view(anchor_name) is .Some(aid) {
             let pos = anchors[aid.to_u64()]
             return .Some(LinkAnnotation {
-                rect: rl.rect
+                tag_id: rl.tag_id, rect: rl.rect
                 target: LinkTarget.Internal { page_index: pos.page_index, y: pos.y }
             })
         }
         .None
     } else if !rl.href.is_empty() {
         .Some(LinkAnnotation {
-            rect: rl.rect
+            tag_id: rl.tag_id, rect: rl.rect
             target: LinkTarget.Uri { url: rl.href.clone() }
         })
     } else {
@@ -3801,6 +3812,18 @@ priv fn Paginator.place_table(
     }
 }
 
+// Clones used to repeat table groups are visual furniture. Only the
+// original header and final footer participate in the reading order.
+priv fn clear_repeated_tags(mut b: LayoutBox, mut pool: TextRunPool) -> () {
+    b.tag_id = 0u32
+    for i in 0..b.run_len.to_u64() {
+        pool.clear_tag(b.run_start.to_u64() + i)
+    }
+    for i in 0..b.children.len() {
+        clear_repeated_tags(mut b.children[i], mut pool)
+    }
+}
+
 priv fn emit_table_group_list(
     mut p: Paginator,
     groups: [LayoutBox],
@@ -3817,6 +3840,8 @@ priv fn emit_table_group_list(
         shift_box_tree_pools(mut g, dx, dy, mut p.run_pool, mut p.extras)
         if record_meta {
             record_subtree_metadata(mut p, g, page_idx)
+        } else if p.options.tagged {
+            clear_repeated_tags(mut g, mut p.run_pool)
         }
         let gh = g.rect.h
         p.pages[page_idx.to_u64()].boxes.push(move g)
@@ -4942,12 +4967,16 @@ priv fn run_paint_stack(
                         if extras[eidx].image_id is .Some(img_id) {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let img_r = if pushed_transform { cr } else { snap_rect_px(cr) }
+                            if b.tag_id != 0u32 { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
                             cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: img_r })
+                            if b.tag_id != 0u32 { cmds.push(DrawCommand.EndFigure) }
                         }
 
                         if !extras[eidx].svg_commands.is_empty() {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let svg_cmds = std.mem.take(mut extras[eidx].svg_commands)
+                            let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u8
+                            if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
                             cmds.push(DrawCommand.SaveState)
                             let sx = if pushed_transform && !is_pure_translate {
                                 cr.x
@@ -4963,9 +4992,16 @@ priv fn run_paint_stack(
                                 matrix: Matrix2D.translate(sx, sy)
                             })
                             for sc in move svg_cmds {
-                                cmds.push(move sc)
+                                if text_only && b.tag_id != 0u32 && sc is DrawCommand.DrawText { .. } {
+                                    cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id })
+                                    cmds.push(move sc)
+                                    cmds.push(DrawCommand.EndFigure)
+                                } else {
+                                    cmds.push(move sc)
+                                }
                             }
                             cmds.push(DrawCommand.RestoreState)
+                            if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.EndFigure) }
                         }
                     }
 
@@ -5703,7 +5739,7 @@ priv fn paint_single_page_builder(
 
     // Paint position: fixed elements in page-box coordinates on EVERY page
     paint_fixed_boxes_into(
-        mut cmds, fixed_boxes, style_pool, edge_pool, mut run_pool, mut extras, fonts, images,
+        mut cmds, fixed_boxes, false, style_pool, edge_pool, mut run_pool, mut extras, fonts, images,
     )
 
     // Paint @page margin boxes with live counter(page), counter(pages), and string() values
@@ -6398,6 +6434,15 @@ pub fn StreamingPaginatorSession.style_trailing(
     css.style_trailing_with_pool(dom, min_node_id, tbody_id, base_elem_index, mut sess.p.style_pool)
 }
 
+pub fn StreamingPaginatorSession.tag_batch(
+    sess: StreamingPaginatorSession, mut tags: TagTree, mut dom: DomTree,
+    start: u32, css: CssStyleSession,
+) -> () {
+    if sess.p.options.tagged {
+        tags.append_dom(mut dom, start.to_u64(), sess.p.style_pool, css.node_style.view_of())
+    }
+}
+
 pub fn StreamingPaginatorSession.load_batch(
     mut sess: StreamingPaginatorSession,
     move dom: DomTree,
@@ -6617,11 +6662,13 @@ pub fn StreamingPaginatorSession.step_overlays(
 
 pub fn StreamingPaginatorSession.finish_trailer(
     mut sess: StreamingPaginatorSession,
+    move tags: TagTree,
     meta: DocumentMeta,
     fonts: [PdfFontResource],
     images: [DecodedImage],
 ) -> () {
     if std.mem.take(mut sess.p.sw) is .Some(sw) {
+        sw.set_tags(move tags)
         // Resolve & emit any deferred /Annots arrays (if streamed pages contained links)
         for ai in 0..sess.p.deferred_annots.len() {
             let da = sess.p.deferred_annots[ai]
@@ -6634,7 +6681,7 @@ pub fn StreamingPaginatorSession.finish_trailer(
                     }
                 }
             }
-            sw.write_page_annots_array(da.annots_id, da.page_height, links.view_of())
+            sw.write_page_annots_array(da.page_index, da.annots_id, da.page_height, links.view_of())
         }
         sess.p.deferred_annots = []
         sess.p.raw_links = []
