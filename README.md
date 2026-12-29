@@ -202,6 +202,10 @@ The supported subset includes `mrow`, `mi`, `mn`, `mo`, `mtext`, `mfrac`,
 Single ASCII letters in `mi` use mathematical italic glyphs when available
 unless `mathvariant="normal"` is set.
 
+Empty tokens and empty rows take up no space. Self-closing MathML elements
+work inside `math`, so `<msup><mrow/><mn>2</mn></msup>` places an isolated
+superscript on an empty base.
+
 Each formula uses the outer element's font and color. Spacing and script sizes
 are approximate. Child styles, matrices, stretchy delimiters, TeX input and
 semantic PDF math tags are outside this subset. Unsupported elements, invalid
