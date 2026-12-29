@@ -1073,6 +1073,82 @@ test "engine gh32 and gh35 split list marker and rtl list markers end to end" {
     assert engine_test_bytes_contains_ascii(res35.pdf_bytes.view_of(), "(.2)")
 }
 
+priv fn engine_test_bytes_rfind_ascii(haystack: [u8], needle: str) -> i64 {
+    let nb = std.bytes.of_str(needle)
+    let n = haystack.len()
+    let m = nb.len()
+    if m == 0u64 || m > n {
+        return -1
+    }
+    let last: i64 = -1
+    for i in 0..(n - m + 1u64) {
+        let ok = true
+        for j in 0..m {
+            if haystack[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            last = i.to_i64()
+        }
+    }
+    last
+}
+
+test "engine gh39 gh41 gh52 tbody break paint order and wrapped table pagination end to end" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // 1. Issue #39: break-before: page on <tbody> -> 2 PDF pages with A and B
+    let r39 = render_html_to_pdf(
+        "<table><tbody><tr><td>A</td></tr></tbody><tbody style=\"break-before: page\"><tr><td>B</td></tr></tbody></table>",
+        opts,
+    )
+    assert r39.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r39.pdf_bytes.view_of(), "(A)")
+    assert engine_test_bytes_contains_ascii(r39.pdf_bytes.view_of(), "(B)")
+
+    // 2. Issue #41: positioned badge emitted AFTER row 2's #fd9 background and both (next) cells in compressed/streaming PDF path
+    let html41 = """
+    <table style="width: 100%; margin-top: 40px">
+      <tr style="background: #9bf">
+        <td>x</td>
+        <td style="position: relative; width: 300px">
+          <div style="position: absolute; top: -10px; left: 0; width: 100px; height: 40px; border: 1px solid red; background: #fff">badge</div>
+        </td>
+      </tr>
+      <tr style="background: #fd9"><td>next</td><td>next</td></tr>
+    </table>
+    """
+    let r41 = render_html_to_pdf(html41, opts)
+    assert r41.page_count == 1u32
+    let p_next_last = engine_test_bytes_rfind_ascii(r41.pdf_bytes.view_of(), "(next)")
+    let p_badge = engine_test_bytes_rfind_ascii(r41.pdf_bytes.view_of(), "(badge)")
+    assert p_next_last >= 0
+    assert p_badge > p_next_last
+
+    // 3. Issue #52: 80-row table inside <figure style="display: table"> -> 2 PDF pages, all 80 rows + Before + After
+    let b52 = std.bytes.Bytes.new()
+    b52.push_str("<!doctype html><html><body><h1>Before</h1><figure style=\"display: table\"><table>")
+    for i in 1..81u64 {
+        b52.push_str("<tr><td>Row ")
+        b52.push_u64(i)
+        b52.push_str("</td></tr>")
+    }
+    b52.push_str("</table></figure><h1>After</h1></body></html>")
+    let hv52 = std.bytes.Bytes.into_vec(move b52)
+    let html52 = std.bytes.to_str(hv52.view_of())?
+    let r52 = render_html_to_pdf(html52, opts)
+    assert r52.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r52.pdf_bytes.view_of(), "(Before)")
+    assert engine_test_bytes_contains_ascii(r52.pdf_bytes.view_of(), "(After)")
+    for i in 1..81u64 {
+        let tok = "(Row ${i})"
+        assert engine_test_bytes_contains_ascii(r52.pdf_bytes.view_of(), tok)
+    }
+}
+
 
 
 
