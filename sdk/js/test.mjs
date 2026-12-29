@@ -1428,6 +1428,13 @@ async function main() {
       assert.deepEqual(registeredSvg.warnings, []);
       assert.ok(latin1.decode(registeredSvg.pdf).includes('/Subtype /Image'));
 
+      // A missing layer must not hide a registered image behind it.
+      const layers = engine.renderDetailed(
+        `<div style="width:16px;height:16px;background-image:url('missing'),url('${url}')"></div>`,
+      );
+      assert.deepEqual(layers.warnings, ['bg-image source unresolved: register image bytes or use a data URI']);
+      assert.ok(latin1.decode(layers.pdf).includes('/Subtype /Image'));
+
       const rows = '<tr><td>item</td></tr>'.repeat(128);
       const table = `<body><table><tbody>${rows}<tr><td>${img}</td></tr>${rows}</tbody></table>${background}</body>`;
       const registeredTable = engine.renderDetailed(table);

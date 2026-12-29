@@ -636,7 +636,7 @@ priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     }
 }
 
-priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
+priv fn expand_cell_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
     if extra_h <= 0.0 {
         return
     }
@@ -660,7 +660,7 @@ priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, 
                 shift_box_tree(mut state, mut child, 0.0, extra_h)
             } else if !cs.top.is_auto() && !cs.bottom.is_auto() {
                 if cs.height.is_auto() {
-                    stretch_box_height(mut state, mut child, child.rect.h + extra_h)
+                    stretch_box_height(mut state, mut fonts, mut child, child.rect.h + extra_h)
                 } else if cs.margin_top.is_auto() && cs.margin_bottom.is_auto() {
                     shift_box_tree(mut state, mut child, 0.0, extra_h * 0.5)
                 } else if cs.margin_top.is_auto() {
@@ -678,6 +678,7 @@ priv fn expand_cell_box_height(mut state: LayoutState, mut cell_box: LayoutBox, 
         }
     }
     cell_box.rect.h = cell_box.rect.h + extra_h
+    attach_bg_image(mut state, mut fonts, mut cell_box)
 }
 
 // The size keyword uses the box selected by box-sizing, before min/max
@@ -1047,36 +1048,104 @@ priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool)
     }
 }
 
-priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
-    if url.is_empty() {
-        return .None
+priv fn background_tile_size(
+    size: BackgroundSize, area_w: f64, area_h: f64, nat_w: f64, nat_h: f64,
+) -> (f64, f64) {
+    let ar = nat_w / std.f64.max(0.001, nat_h)
+    match size.kind {
+        BackgroundSizeKind.Cover | BackgroundSizeKind.Contain => {
+            let sx = area_w / std.f64.max(0.001, nat_w)
+            let sy = area_h / std.f64.max(0.001, nat_h)
+            let scale = if size.kind == BackgroundSizeKind.Cover { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }
+            (nat_w * scale, nat_h * scale)
+        }
+        BackgroundSizeKind.Explicit => {
+            let w = size.width.resolve_opt(area_w)
+            let h = size.height.resolve_opt(area_h)
+            if w is .Some(ew) { (ew, h ?? (ew / std.f64.max(ar, 0.001))) }
+            else if h is .Some(eh) { (eh * ar, eh) }
+            else { (nat_w, nat_h) }
+        }
+        BackgroundSizeKind.Auto => (nat_w, nat_h)
     }
-    if state.image_cache.get_view(url) is .Some(cached_id) {
-        return .Some(cached_id.to_owned())
-    }
-    let decoded_res = resolve_layout_image(mut state, url, true)
-    if decoded_res is .Some(payload) {
-        match payload {
+}
+
+priv fn decode_background_tile(
+    mut state: LayoutState, mut fonts: FontRegistry, url: str, size: BackgroundSize, area_w: f64, area_h: f64,
+) -> Option<BackgroundTile> {
+    let id = state.image_cache.lookup(url)
+    if id.is_none() {
+        let decoded = resolve_layout_image(mut state, url, true)
+        let .Some(payload) = move decoded else { return .None }
+        match move payload {
             DataUriPayload.Image { image } => {
-                let assigned_id = image.id
-                state.image_cache.insert(url.clone(), assigned_id)
+                id = .Some(image.id)
+                state.image_cache.insert(url.clone(), image.id)
                 state.images.push(move image)
-                return .Some(assigned_id)
             }
-            _ => ()
+            DataUriPayload.Svg { source } => {
+                let (dom, root) = svg_parse_mini_dom(source)
+                let .Some(rid) = root else { return .None }
+                let nat = svg_intrinsic_size(dom, rid)
+                let has_ratio = svg_parse_viewbox(dom, rid).is_some()
+                let nw = if nat.has_width || has_ratio { nat.width } else { area_w }
+                let nh = if nat.has_height || has_ratio { nat.height } else { area_h }
+                let (width, height) = background_tile_size(size, area_w, area_h, nw, nh)
+                if width <= 0.0 || height <= 0.0 { return .None }
+                let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
+                let commands = render_svg_node(dom, rid, target, mut fonts, Color.black())
+                return .Some(BackgroundTile { image_id: .None, commands, width, height })
+            }
+            _ => return .None
+        }
+    }
+    let .Some(img_id) = id else { return .None }
+    raster_background_tile(img_id, size, area_w, area_h, state.images.view_of())
+}
+
+priv fn raster_background_tile(
+    img_id: u32, size: BackgroundSize, area_w: f64, area_h: f64, images: [DecodedImage],
+) -> Option<BackgroundTile> {
+    for img in images {
+        if img.id == img_id {
+            let (width, height) = background_tile_size(size, area_w, area_h, img.width.to_f64() * 0.75, img.height.to_f64() * 0.75)
+            return .Some(BackgroundTile { image_id: .Some(img_id), commands: [], width, height })
         }
     }
     .None
 }
 
-priv fn attach_bg_image(mut state: LayoutState, mut b: LayoutBox) -> () {
-    let bg_url = state.styled.pool.styles[b.style_id.to_u64()].background_image_url
-    if !bg_url.is_empty() {
-        let url = bg_url.clone()
-        if decode_bg_image_url(mut state, url) is .Some(bg_id) {
-            let eidx = box_extra_ensure(mut b, mut state.extras)
-            state.extras[eidx].background_image_id = .Some(bg_id)
+priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox) -> () {
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
+    if st.background_image_url.is_empty() { return }
+    let first = BackgroundImage {
+        url: st.background_image_url.clone(), size: st.background_size,
+        position: st.background_position, repeat: st.background_repeat
+    }
+    let rest = st.additional_backgrounds.clone()
+    let edges = state.edges.edges[b.edges_id.to_u64()]
+    let area_w = b.rect.w - edges.border.left - edges.border.right
+    let area_h = b.rect.h - edges.border.top - edges.border.bottom
+    let tiles: Vec<BackgroundTile> = []
+    let ids: Vec<u32> = []
+    for i in 0..(1u64 + rest.len()) {
+        let layer = if i == 0 { first } else { rest[i - 1] }
+        let prev = if i <= 1 { first } else { rest[i - 2] }
+        if i > 0 && layer.url == prev.url && layer.size.kind == prev.size.kind
+            && len_eq(layer.size.width, prev.size.width) && len_eq(layer.size.height, prev.size.height) {
+            let id = ids[i - 1]
+            ids.push(id)
+        } else if decode_background_tile(mut state, mut fonts, layer.url, layer.size, area_w, area_h) is .Some(tile) {
+            ids.push(tiles.len().to_u32())
+            tiles.push(move tile)
+        } else {
+            ids.push(BOX_EXTRA_NONE)
         }
+    }
+    if !tiles.is_empty() {
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].background_tiles = move tiles
+        state.extras[eidx].background_tile_ids = move ids
     }
 }
 
@@ -1093,7 +1162,7 @@ priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
         || ps.height.resolve_opt(0.0).is_some()
 }
 
-priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64, avail_h: f64, is_block: bool) -> LayoutBox {
+priv fn build_empty_pseudo_box(mut state: LayoutState, mut fonts: FontRegistry, ps_id: u32, avail_w: f64, avail_h: f64, is_block: bool) -> LayoutBox {
     let ps = state.styled.pool.styles[ps_id.to_u64()]
     let pad = resolve_padding(ps, avail_w)
     let border = resolve_border(ps)
@@ -1124,7 +1193,7 @@ priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64,
         0u16,
         [],
     )
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -2213,7 +2282,7 @@ priv fn layout_img_element(
         state.extras[eidx].svg_commands = move svg_cmds
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -3311,7 +3380,7 @@ priv fn push_inline_pseudo_atoms(
             if !txt.is_empty() {
                 push_text_atoms(mut atoms, mut fonts, txt, ps, ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, inline_has_chrome(ps))
             } else if pseudo_box_has_visual(ps) {
-                let pb = build_empty_pseudo_box(mut state, ps_sid, avail_w, avail_h, false)
+                let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, avail_w, avail_h, false)
                 let pbm = box_margin(pb, state.edges)
                 let tw = pb.rect.w + pbm.left + pbm.right
                 let th = pb.rect.h + pbm.top + pbm.bottom
@@ -5195,6 +5264,7 @@ priv fn position_absolute_box(
 
     let b = layout_element_sized(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w, forced_outer_h)
     state.styled.node_style[node_id.to_u64()] = original_sid
+    if forced_outer_h.is_some() { b.style_id = sid }
     let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, is_rtl)
     let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h)
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
@@ -5261,7 +5331,7 @@ priv fn build_text_pseudo_box(
     let bh = ch + v_chrome
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, ps_id, eid, 0u32, 0u16, move lines)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -5543,7 +5613,7 @@ priv fn layout_block_fast_leaf_text(
         let eid = intern_edges_fast(mut state, BoxEdges { margin, padding: pad, border })
         let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: final_ch + v_chrome }, sid, eid, 0u32, 0u16, [])
         attach_node_metadata(mut state, mut b, node_id, href)
-        attach_bg_image(mut state, mut b)
+        attach_bg_image(mut state, mut fonts, mut b)
         return .Some(move b)
     }
     let fm = get_sid_font_metrics(mut state, fonts, sid)
@@ -5581,7 +5651,7 @@ priv fn layout_block_fast_leaf_text(
     let eid = intern_edges_fast(mut state, BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: final_ch + v_chrome }, sid, eid, r_idx, 1u16, [])
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     .Some(move b)
 }
 
@@ -5634,7 +5704,7 @@ priv fn layout_block_pseudo_elem(
         if !txt.is_empty() {
             push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, has_chrome)
         } else if has_vis {
-            let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, false)
+            let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, false)
             let pbm = box_margin(pb, state.edges)
             let tw = pb.rect.w + pbm.left + pbm.right
             let th = pb.rect.h + pbm.top + pbm.bottom
@@ -5654,7 +5724,7 @@ priv fn layout_block_pseudo_elem(
         cursor_y = cursor_y + ph
     } else if has_vis {
         flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
-        let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, true)
+        let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, true)
         let pbm = box_margin(pb, state.edges)
         shift_box_tree(mut state, mut pb, content_x + pbm.left - pb.rect.x, cursor_y + pbm.top - pb.rect.y)
         cursor_y = cursor_y + pbm.top + pb.rect.h + pbm.bottom
@@ -7568,19 +7638,22 @@ priv fn resolve_container_cw_and_margins(
     (cw, box_w)
 }
 
-priv fn stretch_box_height(mut state: LayoutState, mut b: LayoutBox, target_h: f64) -> () {
+priv fn stretch_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, target_h: f64) -> () {
     let cur_cr = box_content_rect(b, state.edges, state.extras.view_of())
     let dh = target_h - b.rect.h
     b.rect.h = target_h
     box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: std.f64.max(0.0, cur_cr.h + dh) }, state.edges, mut state.extras)
-    realign_stretched_flex(mut state, mut b, dh)
+    if dh != 0.0 && !state.styled.pool.styles[b.style_id.to_u64()].background_image_url.is_empty() {
+        attach_bg_image(mut state, mut fonts, mut b)
+    }
+    realign_stretched_flex(mut state, mut fonts, mut b, dh)
 }
 
 // A flex container that a parent stretched (align-items: stretch) was laid out
 // at its content height. Re-place its items for the new height, as a browser
 // would: a column applies justify-content to the extra space, a row applies
 // align-items / align-self (stretch, center, flex-end) to each item.
-priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64) -> () {
+priv fn realign_stretched_flex(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, dh: f64) -> () {
     if dh <= 0.01 || b.kind != BoxKind.Flex || b.style_id.to_u64() >= state.styled.pool.styles.len() {
         return
     }
@@ -7637,7 +7710,7 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
                 else if cs.flex_grow > 0.0 && child.kind != BoxKind.Anonymous { limits[ci] } else { 0.0 }
             let target = child.rect.h + add
             if used > 0.0 { shift_box_tree(mut state, mut child, 0.0, used) }
-            if add > 0.0 { stretch_box_height(mut state, mut child, target) }
+            if add > 0.0 { stretch_box_height(mut state, mut fonts, mut child, target) }
             used += add
             ci += 1u64
         }
@@ -7689,7 +7762,7 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
                 AlignItems.Stretch => {
                     if cs.height.is_auto() {
                         let nh = child.rect.h + dh
-                        stretch_box_height(mut state, mut child, nh)
+                        stretch_box_height(mut state, mut fonts, mut child, nh)
                     }
                 }
                 AlignItems.Center => shift_box_tree(mut state, mut child, 0.0, dh * 0.5)
@@ -7730,7 +7803,7 @@ priv fn build_final_container_box(
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, move children_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -8472,7 +8545,7 @@ priv fn layout_flex_box_impl(
                     if target_h > b.rect.h + 0.01 && !it.is_anon_text && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid) {
                         b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h))
                     } else {
-                        stretch_box_height(mut state, mut b, target_h)
+                        stretch_box_height(mut state, mut fonts, mut b, target_h)
                     }
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
@@ -9144,7 +9217,7 @@ priv fn layout_grid_box_impl(
             if target_h > b.rect.h + 0.01 && b.kind == BoxKind.Flex {
                 b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, .Some(b.rect.w), .Some(target_h))
             } else {
-                stretch_box_height(mut state, mut b, target_h)
+                stretch_box_height(mut state, mut fonts, mut b, target_h)
             }
         }
         let y_off = match eff_align {
@@ -9970,7 +10043,7 @@ priv fn layout_table_box_impl(
     let tbl_min_ch = resolve_block_final_ch(true, state.styled.pool.styles[sid.to_u64()], pre_bot_ch, final_cw, avail_h, eff_pad, tbl_eff_bdr, false)
     let extra_tbl_h = tbl_min_ch - pre_bot_ch
     if extra_tbl_h > 0.01 && sections_end_idx > sections_start_idx {
-        cur_y = cur_y + distribute_table_extra_height(mut state, mut section_boxes, sections_start_idx, sections_end_idx, extra_tbl_h)
+        cur_y = cur_y + distribute_table_extra_height(mut state, mut fonts, mut section_boxes, sections_start_idx, sections_end_idx, extra_tbl_h)
     }
 
     layout_table_captions(mut state, mut fonts, caption_ids.view_of(), tbl_cap_side, true, final_cw, avail_h, href, mut cur_y, mut section_boxes)
@@ -9996,12 +10069,13 @@ priv fn layout_table_box_impl(
     })
     let b = make_layout_box(BoxKind.Table, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, tbl_sid, tbl_eid, 0u32, 0u16, move section_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
 priv fn distribute_table_extra_height(
     mut state: LayoutState,
+    mut fonts: FontRegistry,
     mut section_boxes: Vec<LayoutBox>,
     start_idx: u64,
     end_idx: u64,
@@ -10054,14 +10128,14 @@ priv fn distribute_table_extra_height(
             section_boxes[sbi].children[ri].rect.h = rh + add_h
             for cell in mut section_boxes[sbi].children[ri].children {
                 let cva = state.styled.pool.styles[cell.style_id.to_u64()].vertical_align
-                expand_cell_box_height(mut state, mut cell, cva, add_h)
+                expand_cell_box_height(mut state, mut fonts, mut cell, cva, add_h)
             }
             let cur_row_y = old_row_y + row_shift
             for pr in 0..ri {
                 for cell in mut section_boxes[sbi].children[pr].children {
                     if cell.rect.y + cell.rect.h > cur_row_y + 0.5 {
                         let cva = state.styled.pool.styles[cell.style_id.to_u64()].vertical_align
-                        expand_cell_box_height(mut state, mut cell, cva, add_h)
+                        expand_cell_box_height(mut state, mut fonts, mut cell, cva, add_h)
                     }
                 }
             }
@@ -10863,7 +10937,7 @@ priv fn layout_table_row_cells(
                         if slow_st.height.resolve_opt(avail_h) is .Some(hh) { min_bb = std.f64.max(min_bb, hh) }
                         if slow_st.min_height.resolve_opt(avail_h) is .Some(mh) { min_bb = std.f64.max(min_bb, mh) }
                         if min_bb > b_slow.rect.h {
-                            expand_cell_box_height(mut state, mut b_slow, slow_st.vertical_align, min_bb - b_slow.rect.h)
+                            expand_cell_box_height(mut state, mut fonts, mut b_slow, slow_st.vertical_align, min_bb - b_slow.rect.h)
                         }
                     }
                     b_slow.edges_id = intern_edges_fast(
@@ -10925,6 +10999,7 @@ priv fn layout_table_row_cells(
 
 priv fn place_aligned_table_cell(
     mut state: LayoutState,
+    mut fonts: FontRegistry,
     mut cbox: LayoutBox,
     cell: TableCellInfo,
     num_cols: u64,
@@ -10935,7 +11010,7 @@ priv fn place_aligned_table_cell(
 ) -> () {
     let c0 = cell.col.to_u64()
     let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
-    expand_cell_box_height(mut state, mut cbox, cell.vertical_align, std.f64.max(0.0, target_h - cbox.rect.h))
+    expand_cell_box_height(mut state, mut fonts, mut cbox, cell.vertical_align, std.f64.max(0.0, target_h - cbox.rect.h))
     let x_idx = if is_rtl { (if end_c > 0u64 { end_c - 1u64 } else { 0u64 }) } else { c0 }
     let cell_x = if x_idx < col_x.len() { col_x[x_idx] } else { 0.0 }
     let dx_c = cell_x - cbox.rect.x
@@ -10989,7 +11064,7 @@ priv fn layout_table_single_row_placed(
     )
     let tr_sid = if tr.node_id != DOM_NONE { state.styled.node_style_id(tr.node_id) } else { 0u32 }
     for ci in 0..cells_out.len() {
-        place_aligned_table_cell(mut state, mut cells_out[ci], tr.cells[ci], num_cols, col_x, is_rtl, cur_rh, row_y)
+        place_aligned_table_cell(mut state, mut fonts, mut cells_out[ci], tr.cells[ci], num_cols, col_x, is_rtl, cur_rh, row_y)
     }
     let row_box = make_layout_box(
         BoxKind.TableRow,
@@ -11749,7 +11824,7 @@ priv fn layout_table_section(
             if end_r > ri + 1u64 {
                 target_h = target_h + spacing_v * (end_r - ri - 1u64).to_f64()
             }
-            place_aligned_table_cell(mut state, mut cells_in[ci], cell, num_cols, col_x, is_rtl, target_h, cur_y)
+            place_aligned_table_cell(mut state, mut fonts, mut cells_in[ci], cell, num_cols, col_x, is_rtl, target_h, cur_y)
         }
 
         let row_sid = if tr.node_id != DOM_NONE { state.styled.node_style_id(tr.node_id) } else { 0u32 }
