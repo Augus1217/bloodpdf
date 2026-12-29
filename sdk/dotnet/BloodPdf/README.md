@@ -48,6 +48,7 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 - `engine.ClearFonts()` / `engine.Reset()` / `engine.Dispose()` — manage registered fonts and native Wasmtime resources.
 - `engine.Render(html, options?)` — returns deterministic PDF 1.7 `byte[]`.
 - `engine.RenderDetailed(html, options?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
+- `engine.Render(html, new RenderOptions { Tagged = true })` includes PDF structure tags for assistive technology. Tagging is off by default and applies only to the current render. `RenderDetailed` accepts the same option.
 
 ## Links
 
@@ -64,5 +65,7 @@ Building the SDK project for a different runtime identifier (for example, `dotne
 Log `engine.IsPrecompiled` after construction to check which path ran. It is true only when Wasmtime loaded the embedded native image. It is false after fallback, in portable-only builds and for custom Wasm. Caller-supplied bytes and paths are always treated as Wasm.
 
 Engines using the embedded renderer share the compiled module. Each engine has its own store, memory and registrations. For parallel throughput, use one long-lived engine per worker. Custom Wasm constructors continue to use independent runtimes.
+
+The engine reuses its Wasm instance for ordinary renders. After a successful render it releases the store if guest memory exceeds the larger of 16 MiB and the size just before the instance's first render plus 10 MiB. Peak memory during rendering can exceed this threshold. A Wasm trap also releases the store and fails the current call. The next render or registration creates a fresh instance from the compiled module and restores registered fonts and images from private snapshots. Warm renders skip this step.
 
 For server workloads, run `./scripts/build.sh --speed --wasm-only` from the repository root before `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true`. This compiles the Wasm at optimization level 3 and uses Binaryen at the same level when available. It produces larger artifacts than the download-oriented `--release` build and leaves the JS and web copies unchanged.

@@ -1132,6 +1132,24 @@ test "truetype malformed missing required tables" {
     }
 }
 
+test "fractional tracking preserves subpixel advances and pair positioning" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let run = reg.shape_run(id, "AVA", 10.0, Color.black(), 0.0, 0.0, 0.0162, 0.0)
+    let em = 13.328125 * 0.75
+    let expected = 2.02 * em - 0.080 * run.font_size + 3.0 * 0.0162
+    assert std.f64.abs(run.width - expected) < 0.00001
+    assert std.f64.abs(reg.measure_text(id, "AVA", 10.0, 0.0162) - expected) < 0.00001
+    let plain = reg.shape_run(id, "AVA", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0, FontLigatures.None)
+    assert std.f64.abs(plain.width - (expected - 3.0 * 0.0162)) < 0.00001
+    assert std.f64.abs(reg.measure_text(id, "AVA", 10.0, 0.0, FontLigatures.None) - plain.width) < 0.00001
+    assert std.f64.abs((680.0 + run.kerns[0]) * run.font_size / 1000.0 - (0.68 * em - 0.08 * run.font_size)) < 0.00001
+}
+
 test "truetype malformed bad table offsets zero upem and invalid loca format" {
     let valid = font_test_build_synthetic_ttf()
     let parsed = try { parse_truetype(valid)? } catch { PdfError { .. } => { assert false; return } }
@@ -1429,6 +1447,34 @@ test "blink trailing letter-spacing additivity and ligature ToUnicode expansion"
     assert cmap.contains("<0005> <00660069>")
     assert cmap.contains("<0006> <0066006C>")
     assert cmap.contains("<0007> <00660066>")
+}
+
+test "font-variant-ligatures affects measurement and shaping while preserving kerning" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // Give the synthetic font an optional AV substitution with a 900-unit advance.
+    reg.ttfs[0].ttf.gsub_ligas.push(GsubLigaEntry { key: 0x0001_0002u32, lig_gid: 18u16, delta: -440i16 })
+    font_init_ascii_caches(mut reg.ttfs[0].ttf)
+    assert std.f64.abs(reg.measure_text(fid, "AV", 10.0, 0.0) - 9.0) < 0.01
+    assert std.f64.abs(reg.measure_text_mut(fid, "AV", 10.0, 0.0, FontLigatures.None) - 12.6) < 0.01
+
+    let dom = parse_html("<div>AV</div><div>AV<span>AV</span>AV</div>")
+    let sheet = parse_stylesheet("div { font:10pt Test; font-variant-ligatures:none } span { font-variant-ligatures:normal }")
+    let styled = compute_styles(dom, sheet, 200.0, 200.0)
+    let lo = layout_document(move dom, move styled, mut reg, 200.0, 200.0, 200.0, 200.0)
+    assert lo.run_pool.len() == 4
+    for i in 0..4u64 {
+        let run = lo.run_pool.get(i)
+        if i == 2 {
+            assert run.gid_len == 1 && std.f64.abs(run.width.to_f64() - 9.0) < 0.01
+        } else {
+            assert run.gid_len == 2 && std.f64.abs(run.width.to_f64() - 12.6) < 0.01
+        }
+    }
 }
 
 test "ligatures without a unicode codepoint keep both letters in ToUnicode" {
@@ -2019,6 +2065,41 @@ test "issue11 s1 silent gids empty-outline marks mirrored brackets and word cach
     let r_waqf = reg2.shape_run(fid2, waqf_line, 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
     assert std.f64.abs(r_waqf.width - w_waqf_uncached) < 0.001
     assert r_waqf.pos_marks
+}
+
+test "pooled TrueType word spacing survives disabled ligatures without retaining text" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let pool = TextRunPool.new()
+    let i = reg.shape_run_into(mut pool, id, "AV AV", 10.0, Color.black(), 0.0, 0.0, 0.0, 8.0, true, FontLigatures.None)
+    let run = pool.materialize(i.to_u64())
+    let plain = reg.shape_run(id, "AV AV", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0, FontLigatures.None)
+    assert run.text.is_empty() && run.word_spacing == 0.0
+    assert std.f64.abs(run.width - plain.width - 8.0) < 0.00001
+    assert std.f64.abs((run.kerns[2] - plain.kerns[2]) * run.font_size / 1000.0 - 8.0) < 0.00001
+}
+
+test "codepoint wrapping uses the same advances as tracked and unligated runs" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let style = ComputedStyle.default()
+    for i in 0..2u64 {
+        style.letter_spacing = if i == 0 { 0.1 } else { 0.0 }
+        style.ligatures = if i == 0 { FontLigatures.Normal } else { FontLigatures.None }
+        let word = "AAAAAAAAAA"
+        let width = reg.measure_text(id, word, 10.0, style.letter_spacing, style.ligatures)
+        let lines = wrap_text(reg, id, word, 10.0, width + 0.005, style)
+        assert lines.len() == 1
+        assert std.f64.abs(lines[0].width - width) < 0.00001
+    }
 }
 
 test "non-ASCII pair cache distinguishes colliding glyph keys across subset resets" {

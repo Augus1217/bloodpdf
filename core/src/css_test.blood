@@ -740,6 +740,18 @@ test "css3 custom properties inheritance nested fallbacks and cyclic termination
     assert st.style_of(css_find_id(tree, "leaf")).background_color == Color.rgb(241, 245, 249)
 }
 
+test "calc-size checks a relative rounding interval at layout time" {
+    let tree = parse_html("<div id='a'></div>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        div { height: 8pt; height: calc-size(auto, round(up, size, size - 1pt)) }
+    """), 300.0, 400.0)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.unsupported_function.is_empty()
+    let .Some(calc) = a.calc_height else { assert false; return }
+    assert calc.evaluate(20.0, 400.0) == .Some(38.0)
+    assert calc.evaluate(1.0, 400.0).is_none()
+}
+
 test "css3 calc arithmetic mixed units parentheses and division by zero safety" {
     // Mixed units: 1in (72pt) + 25.4mm (72pt) - 2.54cm (72pt) + 16px (12pt) + 1em (10pt) + 1rem (12pt) + 10vw (50pt) + 10vh (80pt)
     let expr = "calc(1in + 25.4mm - 2.54cm + 16px + 1em + 1rem + 10vw + 10vh)"
@@ -782,6 +794,37 @@ test "css3 media print vs screen all not screen and bare media features" {
     assert st.style_of(css_find_id(tree, "c")).color == Color.rgb(0, 0, 255)
     assert st.style_of(css_find_id(tree, "d")).color == Color.rgb(255, 0, 255)
     assert st.style_of(css_find_id(tree, "e")).color == Color.rgb(0, 255, 255)
+}
+
+test "page margin boxes resolve final fonts and logical alignment in source order" {
+    let sheet = parse_stylesheet("""
+        @page {
+            direction: rtl;
+            @top-center { line-height: 150%; text-align: start; content: "Title" }
+            @bottom-center { font: 10pt/2em serif; text-align: end }
+        }
+        @page :first {
+            @top-center { font-size: 20pt; content: "First" }
+            @bottom-center { font-size: 14pt }
+        }
+        @page :blank { @top-center { content: none } }
+    """)
+    let page = resolve_named_page_style(sheet, "", 0, PageKind.Blank, PAGE_A4_WIDTH, PAGE_A4_HEIGHT, 36.0, 36.0, 36.0, 36.0, false)
+    let top = page.margin_boxes[0]
+    assert top.content.is_empty()
+    assert top.line_height == 30.0 && top.text_align == TextAlign.Right
+    let bottom = page.margin_boxes[1]
+    assert bottom.line_height == 28.0 && bottom.text_align == TextAlign.Left
+}
+
+test "margin box background lists survive later image declarations" {
+    let sheet = parse_stylesheet("""
+        @page { @top-left { background-position: 0 0, 1pt 2pt; background-size: 3pt auto, 4pt auto } }
+        @page :first { @top-left { background-image: url(a), url(b) } }
+    """)
+    let page = resolve_named_page_style(sheet, "", 0, PageKind.Normal, 300.0, 400.0, 36.0, 36.0, 36.0, 36.0, false)
+    let image = page.margin_boxes[0].backgrounds[1].image
+    assert image.position.y.value == 2.0 && image.size.width.value == 4.0
 }
 
 test "css3 at-page first left right and all six margin boxes with counters" {
@@ -999,6 +1042,21 @@ test "css3 merge stylesheets preserves cascade order page rules and font faces" 
     let cs = st.style_of(css_find_id(dom, "x"))
     assert cs.color == Color.rgb(34, 34, 34)
     assert cs.font_weight == 700
+}
+
+test "font variant shorthand resets inherited ligatures independently of caps" {
+    let tree = parse_html("<main><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { font-variant-ligatures: none }
+        #a { font-variant: normal }
+        #b { font-variant: initial }
+        #c { font-variant-caps: normal }
+        #d { font-variant-ligatures: normal; font-variant: inherit }
+    """), 300.0, 400.0)
+    assert st.style_of(css_find_id(tree, "a")).ligatures == FontLigatures.Normal
+    assert st.style_of(css_find_id(tree, "b")).ligatures == FontLigatures.Normal
+    assert st.style_of(css_find_id(tree, "c")).ligatures == FontLigatures.None
+    assert st.style_of(css_find_id(tree, "d")).ligatures == FontLigatures.None
 }
 
 test "css3 rem root font size scaling and html presentational attributes" {
@@ -1246,6 +1304,21 @@ test "css3 background-image data-uri size position and repeat" {
     assert b2.background_size.kind == BackgroundSizeKind.Explicit
     assert css_test_approx(b2.background_size.width.value, 100.0)
     assert css_test_approx(b2.background_size.height.pct, 50.0)
+}
+
+test "CSS-wide size keywords replace deferred expressions independently" {
+    let tree = parse_html("<main><div id='a'></div><div id='b'></div></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { width: min(60%, 20pt); height: max(40%, 30pt) }
+        div { position: absolute; width: min(50%, 10pt); height: min(50%, 10pt) }
+        #a { width: initial; height: unset }
+        #b { width: inherit; height: 15pt }
+    """), 300.0, 400.0)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.position_exprs.is_empty() && a.width.is_auto() && a.height.is_auto()
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert b.position_exprs.len() == 1 && b.position_exprs[0].value == "min(60%, 20pt)"
+    assert b.height.value == 15.0
 }
 
 test "css3 cascade wide keywords inherit initial unset and spaced important" {
@@ -1646,12 +1719,22 @@ test "css compute_styles handles 500 nested divs cleanly with inherited color an
     assert dom_text_content(dom, dom.root).contains("deep-ok")
 }
 
+test "css round up accepts nested lengths and negative values" {
+    let a = parse_length_value("round(up, 28pt, calc(1in / 8))", 12.0, 12.0, 600.0, 800.0)
+    if a is .Some(l) { assert css_test_approx(l.value, 36.0) } else { assert false }
+    let b = parse_calc_expr("max(-20pt, round(up, -14pt, 6pt))", 12.0, 12.0, 600.0, 800.0)
+    if b is .Some(l) { assert css_test_approx(l.value, -12.0) } else { assert false }
+    assert parse_calc_expr("round(up, 3pt, 0pt)", 12.0, 12.0, 600.0, 800.0) is .None
+    assert parse_calc_expr("round(up, 3pt, 1)", 12.0, 12.0, 600.0, 800.0) is .None
+}
+
 test "css blink ua defaults and html table presentational attributes override ua" {
     let html = """
         <body>
             <h2 id="h2">H2</h2>
             <p id="p1">Para</p>
             <ul id="u1"><li><ul id="u2"><li>Sub</li></ul></li></ul>
+            <table><tr><th id="label">Label</th><td id="value">Value</td></tr></table>
             <table id="t1" cellspacing="4" cellpadding="6">
                 <tr valign="top">
                     <td id="c1">Top via tr</td>
@@ -1673,6 +1756,11 @@ test "css blink ua defaults and html table presentational attributes override ua
     let u2 = st.style_of(css_find_id(dom, "u2"))
     assert u2.list_style_type == ListStyleType.Circle
     assert css_test_approx(u2.margin_top.resolve(0.0), 0.0)
+
+    let label = st.style_of(css_find_id(dom, "label"))
+    let value = st.style_of(css_find_id(dom, "value"))
+    assert css_test_approx(label.padding_left.resolve(0.0), 0.75)
+    assert css_test_approx(value.padding_top.resolve(0.0), 0.75)
 
     let t1 = st.style_of(css_find_id(dom, "t1"))
     assert css_test_approx(t1.border_spacing_h, 3.0) // 4px = 3pt
@@ -2246,4 +2334,17 @@ test "issue 38 css selector backslash escapes and tailwind utility classes" {
     assert matches_selector(dom, css_find_id(dom, "twoxl"), ".\\32 xl")
     assert matches_selector(dom, css_find_id(dom, "sec:1"), "#sec\\:1")
     assert matches_selector(dom, css_find_id(dom, "big"), ".t-\\[2rem\\], .other")
+}
+
+test "logical inset shorthands and ligatures apply independently" {
+    let tree = parse_html("<div id='a'></div><div id='b'></div>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        div { inset: 1pt 2pt 3pt 4pt; font-variant-ligatures: none }
+        #b { inset-inline: 5pt 6pt; inset-block: 7pt 8pt }
+    """), 300.0, 400.0)
+    let a = st.style_of(css_find_id(tree, "a"))
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert a.ligatures == FontLigatures.None && b.ligatures == FontLigatures.None
+    assert a.top.value == 1.0 && a.right.value == 2.0 && a.bottom.value == 3.0 && a.left.value == 4.0
+    assert b.left.value == 5.0 && b.right.value == 6.0 && b.top.value == 7.0 && b.bottom.value == 8.0
 }

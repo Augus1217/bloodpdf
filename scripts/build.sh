@@ -101,7 +101,7 @@ if [ "$SKIP_WASM" -eq 0 ]; then
       echo "Optimizing Wasm with wasm-opt $wasm_opt ..."
       set -- "$wasm_opt"
       if [ "$SPEED" -eq 0 ]; then
-        set -- "$@" --converge --merge-similar-functions
+        set -- "$@" --converge --merge-similar-functions --const-hoisting
       fi
       wasm-opt "$@" \
         --strip-debug \

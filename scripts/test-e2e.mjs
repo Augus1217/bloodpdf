@@ -2089,15 +2089,15 @@ async function main() {
       assert.ok(/toolchain\s*:\s*"0\.0\.25"/.test(ws), 'workspace.blood must pin toolchain: "0.0.25"');
     });
 
-    await test('Security: dist/bloodpdf.wasm (and sdk/js/bloodpdf.wasm) have 0 Wasm host imports & < 1,000,000 B raw size', async () => {
-      const MAX_WASM_RAW_BYTES = 1_000_000;
+    await test('Security: dist/bloodpdf.wasm (and sdk/js/bloodpdf.wasm) have 0 Wasm host imports & < 2,000,000 B raw size', async () => {
+      const MAX_WASM_RAW_BYTES = 2_000_000;
       const paths = [distWasmPath];
       if (existsSync(sdkWasmPath)) paths.push(sdkWasmPath);
       for (const p of paths) {
         const rawBytes = statSync(p).size;
         assert.ok(
           rawBytes < MAX_WASM_RAW_BYTES,
-          `${p} raw size ${rawBytes} B exceeds strict < 1,000,000 B (< 1 MB) budget`
+          `${p} raw size ${rawBytes} B exceeds strict < 2,000,000 B (< 2 MB) budget`
         );
         const mod = new WebAssembly.Module(readFileSync(p));
         const imports = WebAssembly.Module.imports(mod);

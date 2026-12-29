@@ -1430,6 +1430,11 @@ async function main() {
       assert.deepEqual(layers.warnings, ['bg-image source unresolved: register image bytes or use a data URI']);
       assert.ok(latin1.decode(layers.pdf).includes('/Subtype /Image'));
 
+      const svg = `<svg width="16" height="16"><image href="${url}" width="16" height="16"/></svg>`;
+      const registeredSvg = engine.renderDetailed(svg);
+      assert.deepEqual(registeredSvg.warnings, []);
+      assert.ok(latin1.decode(registeredSvg.pdf).includes('/Subtype /Image'));
+
       const rows = '<tr><td>item</td></tr>'.repeat(128);
       const table = `<body><table><tbody>${rows}<tr><td>${img}</td></tr>${rows}</tbody></table>${background}</body>`;
       const registeredTable = engine.renderDetailed(table);
@@ -1447,6 +1452,9 @@ async function main() {
         'img source unresolved: register image bytes or use a data URI',
       ];
       assert.deepEqual(afterClear.warnings.sort(), expected);
+      assert.deepEqual(engine.renderDetailed(svg.repeat(2)).warnings, [
+        'img source unresolved: register image bytes or use a data URI',
+      ]);
 
       // Defer both misses until after the first 128-row streaming batch.
       const streamed = engine.renderDetailed(table);
@@ -1856,6 +1864,26 @@ async function main() {
       assert.ok(Math.abs(boxes[0][2] - 200) < 0.1 && Math.abs(boxes[0][3] - 200) < 0.1);
       const pageStream = extractPageContentStreams(pagePdf).join('\n');
       assert.ok(pageStream.includes('1 1 0 rg'), 'expected yellow body canvas fill (1 1 0 rg) on page');
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Render option: tagging is per render and works with landscape and compression flags', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = '<h1>Report</h1><p>Summary</p>';
+      const options = { pageSize: 'Letter', landscape: true, compress: false };
+      const plain = engine.render(html, options);
+      const tagged = engine.render(html, { ...options, tagged: true });
+      const { text } = assertValidPdf(tagged);
+      assert.match(text, /\/StructTreeRoot\b/);
+      assert.match(text, /\/MarkInfo\b/);
+      assert.doesNotMatch(latin1.decode(plain), /\/(StructTreeRoot|MarkInfo)\b/);
+      assert.deepEqual(extractMediaBoxes(tagged), [[0, 0, 792, 612]]);
+      assert.match(text, /\bBT\b/, 'compress: false should leave page text operators uncompressed');
+      assert.deepEqual(engine.render(html, options), plain);
+      assert.deepEqual(engine.render(html, { ...options, tagged: false }), plain);
     } finally {
       engine.dispose();
     }
@@ -3251,6 +3279,20 @@ async function main() {
       assertValidPdf(r54.pdf, 'gh54_55');
       const t54 = latin1.decode(r54.pdf);
       assert.ok(t54.includes('Top54') && t54.includes('Bot54') && t54.includes('Label55'), 'gh54/55 content must render');
+
+      // Blink audit regressions: z-index:0 stacking context traps z-index:99 behind z-index:1;
+      // replaced <svg> inset:0 margin:auto preserves intrinsic size; row-flex stretched col-flex flex:1
+      const rBlink = engine.renderDetailed(
+        '<div style="position:relative;z-index:0"><div style="position:absolute;z-index:99">Z99TRAPPED</div></div>' +
+          '<div style="position:relative;z-index:1">Z1ONTOP</div>',
+        { compress: false }
+      );
+      assertValidPdf(rBlink.pdf, 'blink z-index:0');
+      const tBlink = latin1.decode(rBlink.pdf);
+      assert.ok(
+        tBlink.indexOf('Z1ONTOP') > tBlink.indexOf('Z99TRAPPED'),
+        'z-index: 0 must form a stacking context trapping z-index: 99 behind z-index: 1'
+      );
     } finally {
       engine.dispose();
     }

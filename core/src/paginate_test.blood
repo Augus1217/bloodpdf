@@ -423,6 +423,98 @@ test "paginate widows enforcement pulls extra line to next page" {
 // 3. Multi-Page Table Pagination (Repeating <thead> & <tfoot>)
 // ============================================================================
 
+test "a table cell splits a flow root margin without pushing its last line" {
+    let html = """
+    <style>@page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      section { display: flow-root } section > div { margin-bottom: 16pt }
+      aside { height: 104pt; break-inside: avoid }
+    </style>
+    <table><tr><td><div style="height:93pt">Before</div>
+      <section><div>Last</div></section><aside>After</aside>
+    </td></tr></table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "Before") else { assert false; return }
+    assert pt_page_contains_text(out.pages[0], "Last")
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "After") else { assert false; return }
+    assert pt_approx(b.y - a.y, 9.0, 0.1)
+}
+
+test "a forced break keeps each cell fragment inside the row opacity group" {
+    let out = pt_run_paginate("""
+    <style>table { border-spacing: 0 } tr { opacity: 0 } </style>
+    <table><tbody><tr><td><div>First</div><div style="break-before:page">Second</div></td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2
+    for page in out.pages {
+        let hidden = false
+        let seen = false
+        for cmd in page.commands {
+            match cmd {
+                DrawCommand.BeginOpacityGroup { alpha } => hidden = alpha == 0.0
+                DrawCommand.EndOpacityGroup => hidden = false
+                DrawCommand.DrawText { run } => {
+                    if run.text == "First" || run.text == "Second" {
+                        assert hidden
+                        seen = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert seen && !hidden
+    }
+}
+
+test "a leading break moves a fitting row without tightening its height" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 240pt 200pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0; vertical-align: top }
+    </style>
+    <div>Before</div>
+    <table><tbody><tr style="height:100pt"><td><div style="break-before:page">Start</div></td></tr>
+    <tr><td>Next</td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2
+    let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+    assert pt_approx(b.y - a.y, 100.0, 0.5)
+}
+
+test "a terminal break in a table cell does not repeat the header alone" {
+    let html = """
+    <table><thead><tr><td>Header</td></tr></thead>
+    <tbody><tr><td><div style="break-after:page">Detail</div></td></tr></tbody></table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1
+    assert pt_page_contains_text(out.pages[0], "Detail")
+    html.push("<div>After</div>")
+    let followed = pt_run_paginate(html, RenderOptions.default())
+    assert followed.pages.len() == 2
+    assert pt_page_contains_text(followed.pages[1], "After")
+    assert !pt_page_contains_text(followed.pages[1], "Header")
+}
+
+test "long tables reserve cloned body padding on streamed pages" {
+    let html = """
+    <style>@page { size: 240pt 180pt; margin: 0 }
+      body { margin: 0; box-decoration-break: clone; padding: 10pt 0 15pt; font: 10pt/20pt sans-serif }
+      table { width: 100%; border-spacing: 0 } td { padding: 0 }
+    </style><body><table><tbody>
+    """
+    for _ in 0..140u64 { html.push("<tr><td>Value</td></tr>") }
+    html.push("</tbody></table></body>")
+    let eager = pt_run_paginate(html, RenderOptions.default())
+    let rendered = render_html_to_pdf(html, RenderOptions.default())
+    assert eager.pages.len() == 20
+    assert rendered.page_count == eager.pages.len().to_u32()
+}
+
 test "paginate multi-page table repeats thead on pages 1 2 3 with exact column alignment and borders" {
     let sb = std.bytes.Bytes.new()
     sb.push_str("<html><head><style>@page { size: 420pt 260pt; margin: 25pt; } body { margin: 0; font-family: Helvetica, sans-serif; font-size: 9pt; } table { width: 100%; table-layout: fixed; border-collapse: collapse; } th { background: #1e293b; color: #ffffff; border: 1pt solid #0f172a; padding: 4pt; text-align: left; } td { border: 1pt solid #cbd5e1; padding: 4pt; }</style></head><body><table><thead><tr><th>Col-Alpha</th><th>Col-Beta</th><th>Col-Gamma</th></tr></thead><tbody>")
@@ -756,7 +848,7 @@ test "paginate multi-page css grid keeps horizontal bands intact across page bre
 // 7. Wave 2 Paged Media & Visuals Conformance Tests
 // ============================================================================
 
-test "paginate wave2 position fixed renders in page-box coordinates without margin shift" {
+test "paginate position fixed uses page-area coordinates" {
     let html = """
     <html><head><style>
       @page { size: A4; margin: 60pt; }
@@ -772,9 +864,8 @@ test "paginate wave2 position fixed renders in page-box coordinates without marg
     assert out.pages.len() == 2u64
     let .Some(f0) = pt_page_find_text_run(out.pages[0], "EDGE-FIXED") else { assert false; return }
     let .Some(f1) = pt_page_find_text_run(out.pages[1], "EDGE-FIXED") else { assert false; return }
-    // Fixed element MUST be at page-box x=15pt (NOT 60 + 15 = 75pt!) and y near 10+ascent (~17pt, NOT 77pt!)
-    assert pt_approx(f0.x, 15.0, 0.5)
-    assert f0.y >= 10.0 && f0.y <= 25.0
+    assert pt_approx(f0.x, 75.0, 0.5)
+    assert f0.y >= 70.0 && f0.y <= 85.0
     assert pt_approx(f0.x, f1.x, 0.1) && pt_approx(f0.y, f1.y, 0.1)
 }
 
@@ -801,6 +892,34 @@ test "paginate wave2 named @page switching and @page :blank parity page" {
     assert pt_approx(out.pages[3].width, PAGE_A4_HEIGHT, 0.5)
     assert pt_approx(out.pages[3].height, PAGE_A4_WIDTH, 0.5)
     assert pt_page_contains_text(out.pages[3], "Wide Landscape Page 4")
+}
+
+test "paginated running strings retain styled page counters" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 240pt 240pt; margin: 30pt; @top-center { content: string(marker) } }
+      h1 { string-set: marker "Part " counter(page, upper-roman); margin: 0 }
+    </style>
+    <h1>Start</h1><h1 style="break-before:page">Next</h1>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2
+    assert pt_page_contains_text(out.pages[0], "Part I")
+    assert pt_page_contains_text(out.pages[1], "Part II")
+}
+
+test "auto margin box widths include word spacing before sharing the edge" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 170pt 240pt; margin: 20pt;
+        @top-left { content: "ab cd"; font: 10pt monospace; word-spacing: 40pt; text-transform: uppercase }
+        @top-right { content: "12345678"; font: 10pt monospace }
+      }
+    </style>
+    <div>Body</div>
+    """, RenderOptions.default())
+    let .Some(left) = pt_page_find_text_run(out.pages[0], "AB CD") else { assert false; return }
+    let .Some(right) = pt_page_find_text_run(out.pages[0], "12345678") else { assert false; return }
+    assert left.x + left.width <= right.x
 }
 
 test "paginate wave2 all 16 margin boxes and string-set running headers" {
@@ -1104,6 +1223,81 @@ test "paginate p3 tr break-after avoid keeps section header row with following d
     assert pt_page_contains_text(out.pages[1], "NA-001")
 }
 
+test "paginate layered flow roots clear floats independently and share continuation pages" {
+    let html = """
+    <style>
+      @page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 9pt/12pt sans-serif; orphans: 1; widows: 1 }
+      main { display: grid; position: relative; background: white }
+      section { display: flow-root; align-self: start; grid-area: 1 / 1 }
+      .spacer { float: right; width: 0; height: 42pt }
+      .bar { float: right; clear: both; width: 100%; height: 78pt }
+      .column { margin-left: 120pt }
+      .row { display: flex; padding: 3pt 0 }
+    </style>
+    <main>
+      <section><div class="spacer"></div><div class="bar">Bottom</div>
+        <div>One<br>Two<br>Three<br>Four<br>Five</div>
+      </section>
+      <section><div class="spacer"></div><div class="bar"></div>
+        <div class="column"><div class="row">Alpha</div><div class="row">Beta</div><div class="row">Gamma</div></div>
+      </section>
+      <section><div style="visibility:hidden">Ghost<br>Copy</div><div style="margin-left:70pt">Label</div></section>
+      <div style="position:absolute;top:125pt;left:75pt">Badge</div>
+    </main>
+    <div>After</div>
+    """
+    let p = pt_run_paginate(html, RenderOptions.default())
+    assert p.pages.len() == 2u64
+    assert pt_page_contains_text(p.pages[0], "Bottom")
+    assert pt_page_contains_text(p.pages[0], "Three")
+    assert pt_page_contains_text(p.pages[0], "Beta")
+    assert pt_page_contains_text(p.pages[0], "Label")
+    assert !pt_page_contains_text(p.pages[0], "Ghost")
+    assert !pt_page_contains_text(p.pages[0], "Four")
+    assert !pt_page_contains_text(p.pages[0], "Gamma")
+    assert !pt_page_contains_text(p.pages[0], "Badge")
+    assert pt_page_contains_text(p.pages[1], "Badge")
+    let .Some(four) = pt_page_find_text_run(p.pages[1], "Four") else { assert false; return }
+    let .Some(gamma) = pt_page_find_text_run(p.pages[1], "Gamma") else { assert false; return }
+    let .Some(after) = pt_page_find_text_run(p.pages[1], "After") else { assert false; return }
+    assert four.y < 12.0 && pt_approx(gamma.y - four.y, 3.0, 0.1)
+    assert pt_approx(after.y - four.y, 24.0, 0.1)
+}
+
+test "hidden inline text reserves space without painting its inherited decoration" {
+    let out = pt_run_paginate("""
+    <div style="text-decoration:underline">Start<span style="visibility:hidden">Gap</span>End</div>
+    """, RenderOptions.default())
+    let .Some(start) = pt_page_find_text_run(out.pages[0], "Start") else { assert false; return }
+    let .Some(end) = pt_page_find_text_run(out.pages[0], "End") else { assert false; return }
+    assert !pt_page_contains_text(out.pages[0], "Gap")
+    assert end.x > start.x + start.width + 1.0
+    let lines: u32 = 0
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawLine { x1, x2, .. } {
+            assert x2 <= start.x + start.width + 0.1 || x1 >= end.x - 0.1
+            lines += 1
+        }
+    }
+    assert lines == 2
+}
+
+test "paginate hidden inline runs reserve space and visible descendants still paint" {
+    let html = """
+    <style>body { margin: 0; font: 10pt/14pt sans-serif }</style>
+    <div>Start<span style="visibility:hidden">Secret</span>End</div>
+    <div style="visibility:hidden">Hidden<span style="visibility:visible">Shown</span>AlsoHidden</div>
+    """
+    let p = pt_run_paginate(html, RenderOptions.default())
+    assert !pt_page_contains_text(p.pages[0], "Secret")
+    assert !pt_page_contains_text(p.pages[0], "Hidden")
+    assert pt_page_contains_text(p.pages[0], "Shown")
+    let .Some(start) = pt_page_find_text_run(p.pages[0], "Start") else { assert false; return }
+    let .Some(end) = pt_page_find_text_run(p.pages[0], "End") else { assert false; return }
+    assert end.x > start.x + start.width + 10.0
+}
+
 test "paginate p3 tr page-break-after avoid chained headers stay together without looping" {
     // Content height = 160 - 40 = 120pt, thead = 20pt -> 100pt for body rows.
     // 2 rows (50pt) on page 1 -> 50pt left.
@@ -1189,6 +1383,21 @@ test "paginate chrome parity outset box-shadow uses even-odd clip excluding inte
         }
     }
     assert saw_eo_clip
+}
+
+test "paginate column flex items that visibly overflow a short container" {
+    let paged = pt_run_paginate("""
+    <style>
+      @page { size: 200pt 120pt; margin: 0 }
+      body { margin: 0 }
+      main { display: flex; flex-direction: column; height: 100pt }
+      div { flex: none; height: 90pt; break-inside: avoid }
+    </style>
+    <body><main><div>first</div><div>second</div></main></body>
+    """, RenderOptions.default())
+    assert paged.pages.len() == 2
+    assert pt_page_contains_text(paged.pages[0], "first")
+    assert pt_page_contains_text(paged.pages[1], "second")
 }
 
 test "paginate table top caption paints above thead and bottom caption paints after tfoot" {
@@ -1408,6 +1617,216 @@ test "goldmine wrapped flex container preserves outer border and item break-befo
     }
 }
 
+test "paginate clone reserves both edges on every text fragment" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      div { padding: 9pt 0 29pt; border: 1.5pt solid blue; border-radius: 6pt; background: green;
+            box-decoration-break: clone; orphans: 1; widows: 1 }
+      </style><div>A1<br>A2<br>A3<br>A4<br>A5<br>A6<br>A7</div>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[1], "A4")
+    assert pt_page_contains_text(out.pages[2], "A7")
+    for pi in 0..3u64 {
+        let rounded = false
+        for cmd in out.pages[pi].commands {
+            if cmd is DrawCommand.FillRect { radii, color, .. } {
+                if color == Color.rgb(0, 128, 0) && radii.tl > 0.0 && radii.br > 0.0 {
+                    rounded = true
+                }
+            }
+        }
+        assert rounded
+    }
+}
+
+test "paginate nested clone reservations accumulate and end with the box" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      section { box-decoration-break: clone; padding: 10pt 0 15pt }
+      </style><section><section><div>B1<br>B2<br>B3<br>B4<br>B5<br>B6</div></section></section><div>AFTER</div>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[0], "B3")
+    assert pt_page_contains_text(out.pages[1], "B4")
+    assert pt_page_contains_text(out.pages[2], "AFTER")
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "B1") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "B4") else { assert false; return }
+    assert pt_approx(a.y, b.y, 0.1)
+}
+
+test "paginate clone inside a split table cell leaves room below every fragment" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      div { padding: 10pt 0 40pt; box-decoration-break: clone }
+      </style><table><tr><td><div>C1<br>C2<br>C3<br>C4<br>C5<br>C6</div></td><td>D</td></tr></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "C3")
+    assert pt_page_contains_text(out.pages[1], "C4")
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "C1") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "C4") else { assert false; return }
+    assert pt_approx(a.y, b.y, 0.1)
+}
+
+test "paginate keeps the table header with orphan lines despite an absolute child" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      section { position: relative; orphans: 2; padding-bottom: 20pt; box-decoration-break: clone }
+      aside { position: absolute; bottom: 0 }
+      </style><div style='height:45pt'>Before</div>
+      <table><thead><tr><td>Heading</td></tr></thead>
+      <tbody><tr><td><section>First<br>Second<br>Third<aside>Note</aside></section></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "Heading")
+    assert pt_page_contains_text(out.pages[1], "Heading")
+    assert pt_page_contains_text(out.pages[1], "First")
+    assert pt_page_contains_text(out.pages[1], "Note")
+}
+
+test "paginate splits table text before widows and anchors the note outside the content box" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      section { position: relative; widows: 2; orphans: 2; padding-bottom: 20pt;
+                box-decoration-break: clone; background: green }
+      aside { position: absolute; bottom: 0 }
+      </style><table><thead><tr><td>Heading</td></tr></thead>
+      <tbody><tr><td><section>A1<br>A2<br>A3<br>A4<br>A5<aside>Note</aside>
+      <aside style='top:0;bottom:auto;left:40pt'>Badge</aside></section></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "A3")
+    assert !pt_page_contains_text(out.pages[0], "Note")
+    assert pt_page_contains_text(out.pages[0], "Badge")
+    assert !pt_page_contains_text(out.pages[1], "Badge")
+    assert pt_page_contains_text(out.pages[1], "A4")
+    let .Some(last) = pt_page_find_text_run(out.pages[1], "A5") else { assert false; return }
+    let .Some(note) = pt_page_find_text_run(out.pages[1], "Note") else { assert false; return }
+    assert pt_approx(note.y - last.y, 20.0, 0.6)
+    let filled = false
+    for cmd in out.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(0, 128, 0) {
+            assert pt_approx(rect.h, 60.0, 0.6)
+            filled = true
+        }
+    }
+    assert filled
+}
+
+test "paginate clone repeats table borders and padding around repeated headers" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0; border: 2px solid blue; border-radius: 6pt; background: green;
+              box-decoration-break: clone; padding: 10pt 0 30pt } td { padding: 0 }
+      </style><table><thead><tr><td>HEAD</td></tr></thead><tbody>
+      <tr><td>R1</td></tr><tr><td>R2</td></tr><tr><td>R3</td></tr><tr><td>R4</td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[1], "R3")
+    for pi in 0..2u64 {
+        let .Some(a) = pt_page_find_text_run(out.pages[pi], "HEAD") else { assert false; return }
+        assert a.y > 20.0 && a.y < 30.0
+        let rounded = false
+        for cmd in out.pages[pi].commands {
+            if cmd is DrawCommand.FillRect { radii, color, rect } {
+                if color == Color.rgb(0, 128, 0) && radii.tl > 0.0 && radii.br > 0.0 && rect.h >= 101.0 {
+                    rounded = true
+                }
+            }
+        }
+        assert rounded
+    }
+}
+
+test "paginate negative leading margin in a table cell applies only on the first fragment" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } div { margin-top: -15pt }
+      </style><table><thead><tr><td>TOP</td></tr></thead><tbody><tr><td>
+      <div>L1<br>L2<br>L3<br>L4<br>L5<br>L6<br>L7<br>L8</div></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "L1") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "L6") else { assert false; return }
+    assert pt_approx(b.y - a.y, 15.0, 0.1)
+}
+
+test "paginate forced break before a nested table repeats outer groups even when the row fits" {
+    let html = "<style>@page { size: 240pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 }
+      table table { break-before: page; box-decoration-break: clone; border: 2px solid blue }
+      </style><table><thead><tr><td>TOP</td></tr></thead><tfoot><tr><td>END</td></tr></tfoot>
+      <tbody><tr><td><div>INTRO</div><table><tr><td>DETAIL</td></tr></table></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "INTRO")
+    assert pt_page_contains_text(out.pages[1], "DETAIL")
+    for pi in 0..2u64 {
+        assert pt_page_contains_text(out.pages[pi], "TOP")
+        assert pt_page_contains_text(out.pages[pi], "END")
+    }
+}
+
+test "paginate overflowing nested table repeats its header and reserves the outer footer" {
+    let html = """
+      <style>
+        @page { size: 240pt 124pt; margin: 0 }
+        body { margin: 0; font: 10pt/20pt sans-serif }
+        table { border-collapse: collapse } td, th { padding: 0 }
+      </style>
+      <table><tbody><tr><td><section><table>
+        <thead><tr><th>YEAR</th><th>COUNT</th></tr></thead>
+        <tbody>
+          <tr><td>2001</td><td>10</td></tr><tr><td>2002</td><td>20</td></tr>
+          <tr><td>2003</td><td>30</td></tr><tr><td>2004</td><td>40</td></tr>
+          <tr><td>2005</td><td>50</td></tr><tr><td>2006</td><td>60</td></tr>
+          <tr><td>2007</td><td>70</td></tr><tr><td>2008</td><td>80</td></tr>
+          <tr><td>2009</td><td>90</td></tr>
+        </tbody>
+      </table></section></td></tr></tbody>
+      <tfoot><tr><td>NOTES</td></tr></tfoot></table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    for pi in 0..3u64 {
+        assert pt_page_count_matching_runs(out.pages[pi], "YEAR") == 1u32
+        assert pt_page_count_matching_runs(out.pages[pi], "NOTES") == 1u32
+        for i in 0..9u64 {
+            let year = 2001u64 + i
+            assert pt_page_count_matching_runs(out.pages[pi], "${year}") == (if i / 4u64 == pi { 1u32 } else { 0u32 })
+        }
+    }
+}
+
+test "paginate nested tables repeat both headers when a forced break is followed by overflow" {
+    let html = "<style>@page { size: 240pt 140pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } table table { break-before: page }
+      </style><table><thead><tr><td>OUTER</td></tr></thead><tfoot><tr><td>FOOT</td></tr></tfoot>
+      <tbody><tr><td><div>INTRO</div><table><thead><tr><td>INNER</td></tr></thead>
+      <tbody><tr><td>R1</td></tr><tr><td>R2</td></tr><tr><td>R3</td></tr><tr><td>R4</td></tr>
+      <tr><td>R5</td></tr></tbody></table></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[1], "R4")
+    assert pt_page_contains_text(out.pages[2], "R5")
+    for pi in 0..3u64 {
+        assert pt_page_count_matching_runs(out.pages[pi], "OUTER") == 1u32
+        assert pt_page_count_matching_runs(out.pages[pi], "FOOT") == 1u32
+        assert pt_page_contains_text(out.pages[pi], "INNER") == (pi > 0u64)
+    }
+}
+
+test "paginate leading forced break in a single cell keeps its header with the first row" {
+    let html = "<style>@page { size: 240pt 140pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } section { break-before: page }
+      </style><div>FIRST</div><table><thead><tr><td>HEADER</td></tr></thead>
+      <tbody><tr><td><section>SECOND</section><section>THIRD</section></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert !pt_page_contains_text(out.pages[0], "HEADER")
+    assert pt_page_contains_text(out.pages[1], "SECOND")
+    assert pt_page_contains_text(out.pages[2], "THIRD")
+}
+
 test "goldmine tbody break-inside:avoid moves off non-empty page even with later forced break" {
     let html = "<style>@page { size: 5in 3in; margin: 0; } body { margin: 0; } table { border-spacing: 0; } td { padding: 0; } div { width: 100px; height: 48px; background: blue; } .first { background: green; } tbody { break-inside: avoid; } .forced { break-before: page; }</style><div class=\"first\"></div><table><tbody><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr><td><div></div></td></tr><tr class=\"forced\"><td><div></div></td></tr><tr><td><div></div></td></tr></tbody></table>"
     let po = pt_run_paginate(html, RenderOptions.default())
@@ -1427,6 +1846,175 @@ test "goldmine named page transitions, auto reset, float exclusion, and start pr
     // 4. Start page name propagation through empty wrappers skips bogus break
     let p4 = pt_run_paginate("<body><div style=\"page:a\">a</div><div style=\"page:b\"><div style=\"page:c\"><div style=\"position:absolute;left:100px\">b</div><div style=\"page:a\">c</div></div></div></body>", RenderOptions.default())
     assert p4.pages.len() == 1u64
+}
+
+test "paginate fixed bottom and right include page margins and respect stacking" {
+    let html = """
+    <style>
+      @page { size: 300pt 400pt; margin: 20pt 30pt 40pt 50pt; }
+      body { margin: 0 }
+      aside { position: fixed; right: 10pt; bottom: 5pt; width: 80pt; height: 25pt; }
+      main { height: 340pt; position: relative; background: teal; z-index: 3 }
+    </style>
+    <body><aside>Stamp</aside><main>Cover</main></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let .Some(stamp) = pt_page_find_text_run(out.pages[0], "Stamp") else { assert false; return }
+    assert pt_approx(stamp.x, 180.0, 0.5)
+    assert stamp.y > 330.0 && stamp.y < 355.0
+    let stamped = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } {
+            if run.text.contains("Stamp") { stamped = true }
+            if run.text.contains("Cover") { assert stamped }
+        }
+    }
+    assert pt_page_contains_text(out.pages[0], "Cover")
+}
+
+test "paginate clipped absolute labels emit only visible text" {
+    let html = """
+    <style>
+      main { position: relative; height: 100pt; overflow: clip }
+      div { position: absolute; top: 20pt; left: 10pt; width: 130pt; overflow: clip }
+      .current { height: max(0pt, 16pt - abs(100% - 100pt)) }
+      .later { height: max(0pt, 16pt - abs(100% - 200pt)) }
+      .outside { top: 101pt }
+    </style>
+    <body><main><div class="current">Current</div><div class="later">Later</div>
+      <div class="outside">Outside</div></main></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    assert pt_page_contains_text(out.pages[0], "Current")
+    assert !pt_page_contains_text(out.pages[0], "Later")
+    assert !pt_page_contains_text(out.pages[0], "Outside")
+}
+
+test "paginate absolute insets use the appropriate block fragment" {
+    let html = """
+    <style>
+      @page { size: 300pt 240pt; margin: 30pt }
+      body { margin: 0 }
+      main { position: relative; padding-bottom: 32pt }
+      section { height: 110pt }
+      aside { position: absolute; left: 0; height: 20pt }
+    </style>
+    <body><main>
+      <section>First</section><section>Second</section>
+      <aside style="top:15pt">Start</aside>
+      <aside style="top:190pt">Next</aside>
+      <aside style="bottom:2pt">End</aside>
+    </main></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "Start")
+    assert !pt_page_contains_text(out.pages[0], "End")
+    let .Some(next) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+    let .Some(last) = pt_page_find_text_run(out.pages[1], "End") else { assert false; return }
+    assert next.y > 40.0 && next.y < 60.0
+    assert last.y > 150.0 && last.y < 170.0
+}
+
+test "fixed page viewport rounds fractional CSS pixels inward independently of flow" {
+    let html = """
+    <style>
+      @page { size: 301pt 401pt; margin: 15pt }
+      body { margin: 0 }
+      div { position: fixed; inset: 0; background: #123456 }
+    </style>
+    <div></div>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } {
+            if color == Color.rgb(18, 52, 86) {
+                assert rect.w == 270.75 && rect.h == 370.5
+                return
+            }
+        }
+    }
+    assert false
+}
+
+test "fractional table overflow scales the page area and leaves margin boxes alone" {
+    let html = """
+    <style>
+      @page { size: 360px 480px; margin: 30px; @top-left { content: "Header"; } }
+      body { margin: 0; padding-right: 1px }
+      table { width: 100%; border-collapse: collapse }
+      td { padding: 0 2px }
+      .panel { width: 296.625px; height: 20px; background: green }
+    </style>
+    <body><table><tr><td><div class="panel"></div></td></tr></table></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let scale = 300.0 / 300.625
+    let scaled = false
+    let header = false
+    let depth = 0i32
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.SaveState => depth += 1i32
+            DrawCommand.RestoreState => depth -= 1i32
+            DrawCommand.Transform { matrix } => {
+                assert pt_approx(matrix.a, scale, 0.000001)
+                assert matrix.d == matrix.a
+                assert pt_approx(matrix.e, 22.5 * (1.0 - scale), 0.000001)
+                assert matrix.f == matrix.e
+                scaled = true
+            }
+            DrawCommand.DrawText { run } => {
+                if run.text == "Header" {
+                    assert depth == 0i32
+                    header = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert scaled && header
+}
+
+test "print shrink reflows pages and maps link positions to paper" {
+    let html = """
+    <style>
+      @page { size: 270pt 360pt; margin: 22.5pt }
+      body { margin: 0 }
+      div { width: 250pt; height: 165pt }
+    </style>
+    <body><div>Start</div><div style="padding-left: 50pt; box-sizing: border-box">
+      <a href="https://example.org">Finish</a>
+    </div></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    // The enlarged 350pt page area fits both blocks. The link still
+    // starts 45pt from the left margin in physical coordinates.
+    assert out.pages.len() == 1u64
+    assert pt_page_contains_text(out.pages[0], "Finish")
+    assert !out.pages[0].links.is_empty()
+    assert pt_approx(out.pages[0].links[0].rect.x, 67.5, 0.01)
+}
+
+test "table spacing, breakable words and clipped content do not trigger print shrink" {
+    let html = """
+    <style>
+      @page { size: 300px 480px; margin: 30px }
+      body { margin: 0 }
+      table { width: 100%; border-spacing: 6px; overflow-wrap: anywhere }
+    </style>
+    <body>
+      <table><tr><td><span>ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ</span></td></tr></table>
+      <div style="overflow: clip"><div style="width: 500px">Clipped</div></div>
+    </body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    for cmd in out.pages[0].commands {
+        assert !(cmd is DrawCommand.Transform { .. })
+    }
 }
 
 test "gh12 tall 30-paragraph table cell fragments across 3 pages with all paragraphs visible" {
@@ -1493,6 +2081,75 @@ test "gh12 multi-column tall row does not duplicate sibling cells and repeats th
         }
         assert saw_green
     }
+}
+
+test "paginate margin boxes cascade first-page properties and use the selected face and line box" {
+    let html = """
+    <style>
+      @page :first {
+        @top-left { color: #281452; padding-top: 6pt }
+        @bottom-center { content: none }
+      }
+      @page {
+        size: 360pt 450pt; margin: 45pt 30pt; color: #146428;
+        @top-left { content: "Vol " counter(page, upper-roman) "/" counter(pages);
+            font: italic 700 12pt/1.5 Missing, monospace; letter-spacing: 0.25pt;
+            vertical-align: top; text-align: right; width: 50%; padding-right: 9pt;
+            box-sizing: border-box }
+        @bottom-center { content: "Index"; background-color: #dbdbea }
+      }
+    </style>
+    <p>A</p><p style="break-before:page">B</p>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "Vol I/2") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "Vol II/2") else { assert false; return }
+    let fonts = FontRegistry.new()
+    assert a.font_id == fonts.resolve(["monospace"], 700, FontStyle.Italic)
+    assert a.font_size == 12.0 && a.letter_spacing == 0.25
+    assert a.color == Color.rgb(40, 20, 82) && b.color == Color.rgb(20, 100, 40)
+    assert pt_approx(a.x + a.width, 171.0, 0.3)
+    assert pt_approx(a.y - b.y, 6.0, 0.01)
+    assert !pt_page_contains_text(out.pages[0], "Index")
+    assert pt_page_contains_text(out.pages[1], "Index")
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } { assert color != Color.rgb(219, 219, 234) }
+    }
+}
+
+test "paginate margin boxes size empty backgrounds and resolve length stops against the actual box" {
+    let html = """
+    <style>
+      @page {
+        size: 360pt 450pt; margin: 45pt 30pt;
+        @top-left-corner { content: ""; background: #abcd00 }
+        @top-left { content: "Report"; background: #774422 }
+        @top-right { content: ""; width: 72pt; margin: 0 -3pt -15pt 0;
+            background: linear-gradient(transparent 9pt, #554433 9pt 12pt, transparent 12pt) }
+      }
+    </style><p>Body</p>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let corner = false
+    let left = false
+    let right = false
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(171, 205, 0) { corner = rect.x == 0.0 && rect.w == 30.0 && rect.h == 45.0 }
+                if color == Color.rgb(119, 68, 34) { left = rect.x == 30.0 && rect.w == 231.0 }
+            }
+            DrawCommand.FillLinearGradient { rect, gradient, .. } => {
+                right = rect.x == 261.0 && rect.w == 72.0 && rect.h == 60.0
+                assert gradient.stops.len() == 4
+                assert pt_approx(gradient.stops[1].offset, 0.15, 0.0001)
+                assert pt_approx(gradient.stops[2].offset, 0.2, 0.0001)
+            }
+            _ => ()
+        }
+    }
+    assert corner && left && right
 }
 
 test "gh12 break-inside avoid pushes tall row to fresh page before splitting and raw br lines split" {
@@ -1826,4 +2483,271 @@ test "gh41 absolute child of earlier td paints after later tr background and tex
     }
     assert trapped_idx >= 0
     assert top_z2_idx > trapped_idx
+
+    // Blink paint_layer_stacking_node: explicit z-index: 0 creates a stacking context (trapping z-index: 99),
+    // whereas z-index: auto does NOT create a stacking context (z-index: 99 escapes above z-index: 1).
+    let html_z0 = """
+    <div style="position: relative; z-index: 0"><div style="position: absolute; z-index: 99">Z99-IN-Z0</div></div>
+    <div style="position: relative; z-index: 1">Z1-ABOVE</div>
+    """
+    let out_z0 = pt_run_paginate(html_z0, RenderOptions.default())
+    let z99_z0_idx: i64 = -1
+    let z1_above_idx: i64 = -1
+    for i in 0..out_z0.pages[0].commands.len() {
+        if out_z0.pages[0].commands[i] is DrawCommand.DrawText { run } {
+            if run.text.contains("Z99-IN-Z0") { z99_z0_idx = i.to_i64() }
+            if run.text.contains("Z1-ABOVE") { z1_above_idx = i.to_i64() }
+        }
+    }
+    assert z99_z0_idx >= 0
+    assert z1_above_idx > z99_z0_idx
+
+    let html_zauto = """
+    <div style="position: relative"><div style="position: absolute; z-index: 99">Z99-ESCAPED</div></div>
+    <div style="position: relative; z-index: 1">Z1-BELOW</div>
+    """
+    let out_za = pt_run_paginate(html_zauto, RenderOptions.default())
+    let z99_esc_idx: i64 = -1
+    let z1_below_idx: i64 = -1
+    for i in 0..out_za.pages[0].commands.len() {
+        if out_za.pages[0].commands[i] is DrawCommand.DrawText { run } {
+            if run.text.contains("Z99-ESCAPED") { z99_esc_idx = i.to_i64() }
+            if run.text.contains("Z1-BELOW") { z1_below_idx = i.to_i64() }
+        }
+    }
+    assert z1_below_idx >= 0
+    assert z99_esc_idx > z1_below_idx
+
+    // Blink paint_layer_stacking_node.cc: z-index on position:static block is ignored,
+    // while z-index on a position:static flex item IS honored!
+    let html_static_z = """
+    <div style="z-index: 10">STATIC-Z10</div>
+    <div>LATER-NORMAL</div>
+    <div style="display: flex">
+      <div style="z-index: 10">FLEX-Z10</div>
+      <div>FLEX-NORMAL</div>
+    </div>
+    """
+    let out_sz = pt_run_paginate(html_static_z, RenderOptions.default())
+    let sz10: i64 = -1
+    let slater: i64 = -1
+    let fz10: i64 = -1
+    let fnorm: i64 = -1
+    for i in 0..out_sz.pages[0].commands.len() {
+        if out_sz.pages[0].commands[i] is DrawCommand.DrawText { run } {
+            if run.text.contains("STATIC-Z10") { sz10 = i.to_i64() }
+            if run.text.contains("LATER-NORMAL") { slater = i.to_i64() }
+            if run.text.contains("FLEX-Z10") { fz10 = i.to_i64() }
+            if run.text.contains("FLEX-NORMAL") { fnorm = i.to_i64() }
+        }
+    }
+    assert sz10 >= 0 && slater > sz10
+    assert fnorm >= 0 && fz10 > fnorm
+}
+
+test "oversized flex rows keep both columns on the page and resume after the last line" {
+    let html = """
+    <style>
+      @page { size: 210pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      section { display: flex }
+      article { flex: 1; display: flex; flex-direction: column }
+      aside { flex: 1; background: green }
+    </style>
+    <body>Intro<section>
+      <article><div>Left</div><div>A1<br>A2<br>A3<br>A4<br>A5<br>A6<br>A7<br>A8<br>A9</div></article>
+      <aside>Right</aside>
+    </section>End</body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[0], "Right")
+    assert pt_page_contains_text(out.pages[0], "A1")
+    assert pt_page_contains_text(out.pages[2], "A9")
+    assert pt_page_contains_text(out.pages[2], "End")
+    let runs = 0u32
+    for page in out.pages {
+        let green = false
+        for cmd in page.commands {
+            if cmd is DrawCommand.DrawText { run } {
+                assert run.y > 0.0 && run.y <= 100.0
+                runs += 1u32
+            }
+            if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(0, 128, 0) {
+                assert rect.y >= 0.0 && rect.y + rect.h <= 100.5
+                green = true
+            }
+        }
+        assert green
+    }
+    assert runs == 13u32
+}
+
+test "a split flow root keeps its last child's bottom margin" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 200pt 100pt; margin: 0 }
+    body { margin: 0; font: 10pt/20pt sans-serif }
+    section { display: flow-root } div { margin-bottom: 12pt }</style>
+    <body><section><div>A<br>B<br>C<br>D<br>E<br>F<br>G</div></section>After</body>
+    """, RenderOptions.default())
+    let .Some(end) = pt_page_find_text_run(out.pages[1], "G") else { assert false; return }
+    let .Some(next) = pt_page_find_text_run(out.pages[1], "After") else { assert false; return }
+    assert pt_approx(next.y - end.y, 32.0, 0.1)
+}
+
+test "a nested clipped grid cannot capture a sibling on reused pages" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 200pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      main { display: grid; grid-template-columns: 1fr 1fr }
+      section { display: grid; grid-template-columns: 1fr; overflow: hidden }
+    </style>
+    <body><main>
+      <article>A<br>B<br>C<br>D<br>E<br>Left<br>Last</article>
+      <section><div>1<br>2<br>3<br>4<br>5<br>Right<br>End</div></section>
+    </main></body>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let left = false
+    let clipped = false
+    for cmd in out.pages[1].commands {
+        if cmd is DrawCommand.DrawText { run } && run.text == "Left" { left = true }
+        if cmd is DrawCommand.ClipRect { rect, .. } && rect.x >= 99.0 {
+            assert left
+            clipped = true
+        }
+    }
+    assert left && clipped
+    assert pt_page_contains_text(out.pages[1], "Right")
+}
+
+test "a repeated heading follows the first two lines of an oversized row onto a fresh page" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 210pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0; orphans: 2 }
+    </style>
+    <body><div style="height:60pt">Intro</div>
+    <table><thead><tr><td>Heading</td></tr></thead>
+      <tbody><tr><td>One<br>Two<br>Three<br>Four<br>Five<br>Six</td></tr></tbody>
+    </table></body>
+    """, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert !pt_page_contains_text(out.pages[0], "Heading")
+    assert pt_page_contains_text(out.pages[1], "Heading")
+    assert pt_page_contains_text(out.pages[1], "Two")
+    assert pt_page_contains_text(out.pages[2], "Heading")
+    assert pt_page_contains_text(out.pages[2], "Six")
+}
+
+test "long values stay inside a flex item with explicit wrapping" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 200pt 200pt; margin: 0 }
+      body { margin: 0; font: 10pt/12pt monospace }
+      main { display: flex }
+      aside { width: 140pt }
+      article { flex: 1; min-width: 0; text-align: right; overflow-wrap: anywhere }
+    </style>
+    <body>
+    <main><aside>Code</aside><article>1234567890123456</article></main></body>
+    """, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let digits = ""
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } && run.text != "Code" {
+            assert run.x >= 140.0 && run.x + run.width <= 200.01
+            digits.push(run.text)
+        }
+    }
+    assert digits == "1234567890123456"
+}
+
+test "zero flex minimum permits visible overflow without splitting a word" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 240pt 150pt; margin: 0 }
+      body { margin: 0; font: 10pt/12pt monospace }
+      main { width: 160pt; display: flex }
+      aside { flex: 3 }
+      article { flex: 1; min-width: 0; text-align: right }
+    </style>
+    <body><main><aside>Code</aside><article>1234567890</article></main></body>
+    """, RenderOptions.default())
+    let .Some(value) = pt_page_find_text_run(out.pages[0], "1234567890") else { assert false; return }
+    assert pt_approx(value.x, 120.0, 0.1)
+}
+
+test "print shrink measures the visible line and respects clipping" {
+    for overflow in ["visible", "hidden"] {
+        let out = pt_run_paginate("<style>
+            @page { size: 120pt 180pt; margin: 0 }
+            body { margin: 0; font: 10pt monospace }
+            div { overflow: $overflow }
+            </style><body><div>abcdefghijklmnopqrstuvwxy</div></body>", RenderOptions.default())
+        let scaled = false
+        for cmd in out.pages[0].commands {
+            if cmd is DrawCommand.Transform { matrix } {
+                assert pt_approx(matrix.a, 0.8, 0.001)
+                scaled = true
+            }
+        }
+        assert scaled == (overflow == "visible")
+    }
+}
+
+test "pre-wrap keeps an otherwise unprintable token on the paper" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 120pt 180pt; margin: 0 }
+    body { margin: 0; font: 10pt monospace; white-space: pre-wrap }</style>
+    <body>abcdefghijklmnopqrstuvwxyz0123456789</body>
+    """, RenderOptions.default())
+    let text = ""
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } {
+            text.push(run.text)
+            assert run.x + run.width <= 120.01
+        }
+    }
+    assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
+}
+
+test "absolute label follows its named anchor across a break with cloned padding" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 200pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/16pt sans-serif }
+      main { position: relative }
+      section { padding-top: 12pt; box-decoration-break: clone }
+      article { anchor-name: --row; break-inside: avoid }
+      aside { position: absolute; left: 100pt; top: calc(anchor(--row top) + 2pt) }
+    </style>
+    <body><main><section><div style="height:80pt">Intro</div>
+      <article>Target</article></section><aside>Label</aside></main></body>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "Label")
+    let .Some(target) = pt_page_find_text_run(out.pages[1], "Target") else { assert false; return }
+    let .Some(label) = pt_page_find_text_run(out.pages[1], "Label") else { assert false; return }
+    assert pt_approx(label.y - target.y, 2.0, 0.1)
+}
+
+test "pre-wrap can split a word across styled spans after print shrink reaches its limit" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 120pt 180pt; margin: 0 }
+    body { margin: 0; font: 10pt/12pt monospace; white-space: pre-wrap }</style>
+    <body><span>abcdefghijklmnop</span><b>qrstuvwxyz0123456789</b></body>
+    """, RenderOptions.default())
+    let text = ""
+    let scale = 1.0
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.Transform { matrix } { scale = matrix.a }
+        if cmd is DrawCommand.DrawText { run } {
+            text.push(run.text)
+            assert (run.x + run.width) * scale <= 120.01
+        }
+    }
+    assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
 }

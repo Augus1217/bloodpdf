@@ -302,6 +302,9 @@ pub struct DomNode {
     pub tag_id: u16
     pub kind: NodeKind
     pub is_svg: bool
+    // PDF structure owner, independent of the interned HTML tag above.
+    // Zero denotes untagged content or an artifact.
+    pub pdf_tag_id: u32 = 0u32
 }
 
 pub struct DocumentMeta {
@@ -778,6 +781,17 @@ pub enum FontVariant {
 }
 
 @derive(Copy, Eq, Show)
+pub enum FontLigatures {
+    Normal
+    None
+    Unsupported
+}
+
+pub fn FontLigatures.enabled(ligatures: FontLigatures, letter_spacing: f64) -> bool {
+    ligatures != FontLigatures.None && letter_spacing == 0.0
+}
+
+@derive(Copy, Eq, Show)
 pub enum TextAlignLast {
     Auto
     Left
@@ -1174,6 +1188,12 @@ pub enum ContentToken {
     Counters { name: str, separator: str, style: ListStyleType = ListStyleType.Decimal }
 }
 
+pub struct MarginBackground {
+    pub image: BackgroundImage
+    pub image_id: Option<u32> = .None
+    pub gradient: str = ""
+}
+
 pub struct PageMarginBox {
     pub kind: MarginBoxKind
     pub content: Vec<ContentToken>
@@ -1191,6 +1211,24 @@ pub struct PageMarginBox {
     pub border_left: BorderSide = BorderSide.none()
     pub border_right: BorderSide = BorderSide.none()
     pub background_color: Color = Color.transparent()
+    pub backgrounds: Vec<MarginBackground> = []
+    pub width: Length = Length.auto()
+    pub height: Length = Length.auto()
+    pub min_width: Length = Length.pt(0.0)
+    pub max_width: Length = Length.none()
+    pub min_height: Length = Length.pt(0.0)
+    pub max_height: Length = Length.none()
+    pub box_sizing: BoxSizing = BoxSizing.ContentBox
+    pub margins: [Length; 4] = [Length.pt(0.0), Length.pt(0.0), Length.pt(0.0), Length.pt(0.0)]
+    pub padding_pct: EdgeValues = EdgeValues.zero()
+    pub families: Vec<str> = []
+    pub line_height: f64 = 1.3
+    pub line_height_is_mult: bool = true
+    pub line_height_is_normal: bool = true
+    pub letter_spacing: f64 = 0.0
+    pub word_spacing: f64 = 0.0
+    pub white_space: WhiteSpace = WhiteSpace.Normal
+    pub text_transform: TextTransform = TextTransform.None
 }
 
 @derive(Copy, Eq, Show)
@@ -1219,6 +1257,8 @@ pub struct PageRule {
     pub border_bottom: BorderSide = BorderSide.none()
     pub border_left: BorderSide = BorderSide.none()
     pub has_border: bool = false
+    pub page_inherited: Vec<CssDeclaration> = []
+    pub root_font_size: f64 = 12.0
     pub raw_prelude: str = ""
     pub raw_body: str = ""
 }
@@ -1237,8 +1277,31 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>
 }
 
+// calc-size(auto, ...) needs the intrinsic size from layout, plus the unit
+// conversion context from the declaration (including inherited font units).
+@derive(Eq)
+pub struct CalcSize {
+    pub expr: str
+    pub em_pt: f64
+    pub rem_pt: f64
+    pub vw_pt: f64
+    pub vh_pt: f64
+    pub ch_pt: f64
+}
+
+// Positioning expressions whose value depends on the final containing
+// block or an anchor's laid-out border box.
+pub struct PositionExpr {
+    pub property: str
+    pub value: str
+    pub rem_pt: f64
+    pub ch_pt: f64
+}
+
 pub struct ComputedStyle {
     pub unsupported_function: str = ""
+    pub anchor_name: str = ""
+    pub position_exprs: Vec<PositionExpr> = []
     pub display: Display
     pub position: Position
     pub box_sizing: BoxSizing
@@ -1254,6 +1317,7 @@ pub struct ComputedStyle {
 
     pub width: Length
     pub height: Length
+    pub calc_height: Option<CalcSize> = .None
     pub min_width: Length
     pub max_width: Length
     pub min_height: Length
@@ -1305,6 +1369,7 @@ pub struct ComputedStyle {
     pub word_break_keep_all: bool
     pub hyphens_none: bool
     pub overflow_wrap_break: bool
+    pub overflow_wrap_anywhere: bool = false
 
     pub list_style_type: ListStyleType
     pub list_style_inside: bool
@@ -1334,6 +1399,7 @@ pub struct ComputedStyle {
     pub break_before: BreakValue
     pub break_after: BreakValue
     pub break_inside: BreakValue
+    pub clone_decoration: bool
     pub orphans: u32
     pub widows: u32
 
@@ -1368,6 +1434,9 @@ pub struct ComputedStyle {
     pub text_decoration_style: TextDecorationStyle
     pub text_decoration_thickness: f64
     pub font_variant: FontVariant
+    pub ligatures: FontLigatures = FontLigatures.Normal
+    // Explicit SVG text declarations, in CSS_SVG_TEXT_ATTRS order.
+    pub svg_text_props: u8 = 0u8
     pub direction: Direction
     pub dir_auto: bool
     pub unicode_bidi: UnicodeBidi
@@ -1387,6 +1456,8 @@ pub struct ComputedStyle {
     pub text_indent_pct: f64
 }
 
+pub const Z_INDEX_AUTO: i32 = -2_000_000_000i32
+
 pub fn ComputedStyle.default() -> ComputedStyle {
     ComputedStyle {
         display: Display.Inline
@@ -1394,7 +1465,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         box_sizing: BoxSizing.ContentBox
         overflow: Overflow.Visible
         visibility: Visibility.Visible
-        z_index: 0
+        z_index: Z_INDEX_AUTO
         opacity: 1.0
 
         top: Length.auto()
@@ -1404,9 +1475,9 @@ pub fn ComputedStyle.default() -> ComputedStyle {
 
         width: Length.auto()
         height: Length.auto()
-        min_width: Length.pt(0.0)
+        min_width: Length.auto()
         max_width: Length.none()
-        min_height: Length.pt(0.0)
+        min_height: Length.auto()
         max_height: Length.none()
 
         margin_top: Length.pt(0.0)
@@ -1483,6 +1554,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         break_before: BreakValue.Auto
         break_after: BreakValue.Auto
         break_inside: BreakValue.Auto
+        clone_decoration: false
         orphans: 2
         widows: 2
 
@@ -1836,7 +1908,17 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     {
         return false
     }
-    if !len_eq(a.width, b.width) || !len_eq(a.height, b.height)
+    if a.anchor_name != b.anchor_name || a.position_exprs.len() != b.position_exprs.len() {
+        return false
+    }
+    for i in 0..a.position_exprs.len() {
+        let x = a.position_exprs[i]
+        let y = b.position_exprs[i]
+        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt {
+            return false
+        }
+    }
+    if !len_eq(a.width, b.width) || !len_eq(a.height, b.height) || a.calc_height != b.calc_height
         || !len_eq(a.min_width, b.min_width) || !len_eq(a.max_width, b.max_width)
         || !len_eq(a.min_height, b.min_height) || !len_eq(a.max_height, b.max_height)
         || !len_eq(a.top, b.top) || !len_eq(a.right, b.right)
@@ -1868,6 +1950,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.text_overline != b.text_overline || a.word_break_all != b.word_break_all
         || a.word_break_keep_all != b.word_break_keep_all || a.hyphens_none != b.hyphens_none
         || a.overflow_wrap_break != b.overflow_wrap_break
+        || a.overflow_wrap_anywhere != b.overflow_wrap_anywhere
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
     {
         return false
@@ -1884,6 +1967,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     if a.border_collapse != b.border_collapse || a.border_spacing_h != b.border_spacing_h
         || a.border_spacing_v != b.border_spacing_v || a.table_layout != b.table_layout
         || a.break_before != b.break_before || a.break_after != b.break_after
+        || a.clone_decoration != b.clone_decoration
         || a.break_inside != b.break_inside || a.orphans != b.orphans || a.widows != b.widows
         || a.has_content != b.has_content
     {
@@ -1902,7 +1986,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.text_decoration_color != b.text_decoration_color
         || a.text_decoration_style != b.text_decoration_style
         || a.text_decoration_thickness != b.text_decoration_thickness
-        || a.font_variant != b.font_variant || a.direction != b.direction
+        || a.svg_text_props != b.svg_text_props
+        || a.font_variant != b.font_variant || a.ligatures != b.ligatures || a.direction != b.direction
         || a.dir_auto != b.dir_auto || a.unicode_bidi != b.unicode_bidi
         || a.background_size.kind != b.background_size.kind
         || !len_eq(a.background_size.width, b.background_size.width)
@@ -2198,9 +2283,12 @@ pub struct PdfFontResource {
 }
 
 pub struct TextRun {
+    pub color_glyphs: Vec<bool> = []
+    pub color_layers: Vec<VectorPath> = []
     pub x: f64
     pub y: f64
     pub font_id: u32
+    pub tag_id: u32 = 0u32
     pub font_size: f64
     pub color: Color
     pub text: str
@@ -2366,6 +2454,8 @@ pub enum BoxKind {
 }
 
 pub enum DrawCommand {
+    BeginFigure { tag_id: u32 }
+    EndFigure
     SaveState
     RestoreState
     SetOpacity { fill_alpha: f64, stroke_alpha: f64 }
@@ -2513,7 +2603,7 @@ pub struct RunStyle {
     pub flags: u16
 }
 
-// 32-byte zero-padding compact text run (down from 40 B -> 32 B!)
+// Keep the structure owner on each run, separate from the shared visual style.
 @derive(Copy)
 pub struct CompactTextRun {
     pub y: f64
@@ -2523,6 +2613,7 @@ pub struct CompactTextRun {
     pub kern_start: u32
     pub gid_len: u16
     pub run_style_idx: u16
+    pub tag_id: u32 = 0u32
 }
 
 // Chunked zero-doubling text run arena (512-run / 8,192-GID / 2,048-kern slabs + interned RunStyle + sparse text/y_offset)
@@ -2790,6 +2881,18 @@ pub fn TextRunPool.rewind(mut pool: TextRunPool, m: TextRunPoolMark) {
     }
 }
 
+// Direct shaping appends an untagged run. Assign its owner before any clones.
+pub fn TextRunPool.tag_run(mut pool: TextRunPool, run_idx: u32, tag_id: u32) {
+    if tag_id != 0u32 {
+        let idx = run_idx.to_u64()
+        pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].tag_id = tag_id
+    }
+}
+
+pub fn TextRunPool.clear_tag(mut pool: TextRunPool, idx: u64) -> () {
+    pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].tag_id = 0u32
+}
+
 pub fn TextRunPool.shift_run(mut pool: TextRunPool, idx: u64, dx: f64, dy: f64) {
     if idx < pool.run_count {
         let ci = idx >> TEXT_RUN_CHUNK_SHIFT
@@ -2919,6 +3022,7 @@ pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
         run.font_size.to_f32(), run.color, run.font_id.to_u16(), spacing_idx, flags
     )
     let idx = pool.push_compact(CompactTextRun {
+        tag_id: run.tag_id
         y: run.y
         x: run.x.to_f32()
         width: run.width.to_f32()
@@ -2971,6 +3075,7 @@ pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
     }
     let sp = pool.get_spacing(rs.spacing_idx)
     TextRun {
+        tag_id: r.tag_id
         x: r.x.to_f64()
         y: r.y
         font_id: rs.font_id.to_u32()
@@ -2999,6 +3104,8 @@ pub struct BackgroundTile {
 }
 
 pub struct LayoutExtra {
+    // Set on the root when printing required a wider layout viewport.
+    pub print_scale: f64 = 1.0
     pub node_id: Option<u32>
     pub content_rect_override: Option<Rect>
     pub image_id: Option<u32>
@@ -3007,6 +3114,11 @@ pub struct LayoutExtra {
     pub svg_commands: Vec<DrawCommand>
     pub link_href: str
     pub anchor_id: str
+    // CSS anchor positioning uses layout identities, independent of HTML ids.
+    // The target records its first fragment (page, y), the positioned box
+    // records (target extra id, block offset from that target).
+    pub anchor_fragment: Option<(u32, f64)> = .None
+    pub position_anchor: Option<(u32, f64)> = .None
     pub heading_level: u8
     pub heading_text: str
     pub z_index: i32
@@ -3025,7 +3137,7 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
         anchor_id: ""
         heading_level: 0u8
         heading_text: ""
-        z_index: 0i32
+        z_index: Z_INDEX_AUTO
         column_rule_xs: []
     }
 }
@@ -3033,6 +3145,7 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
 pub struct LayoutBox {
     pub kind: BoxKind
     pub flags: u8
+    pub tag_id: u32 = 0u32
     pub style_id: u32
     pub edges_id: u32
     pub extra_id: u32
@@ -3048,6 +3161,7 @@ pub enum LinkTarget {
 }
 
 pub struct LinkAnnotation {
+    pub tag_id: u32 = 0u32
     pub rect: Rect
     pub target: LinkTarget
 }
@@ -3080,6 +3194,7 @@ pub struct PdfDocument {
 // ============================================================================
 
 pub struct RenderOptions {
+    pub tagged: bool = false
     pub page_width: f64
     pub page_height: f64
     pub margin_top: f64

@@ -606,6 +606,7 @@ priv struct SvgPaint {
 }
 
 priv struct SvgState {
+    use_inheritance: bool = false
     ctm: Matrix2D
     color: Color
     fill: SvgPaint
@@ -623,6 +624,8 @@ priv struct SvgState {
     font_size: f64
     font_weight: u16
     font_style: FontStyle
+    letter_spacing: f64
+    word_spacing: f64
     text_anchor: str
     dominant_baseline: str
     visible: bool
@@ -647,6 +650,8 @@ priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
         font_size: 12.0
         font_weight: 400
         font_style: FontStyle.Normal
+        letter_spacing: 0.0
+        word_spacing: 0.0
         text_anchor: "start"
         dominant_baseline: "auto"
         visible: true
@@ -656,6 +661,7 @@ priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
 priv fn svg_clone_state(s: SvgState) -> SvgState {
     SvgState {
         ctm: s.ctm
+        use_inheritance: s.use_inheritance
         color: s.color
         fill: SvgPaint { has_color: s.fill.has_color, color: s.fill.color, gradient_id: s.fill.gradient_id.clone() }
         stroke: SvgPaint { has_color: s.stroke.has_color, color: s.stroke.color, gradient_id: s.stroke.gradient_id.clone() }
@@ -672,6 +678,8 @@ priv fn svg_clone_state(s: SvgState) -> SvgState {
         font_size: s.font_size
         font_weight: s.font_weight
         font_style: s.font_style
+        letter_spacing: s.letter_spacing
+        word_spacing: s.word_spacing
         text_anchor: s.text_anchor.clone()
         dominant_baseline: s.dominant_baseline.clone()
         visible: s.visible
@@ -765,7 +773,7 @@ priv fn svg_parse_inline_style(style_str: str) -> Vec<(str, str)> {
     out
 }
 
-const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;"
+const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;"
 
 priv fn svg_parse_dashes(value: str, ref_size: f64, font_size: f64) -> Vec<f64> {
     let dashes: Vec<f64> = []
@@ -786,6 +794,8 @@ priv fn svg_parse_dashes(value: str, ref_size: f64, font_size: f64) -> Vec<f64> 
 priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
     let pid = packed_str_idx(SVG_PROP_NAMES, prop)
     if pid < 0 { return }
+    // The document cascade handles text properties on styled instances.
+    if st.use_inheritance && ((pid >= 14 && pid <= 17) || pid >= 21) { return }
     let v = val.trim()
     let vl = svg_lower_ascii(v)
     match pid {
@@ -822,11 +832,13 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
         17 => st.font_style = match packed_str_idx(";italic;oblique;", vl) { 0 => FontStyle.Italic, 1 => FontStyle.Oblique, _ => FontStyle.Normal }
         18 => st.text_anchor = vl
         19 | 20 => st.dominant_baseline = vl
+        21 => st.letter_spacing = svg_parse_length(v, st.font_size, st.font_size) ?? 0.0
+        22 => st.word_spacing = svg_parse_length(v, st.font_size, st.font_size) ?? 0.0
         _ => {}
     }
 }
 
-priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64) {
+priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, styled: StyledTree) {
     // 1. Apply 'color' first so 'currentColor' on fill/stroke resolves correctly
     if svg_get_attr_ci(dom, node_id, "color") is .Some(cv) {
         svg_apply_prop(mut st, "color", cv, vb_w)
@@ -864,6 +876,18 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             }
         }
     }
+    // Inline SVG participates in the document cascade. Convert computed
+    // lengths from points to CSS pixels before applying the SVG transform.
+    if idx < styled.node_style.len() {
+        let s = styled.pool.styles[styled.node_style[idx].to_u64()]
+        let props = if st.use_inheritance { s.svg_text_props } else { 0x3Fu8 }
+        if (props & 1u8) != 0 { st.font_size = s.font_size / 0.75 }
+        if (props & 2u8) != 0 { st.letter_spacing = s.letter_spacing / 0.75 }
+        if (props & 4u8) != 0 { st.word_spacing = s.word_spacing / 0.75 }
+        if (props & 8u8) != 0 { st.font_family = s.font_family.clone() }
+        if (props & 16u8) != 0 { st.font_weight = s.font_weight }
+        if (props & 32u8) != 0 { st.font_style = s.font_style }
+    }
 }
 
 priv struct SvgLinearGradDef {
@@ -877,7 +901,15 @@ priv struct SvgLinearGradDef {
     stops: Vec<GradientStop>
 }
 
+@derive(Copy)
+pub struct RasterImageRef {
+    pub id: u32
+    pub width: f64
+    pub height: f64
+}
+
 priv struct SvgDefs {
+    images: Map<u32, RasterImageRef>
     linear_grad_ids: Map<str, u32>
     linear_grads: Vec<SvgLinearGradDef>
     radial_grad_ids: Map<str, u32>
@@ -1050,8 +1082,9 @@ priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64
     false
 }
 
-priv fn svg_collect_defs(dom: DomTree, root_id: u32, vb_w: f64, vb_h: f64) -> SvgDefs {
+priv fn svg_collect_defs(dom: DomTree, root_id: u32, vb_w: f64, vb_h: f64, move images: Map<u32, RasterImageRef>) -> SvgDefs {
     let defs = SvgDefs {
+        images
         linear_grad_ids: Map.new<str, u32>()
         linear_grads: []
         radial_grad_ids: Map.new<str, u32>()
@@ -1419,30 +1452,28 @@ priv fn svg_emit_text_span(
     }
     let anchor_k: f64 = match packed_str_idx(";middle;end;", st.text_anchor) { 0 => 0.5, 1 => 1.0, _ => 0.0 }
 
-    let w_user = reg.measure_text(font_id, txt, st.font_size, 0.0)
-    let has_rot_skew = std.f64.abs(st.ctm.b) > 1.0e-5 || std.f64.abs(st.ctm.c) > 1.0e-5
-    if !has_rot_skew {
-        let scale = svg_matrix_scale_factor(st.ctm)
-        let pt_size = st.font_size * scale
-        if pt_size <= 0.05 { return w_user }
-        let w_pt = reg.measure_text(font_id, txt, pt_size, 0.0)
-        let p = Matrix2D.apply(st.ctm, Point { x: ux, y: uy + baseline_dy })
-        let run = reg.shape_run(font_id, txt, pt_size, col, p.x - w_pt * anchor_k, p.y, 0.0, 0.0)
-        run.stroke_color = stroke_col
-        run.stroke_width = if has_stroke { st.stroke_width * scale } else { 0.0 }
-        run.stroke_line_join = st.line_join
-        cmds.push(DrawCommand.DrawText { run })
-    } else {
-        let run = reg.shape_run(font_id, txt, st.font_size, col, ux - w_user * anchor_k, uy + baseline_dy, 0.0, 0.0)
-        run.stroke_color = stroke_col
-        run.stroke_width = if has_stroke { st.stroke_width } else { 0.0 }
-        run.stroke_line_join = st.line_join
+    // Anchor and advance the pen using the shaped width, including any
+    // letter/word spacing and the final device-scale font quantization.
+    let simple = std.f64.abs(st.ctm.b) < 1.0e-5 && std.f64.abs(st.ctm.c) < 1.0e-5
+        && st.ctm.a > 0.0 && std.f64.abs(st.ctm.a - st.ctm.d) < 1.0e-5
+    let scale = if simple { st.ctm.a } else { 1.0 }
+    let origin = Point { x: ux, y: uy + baseline_dy }
+    let p = if simple { Matrix2D.apply(st.ctm, origin) } else { origin }
+    if st.font_size * scale <= 0.05 { return 0.0 }
+    let run = reg.shape_run(font_id, txt, st.font_size * scale, col, p.x, p.y,
+        st.letter_spacing * scale, st.word_spacing * scale, FontLigatures.Normal)
+    let advance = run.width / scale
+    run.x -= run.width * anchor_k
+    run.stroke_color = stroke_col
+    run.stroke_width = if has_stroke { st.stroke_width * scale } else { 0.0 }
+    run.stroke_line_join = st.line_join
+    if !simple {
         cmds.push(DrawCommand.SaveState)
         cmds.push(DrawCommand.Transform { matrix: st.ctm })
-        cmds.push(DrawCommand.DrawText { run })
-        cmds.push(DrawCommand.RestoreState)
     }
-    w_user
+    cmds.push(DrawCommand.DrawText { run })
+    if !simple { cmds.push(DrawCommand.RestoreState) }
+    advance
 }
 
 priv fn svg_resolve_linear_gradient(
@@ -1602,6 +1633,34 @@ priv fn svg_emit_shape(
     })
 }
 
+priv fn svg_emit_image(
+    dom: DomTree, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64,
+    image: RasterImageRef, mut cmds: Vec<DrawCommand>,
+) {
+    let x = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
+    let y = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
+    let w_opt = svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size)
+    let h_opt = svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size)
+    let w = w_opt ?? ((h_opt ?? image.height) * image.width / image.height)
+    let h = h_opt ?? (w * image.height / image.width)
+    if w <= 0.0 || h <= 0.0 { return }
+    let viewport = Rect { x, y, w, h }
+    let par = svg_get_attr_ci(dom, node_id, "preserveaspectratio") ?? "xMidYMid meet"
+    let fit = svg_viewbox_matrix(0.0, 0.0, image.width, image.height, viewport, par)
+    let rect = Rect { x: fit.e, y: fit.f, w: fit.a * image.width, h: fit.d * image.height }
+    // Opacity forms are bounded in page coordinates. Map the SVG image
+    // into that space inside the form before its bounds are applied.
+    if st.opacity < 1.0 { cmds.push(DrawCommand.BeginOpacityGroup { alpha: st.opacity }) }
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.Transform { matrix: st.ctm })
+    if svg_lower_ascii(par).contains("slice") {
+        cmds.push(DrawCommand.ClipRect { rect: viewport, radii: CornerRadii.zero() })
+    }
+    cmds.push(DrawCommand.DrawImage { image_id: image.id, rect })
+    cmds.push(DrawCommand.RestoreState)
+    if st.opacity < 1.0 { cmds.push(DrawCommand.EndOpacityGroup) }
+}
+
 priv fn svg_render_element(
     dom: DomTree,
     node_id: u32,
@@ -1609,6 +1668,7 @@ priv fn svg_render_element(
     vb_w: f64,
     vb_h: f64,
     defs: SvgDefs,
+    styled: StyledTree,
     depth: u32,
     mut reg: FontRegistry,
     mut cmds: Vec<DrawCommand>,
@@ -1626,7 +1686,7 @@ priv fn svg_render_element(
     }
 
     let st = svg_clone_state(parent_st)
-    svg_apply_node_attrs(mut st, dom, node_id, vb_w)
+    svg_apply_node_attrs(mut st, dom, node_id, vb_w, styled)
     if !st.visible || st.opacity <= 0.0 {
         return
     }
@@ -1654,7 +1714,7 @@ priv fn svg_render_element(
     if packed_str_has(";g;a;svg;", tag) {
         let cid = node.first_child
         while cid != DOM_NONE {
-            svg_render_element(dom, cid, st, vb_w, vb_h, defs, depth + 1, mut reg, mut cmds)
+            svg_render_element(dom, cid, st, vb_w, vb_h, defs, styled, depth + 1, mut reg, mut cmds)
             cid = dom.nodes[cid.to_u64()].next_sibling
         }
     } else if tag == "use" {
@@ -1664,6 +1724,7 @@ priv fn svg_render_element(
                     let ux = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
                     let uy = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
                     let use_st = svg_clone_state(st)
+                    use_st.use_inheritance = target_id.to_u64() < styled.node_style.len()
                     let ttag = svg_lower_ascii(dom.node_tag(target_id))
                     if ttag == "symbol" {
                         let uw_opt: Option<f64> = if svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) is .Some(v) {
@@ -1691,11 +1752,11 @@ priv fn svg_render_element(
                         } else if ux != 0.0 || uy != 0.0 {
                             use_st.ctm = Matrix2D.mul(use_st.ctm, Matrix2D.translate(ux, uy))
                         }
-                        svg_apply_node_attrs(mut use_st, dom, target_id, sym_vb_w)
+                        svg_apply_node_attrs(mut use_st, dom, target_id, sym_vb_w, styled)
                         let scid = dom.first_child(target_id)
                         while scid != DOM_NONE {
                             svg_render_element(
-                                dom, scid, use_st, sym_vb_w, sym_vb_h, defs, depth + 1, mut reg, mut cmds
+                                dom, scid, use_st, sym_vb_w, sym_vb_h, defs, styled, depth + 1, mut reg, mut cmds
                             )
                             scid = dom.next_sibling(scid)
                         }
@@ -1703,7 +1764,7 @@ priv fn svg_render_element(
                         if ux != 0.0 || uy != 0.0 {
                             use_st.ctm = Matrix2D.mul(use_st.ctm, Matrix2D.translate(ux, uy))
                         }
-                        svg_render_element(dom, target_id, use_st, vb_w, vb_h, defs, depth + 1, mut reg, mut cmds)
+                        svg_render_element(dom, target_id, use_st, vb_w, vb_h, defs, styled, depth + 1, mut reg, mut cmds)
                     }
                 }
             }
@@ -1711,6 +1772,10 @@ priv fn svg_render_element(
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
         svg_emit_shape(ops, st, defs, tag != "line", mut cmds)
+    } else if tag == "image" {
+        if defs.images.lookup(node_id) is .Some(image) {
+            svg_emit_image(dom, node_id, st, vb_w, vb_h, image, mut cmds)
+        }
     } else if tag == "text" {
         let ux = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
         let uy = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
@@ -1766,7 +1831,7 @@ priv fn svg_render_element(
                     }
                 } else if child.kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(cid)) == "tspan" {
                     let ts_st = svg_clone_state(st)
-                    svg_apply_node_attrs(mut ts_st, dom, cid, vb_w)
+                    svg_apply_node_attrs(mut ts_st, dom, cid, vb_w, styled)
                     if ts_st.visible && ts_st.opacity > 0.0 {
                         let has_explicit_xy = false
                         if svg_get_attr_ci(dom, cid, "x") is .Some(xs) {
@@ -1831,12 +1896,33 @@ pub fn render_svg_node(
     mut reg: FontRegistry,
     inherited_color: Color,
 ) -> Vec<DrawCommand> {
+    let empty = StyledTree {
+        pool: StylePool.empty()
+        node_style: []
+        before_styles: Map.new()
+        after_styles: Map.new()
+    }
+    render_svg_with_resources(dom, svg_node_id, target, mut reg, inherited_color, empty, Map.new())
+}
+
+pub fn render_svg_with_resources(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    styled: StyledTree,
+    move images: Map<u32, RasterImageRef>,
+) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
         return cmds
     }
     let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if svg_parse_viewbox(dom, svg_node_id) is .Some(vb) {
         vb
+    } else if !styled.node_style.is_empty() {
+        // With no viewBox, one user unit in an inline SVG is one CSS px.
+        (0.0, 0.0, target.w / 0.75, target.h / 0.75)
     } else {
         // Without a viewBox the viewport is measured in CSS pixels. Absolute
         // lengths are converted to these units before mapping to PDF points.
@@ -1845,10 +1931,10 @@ pub fn render_svg_node(
     let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
 
-    let defs = svg_collect_defs(dom, svg_node_id, vb_w, vb_h)
+    let defs = svg_collect_defs(dom, svg_node_id, vb_w, vb_h, move images)
 
     let root_st = svg_default_state(base_ctm, inherited_color)
-    svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w)
+    svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, styled)
     if !root_st.visible || root_st.opacity <= 0.0 {
         return cmds
     }
@@ -1862,7 +1948,7 @@ pub fn render_svg_node(
 
     let cid = dom.first_child(svg_node_id)
     while cid != DOM_NONE {
-        svg_render_element(dom, cid, root_st, vb_w, vb_h, defs, 0, mut reg, mut cmds)
+        svg_render_element(dom, cid, root_st, vb_w, vb_h, defs, styled, 0, mut reg, mut cmds)
         cid = dom.next_sibling(cid)
     }
 

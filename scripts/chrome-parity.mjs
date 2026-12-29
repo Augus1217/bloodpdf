@@ -2276,6 +2276,108 @@ function buildMicroTests() {
   </div>
 </body></html>`,
     },
+
+    // 12. v1.4 + Blink Audit Edge Cases (#38-#42, #52-#55, abspos replaced/RTL, row-stretch flex:1, rel pct/RTL, z-index:0)
+    {
+      id: 'micro-v14-blink-audit',
+      group: 'micro',
+      name: 'v1.4 & Blink Audit (#38-#42, #52-#55, Abspos Replaced/RTL, Flex:1, Rel-Pos, z-index:0)',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>micro-v14-blink-audit</title><style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.35; margin: 0; color: #0f172a; }
+  h2 { font-size: 9.5pt; margin: 8pt 0 4pt 0; color: #334155; border-bottom: 0.75pt solid #cbd5e1; padding-bottom: 2pt; }
+  .row2 { display: flex; gap: 10pt; margin-bottom: 6pt; }
+  .w-1\\/2 { width: 50%; background: #dbeafe; padding: 3pt 6pt; border: 0.75pt solid #93c5fd; }
+  .p\\:x { background: #ffedd5; padding: 3pt 6pt; border: 0.75pt solid #fdba74; }
+  .t-\\[11pt\\] { font-size: 11pt; font-weight: 700; }
+  .\\32 xl { color: #b91c1c; }
+  table.demo { width: 100%; border-collapse: collapse; margin-bottom: 6pt; }
+  table.demo th, table.demo td { border: 0.75pt solid #94a3b8; padding: 4pt 6pt; font-size: 8.5pt; }
+  table.demo thead tr { background: #f1f5f9; }
+</style></head><body>
+  <h2>1. #38 Tailwind Escaped Selectors</h2>
+  <div class="row2">
+    <div class="w-1/2 t-[11pt]">.w-1\\/2 + .t-\\[11pt\\]</div>
+    <div class="p:x 2xl" style="flex:1;">.p\\:x + .\\32 xl</div>
+  </div>
+
+  <h2>2. #40/#53 Abspos inset:0, margin:auto, Replaced SVG &amp; RTL</h2>
+  <div class="row2">
+    <div style="position:relative;width:130pt;height:66pt;border:1pt solid #0f172a;background:#f8fafc;">
+      <div style="position:absolute;inset:4pt;background:#fee2e2;">inset:4pt</div>
+      <div style="position:absolute;inset:0;margin:auto;width:64pt;height:20pt;background:#2563eb;color:#fff;text-align:center;line-height:20pt;">CENTER</div>
+    </div>
+    <div style="position:relative;width:120pt;height:66pt;border:1pt solid #0f172a;background:#f8fafc;">
+      <svg width="32" height="32" viewBox="0 0 32 32" style="position:absolute;inset:0;margin:auto;background:#dc2626;"><circle cx="16" cy="16" r="10" fill="#ffffff"/></svg>
+    </div>
+    <div dir="rtl" style="position:relative;width:140pt;height:66pt;border:1pt solid #0f172a;background:#f8fafc;">
+      <div style="position:absolute;left:8pt;right:14pt;width:54pt;height:22pt;top:6pt;background:#0284c7;color:#fff;padding:2pt 4pt;">RTL-OC</div>
+      <div style="position:absolute;inset:34pt 0 6pt 0;margin:0 auto;width:160pt;background:#10b981;color:#fff;padding:2pt 4pt;">RTL-WIDE</div>
+    </div>
+  </div>
+
+  <h2>3. #41 Stacking Context (td Abspos + z-index:0 vs z-index:auto)</h2>
+  <div class="row2">
+    <div style="flex:1;">
+      <table class="demo" style="margin-top:8pt;">
+        <tr style="background:#dbeafe;"><td style="width:45pt;">R1</td><td style="position:relative;"><div style="position:absolute;top:-6pt;left:6pt;width:84pt;height:26pt;background:#ffffff;border:1pt solid #dc2626;padding:2pt 4pt;">BADGE-OVER</div></td></tr>
+        <tr style="background:#fde68a;"><td>R2</td><td>Next row stays behind badge</td></tr>
+      </table>
+    </div>
+    <div style="width:140pt;padding-top:4pt;">
+      <div style="position:relative;z-index:0;width:120pt;height:36pt;background:#e2e8f0;">
+        <div style="position:absolute;top:6pt;left:8pt;width:96pt;height:34pt;z-index:99;background:#dc2626;color:#fff;padding:2pt 4pt;">Z99-IN-Z0</div>
+      </div>
+      <div style="position:relative;z-index:1;margin-top:-18pt;width:120pt;height:28pt;background:#1d4ed8;color:#fff;padding:2pt 4pt;">Z1-ON-TOP</div>
+    </div>
+  </div>
+
+  <h2>4. #42 Flex &amp; Grid on &lt;td&gt; + #54 Row-Stretched Column flex:1</h2>
+  <table class="demo">
+    <tr>
+      <td style="display:flex;align-items:center;justify-content:space-between;background:#eef2ff;"><span>Flex-L</span><span>Flex-R</span></td>
+      <td>Tall 1<br>Tall 2<br>Tall 3</td>
+    </tr>
+    <tr>
+      <td style="display:grid;grid-template-columns:1fr 1fr;gap:4pt;background:#ecfdf5;"><div>G1</div><div>G2</div></td>
+      <td>Row 2<br>Second line</td>
+    </tr>
+  </table>
+  <div style="display:flex;height:96pt;border:1pt solid #0f172a;margin-bottom:6pt;">
+    <div style="width:70pt;background:#f1f5f9;padding:4pt;">Sidebar</div>
+    <div style="flex:1;display:flex;flex-direction:column;background:#fef2f2;">
+      <div style="flex:1;background:#dbeafe;padding:4pt;">Nested flex:1 top</div>
+      <div style="background:#bbf7d0;padding:4pt;">Pinned bottom</div>
+    </div>
+  </div>
+
+  <h2>5. #55 Relative Inline, Indefinite % Top &amp; RTL Left+Right</h2>
+  <div style="border:0.75pt solid #94a3b8;padding:4pt 6pt;margin-bottom:4pt;">
+    <span style="position:relative;top:50%;color:#dc2626;">PCT50-ZERO</span> In-flow text
+  </div>
+  <div style="border:0.75pt solid #94a3b8;padding:4pt 6pt 4pt 24pt;margin-bottom:4pt;">
+    <span style="position:relative;left:-14pt;background:#fef08a;">REL</span>Sibling stays put
+  </div>
+  <div dir="rtl" style="width:200pt;border:0.75pt solid #94a3b8;padding:4pt 6pt;margin-bottom:6pt;">
+    <span style="position:relative;left:30pt;right:10pt;background:#fde68a;">RTL-RIGHT-WINS</span>
+  </div>
+
+  <h2>6. #39 tbody break-before:page + #52 Wrapped display:table Split</h2>
+  <table class="demo">
+    <thead><tr><th>Section</th><th>Detail</th></tr></thead>
+    <tbody><tr><td>Part A</td><td>Before forced tbody page break</td></tr></tbody>
+    <tbody style="break-before:page;"><tr><td>Part B</td><td>Page 2 with repeated thead</td></tr></tbody>
+  </table>
+  <figure style="display:table;margin:6pt 0 0 0;width:100%;">
+    <table class="demo">
+      <thead><tr><th>Wrapped Row</th><th>Value</th></tr></thead>
+      <tbody>${Array.from({ length: 38 }, (_, i) => `<tr><td>Row ${i + 1}</td><td>Val ${i + 1}</td></tr>`).join('')}</tbody>
+    </table>
+  </figure>
+</body></html>`,
+    },
   ];
 }
 
