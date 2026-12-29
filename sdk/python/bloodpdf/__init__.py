@@ -26,7 +26,7 @@ __all__ = [
     "resolve_page_size",
 ]
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 PAGE_SIZES: dict[str, tuple[float, float]] = {
     "A4": (595.28, 841.89),

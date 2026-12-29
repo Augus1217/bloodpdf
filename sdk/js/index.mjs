@@ -428,6 +428,112 @@ function normalizeDecodedImageToDataUri(decoded) {
 }
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
+const WOFF2_DATA_URI_HAS_RE =
+  /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,/i;
+const WOFF2_DATA_URI_RE =
+  /data:(font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,([A-Za-z0-9+/=\r\n\t]+)/gi;
+
+function isWoff2Bytes(bytes) {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x77 &&
+    bytes[1] === 0x4f &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x32
+  );
+}
+
+function isWoff1Bytes(bytes) {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x77 &&
+    bytes[1] === 0x4f &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  );
+}
+
+function normalizeDecodedFontBytes(decoded) {
+  if (!decoded) return null;
+  if (decoded instanceof Uint8Array || decoded instanceof ArrayBuffer || ArrayBuffer.isView(decoded)) {
+    const bytes = toUint8Array(decoded);
+    return bytes.byteLength > 0 ? bytes : null;
+  }
+  return null;
+}
+
+function normalizeDecodedFontToDataUri(decoded) {
+  const bytes = normalizeDecodedFontBytes(decoded);
+  if (!bytes) return null;
+  const mime = isWoff1Bytes(bytes) ? 'font/woff' : 'font/ttf';
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
+function transcodeFontBytesSync(bytes, fontDecoder) {
+  if (!isWoff2Bytes(bytes) || typeof fontDecoder !== 'function') return bytes;
+  const decoded = fontDecoder(bytes, 'font/woff2');
+  if (decoded && typeof decoded.then === 'function') {
+    throw new BloodPdfError(
+      'Async fontDecoder returned a Promise inside synchronous registerFont()/render(); use renderAsync() or transcode before registerFont()'
+    );
+  }
+  return normalizeDecodedFontBytes(decoded) || bytes;
+}
+
+async function transcodeFontBytesAsync(bytes, fontDecoder) {
+  if (!isWoff2Bytes(bytes) || typeof fontDecoder !== 'function') return bytes;
+  const decoded = await fontDecoder(bytes, 'font/woff2');
+  return normalizeDecodedFontBytes(decoded) || bytes;
+}
+
+/**
+ * Synchronous preprocessing of `data:font/woff2` / `data:application/font-woff2` URIs via a sync `fontDecoder`.
+ * @param {string} text
+ * @param {((bytes: Uint8Array, mime: string) => any) | null | undefined} fontDecoder
+ * @returns {string}
+ */
+function preprocessFontsSync(text, fontDecoder) {
+  if (!text || typeof fontDecoder !== 'function') return text;
+  if (!WOFF2_DATA_URI_HAS_RE.test(text)) return text;
+  return text.replace(WOFF2_DATA_URI_RE, (full, mime, b64) => {
+    const decoded = fontDecoder(base64ToBytes(b64), mime.toLowerCase());
+    if (decoded && typeof decoded.then === 'function') {
+      throw new BloodPdfError(
+        'Async fontDecoder returned a Promise inside synchronous render(); use renderAsync() or renderDetailedAsync() instead'
+      );
+    }
+    return normalizeDecodedFontToDataUri(decoded) || full;
+  });
+}
+
+/**
+ * Async preprocessing of `data:font/woff2` / `data:application/font-woff2` URIs via `fontDecoder`.
+ * @param {string} text
+ * @param {((bytes: Uint8Array, mime: string) => any) | null | undefined} fontDecoder
+ * @returns {Promise<string>}
+ */
+async function preprocessFontsAsync(text, fontDecoder) {
+  if (!text || typeof fontDecoder !== 'function') return text;
+  if (!WOFF2_DATA_URI_HAS_RE.test(text)) return text;
+  const matches = [...text.matchAll(WOFF2_DATA_URI_RE)];
+  if (matches.length === 0) return text;
+
+  let out = '';
+  let lastIdx = 0;
+  for (const m of matches) {
+    const full = m[0];
+    const mime = m[1].toLowerCase();
+    const b64 = m[2];
+    const start = m.index ?? 0;
+    out += text.slice(lastIdx, start);
+
+    const replacement = normalizeDecodedFontToDataUri(await fontDecoder(base64ToBytes(b64), mime));
+    out += replacement || full;
+    lastIdx = start + full.length;
+  }
+  out += text.slice(lastIdx);
+  return out;
+}
 
 /** The header or footer template of a render call, or '' when it names none. */
 function templateOption(options, name) {
@@ -525,7 +631,7 @@ export class BloodPdfEngine {
    * @param {WebAssembly.Instance} instance
    * @param {WebAssembly.Module} module
    * @param {number | null} wasmBytesLength
-   * @param {{ maxMemoryBytes?: number | null, imageDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} [config]
+   * @param {{ maxMemoryBytes?: number | null, imageDecoder?: ((bytes: Uint8Array, mime: string) => any) | null, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} [config]
    */
   constructor(instance, module, wasmBytesLength, config = {}) {
     this._instance = instance;
@@ -534,6 +640,7 @@ export class BloodPdfEngine {
     this._wasmBytesLength = wasmBytesLength;
     this._maxMemoryBytes = normalizeMaxMemoryBytes(config.maxMemoryBytes);
     this._imageDecoder = typeof config.imageDecoder === 'function' ? config.imageDecoder : null;
+    this._fontDecoder = typeof config.fontDecoder === 'function' ? config.fontDecoder : null;
     this._disposed = false;
     /** @type {Array<{ family: string, weight: number, style: 'normal' | 'italic', data: Uint8Array }>} */
     this._registeredFonts = [];
@@ -730,17 +837,21 @@ export class BloodPdfEngine {
 
   /**
    * Normalize and validate a font registration descriptor.
-   * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView }} font
+   * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} font
+   * @param {((bytes: Uint8Array, mime: string) => any) | null} [fallbackDecoder]
    * @returns {{ family: string, weight: number, style: 'normal' | 'italic', data: Uint8Array }}
    */
-  _normalizeFontDescriptor(font) {
+  _normalizeFontDescriptor(font, fallbackDecoder = null) {
     if (!font || typeof font.family !== 'string' || font.family.trim().length === 0) {
       throw new TypeError('Font registration requires a non-empty `family` string');
     }
-    const dataBytes = toUint8Array(font.data);
+    let dataBytes = toUint8Array(font.data);
     if (dataBytes.byteLength === 0) {
       throw new BloodPdfError(`Font "${font.family}" has empty TTF data`);
     }
+    const decoder =
+      typeof font.fontDecoder === 'function' ? font.fontDecoder : fallbackDecoder;
+    dataBytes = transcodeFontBytesSync(dataBytes, decoder);
     const weight = normalizeFontWeight(font.weight);
     const italic = resolveFontItalic(font);
     return {
@@ -752,20 +863,24 @@ export class BloodPdfEngine {
   }
 
   /**
-   * Register a custom TrueType font on a specific engine handle.
+   * Register a custom TrueType (`.ttf`) or WOFF 1.0 (`.woff`) font on a specific engine handle.
    * @param {bigint} handle
-   * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView }} font
+   * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} font
+   * @param {((bytes: Uint8Array, mime: string) => any) | null} [fallbackDecoder]
    * @returns {number}
    */
-  _registerFontOnHandle(handle, font) {
+  _registerFontOnHandle(handle, font, fallbackDecoder = null) {
     if (!font || typeof font.family !== 'string' || font.family.trim().length === 0) {
       throw new TypeError('Font registration requires a non-empty `family` string');
     }
     const familyBytes = textEncoder.encode(font.family.trim());
-    const dataBytes = toUint8Array(font.data);
+    let dataBytes = toUint8Array(font.data);
     if (dataBytes.byteLength === 0) {
       throw new BloodPdfError(`Font "${font.family}" has empty TTF data`);
     }
+    const decoder =
+      typeof font.fontDecoder === 'function' ? font.fontDecoder : fallbackDecoder;
+    dataBytes = transcodeFontBytesSync(dataBytes, decoder);
     const weight = normalizeFontWeight(font.weight);
     const italic = resolveFontItalic(font);
 
@@ -842,15 +957,32 @@ export class BloodPdfEngine {
   }
 
   /**
-   * Register a custom TrueType (`.ttf`) font persistently on this engine instance.
+   * Register a custom TrueType (`.ttf`), WOFF 1.0 (`.woff`), or (with `fontDecoder`) WOFF 2.0 font
+   * persistently on this engine instance.
    * Registered fonts are reused across subsequent `render()` calls with zero re-copy overhead.
-   * Accepts `style: 'italic'` or backwards-compatible `italic: true`.
-   * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView }} font
+   * Accepts either `registerFont({ family, weight?, style?, italic?, data, fontDecoder? }, opts?)`
+   * or `registerFont(family, data, opts?)`.
+   * @param {string | { family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} fontOrFamily
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView | { fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} [dataOrOpts]
+   * @param {{ weight?: number | string, style?: string | boolean, italic?: boolean, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} [maybeOpts]
    * @returns {number} Total registered fonts on this engine
    */
-  registerFont(font) {
+  registerFont(fontOrFamily, dataOrOpts, maybeOpts) {
     this._ensureActive();
-    const descriptor = this._normalizeFontDescriptor(font);
+    let fontObj;
+    let optsDecoder = null;
+    if (typeof fontOrFamily === 'string') {
+      const o = maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {};
+      fontObj = { ...o, family: fontOrFamily, data: dataOrOpts };
+      if (typeof o.fontDecoder === 'function') optsDecoder = o.fontDecoder;
+    } else {
+      fontObj = fontOrFamily;
+      if (dataOrOpts && typeof dataOrOpts === 'object' && typeof dataOrOpts.fontDecoder === 'function') {
+        optsDecoder = dataOrOpts.fontDecoder;
+      }
+    }
+    const activeFontDecoder = optsDecoder || this._fontDecoder;
+    const descriptor = this._normalizeFontDescriptor(fontObj, activeFontDecoder);
     try {
       const rc = this._registerFontOnHandle(this._handle, descriptor);
       this._registeredFonts.push(descriptor);
@@ -1040,24 +1172,30 @@ export class BloodPdfEngine {
         ? normalizeMaxMemoryBytes(options.maxMemoryBytes)
         : this._maxMemoryBytes;
     const activeDecoder =
-      typeof options.imageDecoder === 'function' ? options.imageDecoder : this._imageDecoder;
-    const preparedHtml = preprocessHtmlImagesSync(html, activeDecoder);
-    const headerTemplate = preprocessHtmlImagesSync(
-      templateOption(options, 'headerTemplate'),
-      activeDecoder
+      options.imageDecoder !== undefined ? options.imageDecoder : this._imageDecoder;
+    const activeFontDecoder =
+      options.fontDecoder !== undefined ? options.fontDecoder : this._fontDecoder;
+    const preparedHtml = preprocessFontsSync(
+      preprocessHtmlImagesSync(html, activeDecoder),
+      activeFontDecoder
     );
-    const footerTemplate = preprocessHtmlImagesSync(
-      templateOption(options, 'footerTemplate'),
-      activeDecoder
+    const headerTemplate = preprocessFontsSync(
+      preprocessHtmlImagesSync(templateOption(options, 'headerTemplate'), activeDecoder),
+      activeFontDecoder
+    );
+    const footerTemplate = preprocessFontsSync(
+      preprocessHtmlImagesSync(templateOption(options, 'footerTemplate'), activeDecoder),
+      activeFontDecoder
     );
 
     this._checkMemoryLimit(limitBytes);
 
-    const extraCss = Array.isArray(options.css)
+    const rawExtraCss = Array.isArray(options.css)
       ? options.css.join('\n')
       : typeof options.css === 'string'
         ? options.css
         : '';
+    const extraCss = preprocessFontsSync(rawExtraCss, activeFontDecoder);
     const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
     const margin = parseMargin(options.margin);
     const renderFlags =
@@ -1081,7 +1219,7 @@ export class BloodPdfEngine {
 
       if (perCallFonts) {
         for (const f of options.fonts) {
-          this._registerFontOnHandle(handle, f);
+          this._registerFontOnHandle(handle, f, activeFontDecoder);
         }
         for (const img of this._registeredImages) {
           this._registerImageOnHandle(handle, img.name, img.data);
@@ -1211,7 +1349,7 @@ export class BloodPdfEngine {
   }
 
   /**
-   * Async render supporting async `imageDecoder` or browser `createImageBitmap` for AVIF / lossy WebP.
+   * Async render supporting async `imageDecoder` (AVIF / lossy WebP) and async `fontDecoder` (WOFF2).
    * @param {string} html
    * @param {Parameters<BloodPdfEngine['renderDetailed']>[1]} [options]
    * @returns {Promise<{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[] }>}
@@ -1222,14 +1360,50 @@ export class BloodPdfEngine {
       throw new TypeError('html must be a string');
     }
     const activeDecoder =
-      typeof options.imageDecoder === 'function' ? options.imageDecoder : this._imageDecoder;
-    const preparedHtml = await preprocessHtmlImagesAsync(html, activeDecoder);
+      options.imageDecoder !== undefined ? options.imageDecoder : this._imageDecoder;
+    const activeFontDecoder =
+      options.fontDecoder !== undefined ? options.fontDecoder : this._fontDecoder;
+    const preparedHtml = await preprocessFontsAsync(
+      await preprocessHtmlImagesAsync(html, activeDecoder),
+      activeFontDecoder
+    );
     const templates = {};
     for (const name of ['headerTemplate', 'footerTemplate']) {
       const template = templateOption(options, name);
-      if (template) templates[name] = await preprocessHtmlImagesAsync(template, activeDecoder);
+      if (template) {
+        templates[name] = await preprocessFontsAsync(
+          await preprocessHtmlImagesAsync(template, activeDecoder),
+          activeFontDecoder
+        );
+      }
     }
-    return this.renderDetailed(preparedHtml, { ...options, ...templates, imageDecoder: null });
+    let preparedCss = options.css;
+    if (Array.isArray(options.css)) {
+      preparedCss = await preprocessFontsAsync(options.css.join('\n'), activeFontDecoder);
+    } else if (typeof options.css === 'string') {
+      preparedCss = await preprocessFontsAsync(options.css, activeFontDecoder);
+    }
+    let preparedFonts = options.fonts;
+    if (Array.isArray(options.fonts) && options.fonts.length > 0) {
+      preparedFonts = await Promise.all(
+        options.fonts.map(async (f) => {
+          const dec = typeof f.fontDecoder === 'function' ? f.fontDecoder : activeFontDecoder;
+          if (typeof dec !== 'function') return f;
+          const raw = toUint8Array(f.data);
+          if (!isWoff2Bytes(raw)) return f;
+          const transcoded = await transcodeFontBytesAsync(raw, dec);
+          return { ...f, data: transcoded, fontDecoder: null };
+        })
+      );
+    }
+    return this.renderDetailed(preparedHtml, {
+      ...options,
+      css: preparedCss,
+      fonts: preparedFonts,
+      ...templates,
+      imageDecoder: null,
+      fontDecoder: null,
+    });
   }
 
   /**
@@ -1332,6 +1506,7 @@ export async function createEngine(wasmSourceOrOptions, options = {}) {
   return new BloodPdfEngine(instance, module, byteLength, {
     maxMemoryBytes,
     imageDecoder: config.imageDecoder,
+    fontDecoder: config.fontDecoder,
   });
 }
 
@@ -1362,6 +1537,9 @@ export async function renderPdfDetailed(html, options = {}) {
   const customSource = options && options.wasmSource !== undefined;
   const engine = await getDefaultEngine(options?.wasmSource);
   try {
+    if (typeof options?.fontDecoder === 'function' || typeof options?.imageDecoder === 'function') {
+      return await engine.renderDetailedAsync(html, options);
+    }
     return engine.renderDetailed(html, options);
   } finally {
     if (customSource) {

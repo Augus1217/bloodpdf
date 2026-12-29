@@ -92,15 +92,15 @@ document.querySelector('iframe').src = url;
 
 ## API Reference
 
-- **`createEngine(wasmSourceOrOptions?, options?)`**: Loads `bloodpdf.wasm` (`Uint8Array | ArrayBuffer | WebAssembly.Module | URL | Response | string`), verifies `WebAssembly.Module.imports(mod).length === 0`, supports optional `{ maxMemoryBytes, imageDecoder }`, and returns a `BloodPdfEngine`.
-- **`engine.registerFont({ family, weight?, style?, italic?, data })`**: Persistently registers a TrueType (`.ttf`) font on the engine handle.
+- **`createEngine(wasmSourceOrOptions?, options?)`**: Loads `bloodpdf.wasm` (`Uint8Array | ArrayBuffer | WebAssembly.Module | URL | Response | string`), verifies `WebAssembly.Module.imports(mod).length === 0`, supports optional `{ maxMemoryBytes, imageDecoder, fontDecoder }`, and returns a `BloodPdfEngine`.
+- **`engine.registerFont({ family, weight?, style?, italic?, data, fontDecoder? })`** (or **`engine.registerFont(family, data, opts?)`**): Persistently registers a TrueType (`.ttf`), WOFF 1.0 (`.woff`), or (via sync `fontDecoder`) WOFF 2.0 font on the engine handle.
 - **`engine.registerImage(name, data)` / `engine.clearImages()`**: Persistently registers & pre-encodes a PNG/JPEG/BMP/GIF image on the engine handle (reference via `<img src="name">` or `<img src="bloodpdf://name">`) for ~0 ms reuse across invoice/report batches.
 - **`engine.clearFonts()` / `engine.reset()` / `engine.dispose()`**: Manage registered resources and release Wasm memory.
 - **`engine.render(html, options?) -> Uint8Array`**: Synchronous deterministic PDF 1.7 rendering (`options.compress = false` disables Flate compression for maximum raw throughput).
 - **`engine.render(html, { tagged: true })`** includes PDF structure tags for assistive technology. Tagging is off by default and applies only to the current render.
 - **`options.headerTemplate` / `options.footerTemplate`**: HTML printed in the top and bottom margin of every page, with the meaning Puppeteer and Playwright give them. Elements with the class `pageNumber`, `totalPages` or `title` are filled in for each page.
 - **`engine.renderDetailed(html, options?) -> { pdf, pageCount, renderMs, bytes, warnings }`**: Synchronous rendering with telemetry and warnings.
-- **`engine.renderAsync(html, options?)` / `engine.renderDetailedAsync(html, options?)`**: Async rendering with optional `imageDecoder` hook (for AVIF / lossy WebP transcoding without bloating Wasm).
+- **`engine.renderAsync(html, options?)` / `engine.renderDetailedAsync(html, options?)`**: Async rendering with optional `imageDecoder` hook (AVIF / lossy WebP) and `fontDecoder` hook (WOFF 2.0 transcoding via e.g. `wawoff2` without bloating Wasm).
 - **`renderPdf(html, options?) -> Promise<Uint8Array>`**: One-shot async helper using a cached default engine.
 - **`renderPdfDetailed(html, options?) -> Promise<RenderDetailedResult>`**: One-shot async helper with full metrics.
 

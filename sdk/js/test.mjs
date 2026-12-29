@@ -2667,6 +2667,608 @@ async function main() {
     }
   });
 
+  await test('GH #38 & #43: Tailwind escaped CSS selectors, native WOFF 1.0, and WOFF 2.0 fontDecoder hook', async () => {
+    /** Pack a real TrueType (.ttf) buffer into a spec-compliant WOFF 1.0 ("wOFF") binary. */
+    function packTtfToWoff1(ttf) {
+      const view = new DataView(ttf.buffer, ttf.byteOffset, ttf.byteLength);
+      const flavor = view.getUint32(0, false);
+      const numTables = view.getUint16(4, false);
+      const entries = [];
+      let totalSfnt = 12 + numTables * 16;
+      let compressedTables = 0;
+      for (let i = 0; i < numTables; i++) {
+        const off = 12 + i * 16;
+        const tag = view.getUint32(off, false);
+        const checksum = view.getUint32(off + 4, false);
+        const tOff = view.getUint32(off + 8, false);
+        const origLen = view.getUint32(off + 12, false);
+        const raw = ttf.subarray(tOff, tOff + origLen);
+        const z = new Uint8Array(deflateSync(raw));
+        const stored = z.byteLength < raw.byteLength ? (compressedTables++, z) : raw;
+        entries.push({ tag, checksum, origLen, stored });
+        totalSfnt += (origLen + 3) & ~3;
+      }
+      assert.ok(compressedTables > 0, 'Expected at least one zlib-compressed table in WOFF1');
+      let cur = 44 + numTables * 20;
+      for (const e of entries) {
+        e.woffOff = cur;
+        cur += (e.stored.byteLength + 3) & ~3;
+      }
+      const out = new Uint8Array(cur);
+      const ov = new DataView(out.buffer);
+      ov.setUint32(0, 0x774f4646, false); // "wOFF"
+      ov.setUint32(4, flavor, false);
+      ov.setUint32(8, cur, false);
+      ov.setUint16(12, numTables, false);
+      ov.setUint16(14, 0, false);
+      ov.setUint32(16, totalSfnt, false);
+      ov.setUint16(20, 1, false);
+      ov.setUint16(22, 0, false);
+      for (let i = 0; i < numTables; i++) {
+        const e = entries[i];
+        const d = 44 + i * 20;
+        ov.setUint32(d, e.tag, false);
+        ov.setUint32(d + 4, e.woffOff, false);
+        ov.setUint32(d + 8, e.stored.byteLength, false);
+        ov.setUint32(d + 12, e.origLen, false);
+        ov.setUint32(d + 16, e.checksum, false);
+        out.set(e.stored, e.woffOff);
+      }
+      return out;
+    }
+
+    const ttfBytes = loadBundledFont('IBMPlexSans-Regular.ttf');
+    const woff1Bytes = packTtfToWoff1(ttfBytes);
+    const woff1B64 = Buffer.from(woff1Bytes).toString('base64');
+    // Synthetic WOFF2 ("wOF2") payload for testing the SDK fontDecoder hook
+    const woff2Stub = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const woff2B64 = Buffer.from(woff2Stub).toString('base64');
+
+    const engine = await createEngine();
+    try {
+      // #38: Tailwind backslash-escaped selectors rendered via Wasm
+      const r38 = engine.renderDetailed(
+        `<style>
+          .w-1\\/2 { width: 50%; background: #9bf }
+          .p\\:x { background: #fb9 }
+          .t-\\[2rem\\] { font-size: 2rem }
+          .\\32 xl { font-weight: 700 }
+        </style>
+        <div class="w-1/2">half</div>
+        <div class="p:x">orange</div>
+        <div class="t-[2rem]">big</div>
+        <div class="2xl">bold2xl</div>`,
+        { compress: false }
+      );
+      assertValidPdf(r38.pdf, 'gh38');
+      const t38 = latin1.decode(r38.pdf);
+      // #9bf = (153,187,255) = 0.6 0.7333 1 rg ; #fb9 = (255,187,153) = 1 0.7333 0.6 rg
+      assert.ok(t38.includes('0.6 0.733') && t38.includes('rg'), 'gh38 expected #9bf background fill for .w-1\\/2');
+      assert.ok(t38.includes('1 0.733') && t38.includes('rg'), 'gh38 expected #fb9 background fill for .p\\:x');
+      assert.ok(t38.includes('24 Tf'), 'gh38 expected 2rem (24pt) font-size for .t-\\[2rem\\]');
+      assert.ok(t38.includes('(half) Tj') && t38.includes('(orange) Tj') && t38.includes('(big) Tj') && t38.includes('(bold2xl) Tj'));
+
+      // #43A: Real WOFF 1.0 via registerFont()
+      assert.equal(engine.registerFont({ family: 'WoffRegistered', data: woff1Bytes }), 1);
+      const rWoffReg = engine.renderDetailed(
+        `<p style="font-family: 'WoffRegistered'">WOFF1 registered — €₺✓ ğüşiöç</p>`,
+        { compress: false }
+      );
+      assertValidPdf(rWoffReg.pdf, 'gh43 woff1 registerFont');
+      assert.deepEqual(rWoffReg.warnings, []);
+      assert.ok(latin1.decode(rWoffReg.pdf).includes('/Subtype /Type0'), 'gh43 WOFF1 registerFont must embed Type0 font');
+      engine.clearFonts();
+
+      // #43B: Real WOFF 1.0 via @font-face data:font/woff;base64,...
+      const rWoffFace = engine.renderDetailed(
+        `<style>
+          @font-face {
+            font-family: "WoffFace";
+            src: url("data:font/woff;base64,${woff1B64}") format("woff");
+          }
+        </style>
+        <p style="font-family: 'WoffFace'">WOFF1 data URI — €₺✓</p>`,
+        { compress: false }
+      );
+      assertValidPdf(rWoffFace.pdf, 'gh43 woff1 @font-face');
+      assert.deepEqual(rWoffFace.warnings, []);
+      assert.ok(latin1.decode(rWoffFace.pdf).includes('/Subtype /Type0'), 'gh43 WOFF1 @font-face must embed Type0 font');
+
+      // #43C: WOFF2 without fontDecoder produces a helpful warning (no crash, valid PDF)
+      const woff2Html = `<style>
+          @font-face {
+            font-family: "Woff2Hook";
+            src: url("data:font/woff2;base64,${woff2B64}") format("woff2");
+          }
+        </style>
+        <p style="font-family: 'Woff2Hook'">WOFF2 text</p>`;
+      const rNoHook = engine.renderDetailed(woff2Html);
+      assertValidPdf(rNoHook.pdf, 'gh43 woff2 no decoder');
+      assert.ok(
+        rNoHook.warnings.some((w) => w.includes('WOFF2') && w.includes('fontDecoder')),
+        `gh43 expected helpful WOFF2 warning, got: ${JSON.stringify(rNoHook.warnings)}`
+      );
+
+      // #43D: WOFF2 via sync fontDecoder (returns TTF bytes, also test CSS option & WOFF1 return!)
+      let syncCalls = 0;
+      const rSyncTtf = engine.renderDetailed(woff2Html, {
+        compress: false,
+        fontDecoder: (bytes, mime) => {
+          syncCalls++;
+          assert.equal(mime, 'font/woff2');
+          assert.equal(bytes.byteLength, woff2Stub.byteLength);
+          return ttfBytes;
+        },
+      });
+      assert.equal(syncCalls, 1);
+      assertValidPdf(rSyncTtf.pdf, 'gh43 woff2 sync fontDecoder -> TTF');
+      assert.deepEqual(rSyncTtf.warnings, []);
+      assert.ok(latin1.decode(rSyncTtf.pdf).includes('/Subtype /Type0'));
+
+      // Sync fontDecoder returning WOFF1 bytes inside options.css (application/font-woff2)
+      // Also covers Vite/webpack `;charset=utf-8;base64,` parameters and unquoted url(...) + trailing CSS tokens
+      const rSyncCssWoff1 = engine.renderDetailed(`<p style="font-family: 'CssWoff2'">Via CSS</p>`, {
+        css: `@font-face { font-family: "CssWoff2"; src: url(data:application/font-woff2;charset=utf-8;base64,${woff2B64}) format("woff2"); } p { color: #111; }`,
+        compress: false,
+        fontDecoder: (_bytes, mime) => {
+          assert.equal(mime, 'application/font-woff2');
+          return woff1Bytes;
+        },
+      });
+      assertValidPdf(rSyncCssWoff1.pdf, 'gh43 woff2 sync css fontDecoder -> WOFF1');
+      assert.deepEqual(rSyncCssWoff1.warnings, []);
+      assert.ok(latin1.decode(rSyncCssWoff1.pdf).includes('/Subtype /Type0'));
+
+      // Sync renderDetailed rejects an async fontDecoder with a clear BloodPdfError
+      assert.throws(
+        () => engine.renderDetailed(woff2Html, { fontDecoder: async () => ttfBytes }),
+        (err) => err instanceof BloodPdfError && err.message.includes('renderAsync')
+      );
+
+      // #43E: WOFF2 via async fontDecoder in renderDetailedAsync / renderAsync
+      let asyncCalls = 0;
+      const rAsync = await engine.renderDetailedAsync(woff2Html, {
+        compress: false,
+        fontDecoder: async (bytes, mime) => {
+          asyncCalls++;
+          assert.equal(mime, 'font/woff2');
+          assert.equal(bytes[0], 0x77);
+          await Promise.resolve();
+          return ttfBytes;
+        },
+      });
+      assert.equal(asyncCalls, 1);
+      assertValidPdf(rAsync.pdf, 'gh43 woff2 async fontDecoder');
+      assert.deepEqual(rAsync.warnings, []);
+      assert.ok(latin1.decode(rAsync.pdf).includes('/Subtype /Type0'));
+
+      // #43F: registerFont with WOFF2 without decoder records a helpful WOFF2 warning (non-fatal),
+      // while passing a sync fontDecoder (positional or engine-level) embeds the decoded font with 0 warnings.
+      engine.registerFont({ family: 'NoDecWoff2', data: woff2Stub });
+      const rNoDecReg = engine.renderDetailed(`<p style="font-family: 'NoDecWoff2'">No decoder</p>`, {
+        compress: false,
+      });
+      assertValidPdf(rNoDecReg.pdf, 'gh43 registerFont undecoded WOFF2');
+      assert.ok(
+        rNoDecReg.warnings.some((w) => w.includes('WOFF2') && w.includes('fontDecoder')),
+        `Expected WOFF2 fontDecoder warning from registerFont, got: ${JSON.stringify(rNoDecReg.warnings)}`
+      );
+      engine.clearFonts();
+      assert.equal(
+        engine.registerFont('PositionalWoff2', woff2Stub, {
+          fontDecoder: () => ttfBytes,
+        }),
+        1
+      );
+      const rPos = engine.renderDetailed(`<p style="font-family: 'PositionalWoff2'">Positional WOFF2</p>`, {
+        compress: false,
+      });
+      assertValidPdf(rPos.pdf, 'gh43 registerFont positional WOFF2');
+      assert.deepEqual(rPos.warnings, []);
+      assert.ok(latin1.decode(rPos.pdf).includes('/Subtype /Type0'));
+    } finally {
+      engine.dispose();
+    }
+
+    // Engine-level createEngine({ fontDecoder }) works for both registerFont and renderAsync
+    const engineWithDec = await createEngine({
+      fontDecoder: (bytes, mime) => {
+        assert.ok(mime.includes('woff2'));
+        assert.equal(bytes[0], 0x77);
+        return woff1Bytes;
+      },
+    });
+    try {
+      assert.equal(engineWithDec.registerFont({ family: 'EngDecWoff2', data: woff2Stub }), 1);
+      const rEng = engineWithDec.renderDetailed(`<p style="font-family: 'EngDecWoff2'">Engine decoder</p>`, {
+        compress: false,
+      });
+      assertValidPdf(rEng.pdf, 'gh43 engine-level fontDecoder');
+      assert.deepEqual(rEng.warnings, []);
+      assert.ok(latin1.decode(rEng.pdf).includes('/Subtype /Type0'));
+    } finally {
+      engineWithDec.dispose();
+    }
+
+    // #43G: Real-world Arabic (GSUB/GPOS/RTL/Quranic tashkeel/BiDi) + Multilingual (8 scripts, 14 fonts)
+    // WOFF1 & WOFF2 parity + Chromium-OTS malformed WOFF1 hardening (no Wasm trap, no OOM)
+    const packTtfToWoff1WithMeta = (ttf, addMetaPriv = false) => {
+      const base = packTtfToWoff1(ttf);
+      if (!addMetaPriv) return base;
+      const metaXml = Buffer.from('<metadata version="1.0"><uniqueid id="bloodpdf-test"/></metadata>');
+      const metaZ = new Uint8Array(deflateSync(metaXml));
+      const priv = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe]);
+      const metaOff = base.byteLength;
+      const metaPadded = (metaZ.byteLength + 3) & ~3;
+      const privOff = metaOff + metaPadded;
+      const total = privOff + priv.byteLength;
+      const out = new Uint8Array(total);
+      out.set(base, 0);
+      out.set(metaZ, metaOff);
+      out.set(priv, privOff);
+      const ov = new DataView(out.buffer);
+      ov.setUint32(8, total, false);
+      ov.setUint32(24, metaOff, false);
+      ov.setUint32(28, metaZ.byteLength, false);
+      ov.setUint32(32, metaXml.byteLength, false);
+      ov.setUint32(36, privOff, false);
+      ov.setUint32(40, priv.byteLength, false);
+      return out;
+    };
+
+    const arRegTtf = loadBundledFont('NotoSansArabic-Regular.ttf');
+    const arBoldTtf = loadBundledFont('NotoSansArabic-Bold.ttf');
+    const arRegWoff = packTtfToWoff1WithMeta(arRegTtf, true);
+    const arBoldWoff = packTtfToWoff1WithMeta(arBoldTtf, true);
+    const latRegTtf = loadBundledFont('IBMPlexSans-Regular.ttf');
+    const latRegWoff = packTtfToWoff1WithMeta(latRegTtf, true);
+    const arHtml = `<!doctype html><html dir="rtl" lang="ar"><head><style>
+      body { font-family: "NotoAr", "LatFb", sans-serif; font-size: 13pt; line-height: 1.6; }
+      h1 { font-weight: 700; }
+    </style></head><body>
+      <h1>بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ</h1>
+      <p>ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَـٰلَمِينَ — لا لأ لإ لآ — الشَّمْسِ مُحَمَّدٌ</p>
+      <p>فاتورة #2026-AR — مبلغ ١٢٬٥٠٠ ر.س (نص عربي) ﴿وَقُل رَّبِّ زِدْنِي عِلْمًا﴾</p>
+      <p>می‌خواهم العــــربية — Mixed BiDi: Invoice 1234 / السلام عليكم</p>
+    </body></html>`;
+
+    const arEngine = await createEngine();
+    try {
+      arEngine.registerFont({ family: 'NotoAr', weight: 400, data: arRegTtf });
+      arEngine.registerFont({ family: 'NotoAr', weight: 700, data: arBoldTtf });
+      arEngine.registerFont({ family: 'LatFb', weight: 400, data: latRegTtf });
+      const pdfArTtf = arEngine.renderDetailed(arHtml, { pageSize: 'A4' });
+      assertValidPdf(pdfArTtf.pdf, 'arabic ttf baseline');
+      assert.deepEqual(pdfArTtf.warnings, []);
+      const arBaselineHash = sha256(pdfArTtf.pdf);
+
+      // WOFF1 with XML metadata + private block via registerFont must be BYTE-FOR-BYTE identical to TTF!
+      arEngine.clearFonts();
+      arEngine.registerFont({ family: 'NotoAr', weight: 400, data: arRegWoff });
+      arEngine.registerFont({ family: 'NotoAr', weight: 700, data: arBoldWoff });
+      arEngine.registerFont({ family: 'LatFb', weight: 400, data: latRegWoff });
+      const pdfArWoff = arEngine.renderDetailed(arHtml, { pageSize: 'A4' });
+      assertValidPdf(pdfArWoff.pdf, 'arabic woff1 registerFont');
+      assert.deepEqual(pdfArWoff.warnings, []);
+      assert.equal(
+        sha256(pdfArWoff.pdf),
+        arBaselineHash,
+        'Arabic WOFF1 (GSUB/GPOS/RTL/tashkeel) PDF must match TTF byte-for-byte!'
+      );
+
+      // WOFF2 async fontDecoder (returning subarray with non-zero byteOffset!) must ALSO match byte-for-byte!
+      arEngine.clearFonts();
+      const paddedWrap = (bytes) => {
+        const big = new Uint8Array(bytes.byteLength + 16);
+        big.set(bytes, 7);
+        return big.subarray(7, 7 + bytes.byteLength);
+      };
+      const arWoff2Reg = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4]);
+      const arWoff2Bold = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 5, 6, 7, 8]);
+      const latWoff2Reg = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 9, 10, 11, 12]);
+      const pdfArWoff2 = await arEngine.renderDetailedAsync(arHtml, {
+        pageSize: 'A4',
+        fonts: [
+          { family: 'NotoAr', weight: 400, data: arWoff2Reg },
+          { family: 'NotoAr', weight: 700, data: arWoff2Bold },
+          { family: 'LatFb', weight: 400, data: latWoff2Reg },
+        ],
+        fontDecoder: async (bytes) => {
+          await Promise.resolve();
+          if (bytes[8] === 1) return paddedWrap(arRegWoff);
+          if (bytes[8] === 5) return paddedWrap(arBoldTtf);
+          return paddedWrap(latRegWoff);
+        },
+      });
+      assertValidPdf(pdfArWoff2.pdf, 'arabic woff2 async fontDecoder');
+      assert.deepEqual(pdfArWoff2.warnings, []);
+      assert.equal(
+        sha256(pdfArWoff2.pdf),
+        arBaselineHash,
+        'Arabic WOFF2 async fontDecoder PDF must match TTF byte-for-byte!'
+      );
+
+      // World-languages & all 14 bundled production fonts WOFF1 == TTF byte-for-byte parity
+      // Covers 11 writing systems / 16+ languages: Turkish, German, French, Spanish, Polish, Czech,
+      // Icelandic/Nordic, Vietnamese, Greek, Cyrillic (RU/UK), Arabic/Quranic/Persian (RTL),
+      // Hebrew+Niqqud (RTL), Devanagari/Hindi, Thai, CJK (JA/ZH/KO), Georgian, Armenian, Math/Currency.
+      const scriptCases = [
+        [
+          'IBMPlexSans-Regular.ttf',
+          'WorldLatReg',
+          '<p style="font-family:WorldLatReg">Türkçe: ğüşiöçĞÜŞİÖÇ | DE: äöüß | FR: éèêëçœæ | ES: ñ¿¡ | PL: łśćźż | CS: řěšžč | IS: þð | EL: Ελληνικά Αθήνα Ωμέγα | CYR: Привет мир Київ Ёё Її Єє | VI: Tiếng Việt ăâđêôơư | SYM: €£¥₺±×÷≠≤≥∞→</p>',
+        ],
+        [
+          'IBMPlexSans-Bold.ttf',
+          'WorldLatBold',
+          '<p style="font-family:WorldLatBold;font-weight:700">İstanbul Ελληνικά Привет Tiếng Việt Français €₺</p>',
+        ],
+        [
+          'IBMPlexSans-Italic.ttf',
+          'WorldLatItal',
+          '<p style="font-family:WorldLatItal;font-style:italic">İtalik Αθήνα Москва Español ñ Tiếng Việt</p>',
+        ],
+        [
+          'IBMPlexMono-Regular.ttf',
+          'WorldMonoReg',
+          '<p style="font-family:WorldMonoReg">0123456789 ğüşiöç Привет Київ €₺→ []{}</p>',
+        ],
+        [
+          'IBMPlexMono-Bold.ttf',
+          'WorldMonoBold',
+          '<p style="font-family:WorldMonoBold;font-weight:700">0123456789 ğüşiöç Привет Київ €₺→ []{}</p>',
+        ],
+        [
+          'NotoSansArabic-Regular.ttf',
+          'WorldArReg',
+          '<p dir="rtl" style="font-family:WorldArReg,LatFb">بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ — لا لأ لإ لآ — ﴿وَقُل رَّبِّ زِدْنِي عِلْمًا﴾ می‌خواهم</p>',
+        ],
+        [
+          'NotoSansArabic-Bold.ttf',
+          'WorldArBold',
+          '<p dir="rtl" style="font-family:WorldArBold,LatFb;font-weight:700">ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَـٰلَمِينَ — الشَّمْسِ مُحَمَّدٌ</p>',
+        ],
+        [
+          'NotoSansHebrew-Regular.ttf',
+          'WorldHebReg',
+          '<p dir="rtl" style="font-family:WorldHebReg,LatFb">שָׁלוֹם עוֹלָם בְּרֵאשִׁית בָּרָא אֱלֹהִים — (בדיקה) 2026</p>',
+        ],
+        [
+          'NotoSansHebrew-Bold.ttf',
+          'WorldHebBold',
+          '<p dir="rtl" style="font-family:WorldHebBold,LatFb;font-weight:700">שָׁלוֹם עוֹלָם יְרוּשָׁלַיִם — 2026</p>',
+        ],
+        [
+          'NotoSansDevanagari-Regular.ttf',
+          'WorldDev',
+          '<p style="font-family:WorldDev,LatFb">नमस्ते दुनिया — हिन्दी परीक्षण देवनागरी</p>',
+        ],
+        [
+          'NotoSansThai-Regular.ttf',
+          'WorldThai',
+          '<p style="font-family:WorldThai,LatFb">สวัสดีชาวโลก — ทดสอบภาษาไทย กรุงเทพมหานคร</p>',
+        ],
+        [
+          'NotoSansCJK-Subset.ttf',
+          'WorldCjk',
+          '<p style="font-family:WorldCjk,LatFb">日本語 — 中文 — 한국어</p>',
+        ],
+        [
+          'NotoSansGeorgian-Regular.ttf',
+          'WorldGeo',
+          '<p style="font-family:WorldGeo,LatFb">გამარჯობა მსოფლიო საქართველო</p>',
+        ],
+        [
+          'NotoSansArmenian-Regular.ttf',
+          'WorldArm',
+          '<p style="font-family:WorldArm,LatFb">Բարեւ աշխարհ Հայաստան</p>',
+        ],
+      ];
+      for (const [file, fam, htmlSnippet] of scriptCases) {
+        const rawTtf = loadBundledFont(file);
+        const packedWoff = packTtfToWoff1WithMeta(rawTtf, true);
+        const w = file.includes('Bold') ? 700 : 400;
+        const st = file.includes('Italic') ? 'italic' : 'normal';
+        arEngine.clearFonts();
+        arEngine.registerFont({ family: fam, weight: w, style: st, data: rawTtf });
+        arEngine.registerFont({ family: 'LatFb', weight: 400, data: latRegTtf });
+        const rT = arEngine.renderDetailed(htmlSnippet);
+        assert.deepEqual(rT.warnings, [], `${file} TTF warnings`);
+        arEngine.clearFonts();
+        arEngine.registerFont({ family: fam, weight: w, style: st, data: packedWoff });
+        arEngine.registerFont({ family: 'LatFb', weight: 400, data: latRegWoff });
+        const rW = arEngine.renderDetailed(htmlSnippet);
+        assert.deepEqual(rW.warnings, [], `${file} WOFF1 warnings`);
+        assert.equal(sha256(rW.pdf), sha256(rT.pdf), `${file} WOFF1 must match TTF byte-for-byte!`);
+      }
+
+      // Unified all-world-scripts single PDF via @font-face data:font/woff;charset=utf-8;base64,...
+      // AND data:font/woff2;charset=utf-8;base64,... (async fontDecoder) === raw TTF byte-for-byte!
+      const worldFaces = [
+        ['WLat', 'IBMPlexSans-Regular.ttf'],
+        ['WAr', 'NotoSansArabic-Regular.ttf'],
+        ['WHeb', 'NotoSansHebrew-Regular.ttf'],
+        ['WDev', 'NotoSansDevanagari-Regular.ttf'],
+        ['WThai', 'NotoSansThai-Regular.ttf'],
+        ['WCjk', 'NotoSansCJK-Subset.ttf'],
+        ['WGeo', 'NotoSansGeorgian-Regular.ttf'],
+        ['WArm', 'NotoSansArmenian-Regular.ttf'],
+      ];
+      const worldBody = `
+        <p style="font-family:WLat">İstanbul Ελληνικά Привет Київ Tiếng Việt €₺</p>
+        <p dir="rtl" style="font-family:WAr,WLat">بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ</p>
+        <p dir="rtl" style="font-family:WHeb,WLat">שָׁלוֹם עוֹלָם</p>
+        <p style="font-family:WDev,WLat">नमस्ते दुनिया</p>
+        <p style="font-family:WThai,WLat">สวัสดีชาวโลก</p>
+        <p style="font-family:WCjk,WLat">日本語 中文 한국어</p>
+        <p style="font-family:WGeo,WLat">გამარჯობა მსოფლიო</p>
+        <p style="font-family:WArm,WLat">Բարեւ աշխարհ</p>
+      `;
+      const worldTtfCss = worldFaces
+        .map(
+          ([fam, f]) =>
+            `@font-face{font-family:"${fam}";src:url("data:font/ttf;charset=utf-8;base64,${Buffer.from(loadBundledFont(f)).toString('base64')}");}`
+        )
+        .join('\n');
+      const worldWoff1Css = worldFaces
+        .map(
+          ([fam, f]) =>
+            `@font-face{font-family:"${fam}";src:url("data:font/woff;charset=utf-8;base64,${Buffer.from(packTtfToWoff1WithMeta(loadBundledFont(f), true)).toString('base64')}") format("woff");}`
+        )
+        .join('\n');
+      const woff2Map = new Map();
+      const worldWoff2Css = worldFaces
+        .map(([fam, f], idx) => {
+          const stub = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, idx + 1, 0xaa, 0xbb, 0xcc]);
+          // Alternate returning WOFF1 and raw TTF from fontDecoder!
+          const decoded = idx % 2 === 0 ? packTtfToWoff1WithMeta(loadBundledFont(f), true) : loadBundledFont(f);
+          woff2Map.set(idx + 1, decoded);
+          return `@font-face{font-family:"${fam}";src:url("data:font/woff2;charset=utf-8;base64,${Buffer.from(stub).toString('base64')}") format("woff2");}`;
+        })
+        .join('\n');
+
+      arEngine.clearFonts();
+      const rWorldTtf = arEngine.renderDetailed(`<style>${worldTtfCss}</style>${worldBody}`);
+      assertValidPdf(rWorldTtf.pdf, 'world-scripts @font-face TTF');
+      assert.deepEqual(rWorldTtf.warnings, []);
+      const rWorldWoff1 = arEngine.renderDetailed(`<style>${worldWoff1Css}</style>${worldBody}`);
+      assertValidPdf(rWorldWoff1.pdf, 'world-scripts @font-face WOFF1');
+      assert.deepEqual(rWorldWoff1.warnings, []);
+      assert.equal(
+        sha256(rWorldWoff1.pdf),
+        sha256(rWorldTtf.pdf),
+        'Unified all-world-scripts @font-face WOFF1 must match TTF byte-for-byte!'
+      );
+      const rWorldWoff2 = await arEngine.renderDetailedAsync(`<style>${worldWoff2Css}</style>${worldBody}`, {
+        fontDecoder: async (bytes) => {
+          await Promise.resolve();
+          return paddedWrap(woff2Map.get(bytes[8]));
+        },
+      });
+      assertValidPdf(rWorldWoff2.pdf, 'world-scripts @font-face WOFF2');
+      assert.deepEqual(rWorldWoff2.warnings, []);
+      assert.equal(
+        sha256(rWorldWoff2.pdf),
+        sha256(rWorldTtf.pdf),
+        'Unified all-world-scripts @font-face WOFF2 must match TTF byte-for-byte!'
+      );
+
+      // Chromium-OTS malformed WOFF1 inputs in Wasm: must reject cleanly with warning (NO trap, NO OOM!)
+      const badReserved = new Uint8Array(arRegWoff);
+      badReserved[15] = 1;
+      const badTrailing = new Uint8Array(arRegWoff.byteLength + 4);
+      badTrailing.set(arRegWoff, 0);
+      const badSfnt = new Uint8Array(arRegWoff);
+      badSfnt[19] ^= 4;
+      const badAlign = new Uint8Array(arRegWoff);
+      badAlign[51] |= 1;
+      const badDupTag = new Uint8Array(arRegWoff);
+      badDupTag.set(badDupTag.subarray(44, 48), 64);
+      const badTtcf = new Uint8Array(arRegWoff);
+      badTtcf.set([0x74, 0x74, 0x63, 0x66], 4);
+      // Real zlib-bomb inside a WOFF1 table (tiny compressed 64KB zero payload claiming origLength = 64)
+      const bombTable = new Uint8Array(deflateSync(new Uint8Array(65536)));
+      const bombWoff = new Uint8Array(44 + 20 + ((bombTable.byteLength + 3) & ~3));
+      const bv = new DataView(bombWoff.buffer);
+      bv.setUint32(0, 0x774f4646, false);
+      bv.setUint32(4, 0x00010000, false);
+      bv.setUint32(8, bombWoff.byteLength, false);
+      bv.setUint16(12, 1, false);
+      bv.setUint16(14, 0, false);
+      bv.setUint32(16, 12 + 16 + 128, false); // totalSfntSize = 12 + 16 + 128
+      bv.setUint32(44, 0x68656164, false); // 'head'
+      bv.setUint32(48, 64, false); // offset
+      bv.setUint32(52, bombTable.byteLength, false); // compLength (< 128)
+      bv.setUint32(56, 128, false); // origLength = 128 (bomb expands to 65536!)
+      bombWoff.set(bombTable, 64);
+
+      for (const [label, badBytes] of [
+        ['reserved', badReserved],
+        ['trailing', badTrailing],
+        ['totalSfntSize', badSfnt],
+        ['misaligned', badAlign],
+        ['dupTag', badDupTag],
+        ['ttcf', badTtcf],
+        ['zlibBomb', bombWoff],
+      ]) {
+        arEngine.clearFonts();
+        arEngine.registerFont({ family: 'BadWoff', data: badBytes });
+        const rBad = arEngine.renderDetailed('<p style="font-family:BadWoff">Fallback text</p>');
+        assertValidPdf(rBad.pdf, `bad woff1 ${label}`);
+        assert.ok(rBad.warnings.length >= 1, `Expected warning rejecting malformed WOFF1 (${label})`);
+      }
+    } finally {
+      arEngine.dispose();
+    }
+  });
+
+  await test('GH #39-#42 & #52-#55: tbody breaks, abspos inset/centering/td z-order, td flex, nested flex:1, rel inline, wrapped long table', async () => {
+    const engine = await createEngine();
+    try {
+      // #39: break-before: page on <tbody>
+      const r39 = engine.renderDetailed(
+        '<table><tbody><tr><td>RowA</td></tr></tbody><tbody style="break-before:page"><tr><td>RowB</td></tr></tbody></table>',
+        { compress: false }
+      );
+      assertValidPdf(r39.pdf, 'gh39');
+      assert.equal(r39.pageCount, 2, 'gh39 expected 2 pages');
+
+      // #40 & #53: abspos inset: 0 stretching + margin: auto centering
+      const r53 = engine.renderDetailed(
+        '<div style="position:relative;width:200px;height:100px"><div style="position:absolute;inset:0;background:#f00">text</div></div>' +
+          '<div style="position:relative;width:200px;height:100px"><div style="position:absolute;top:0;bottom:0;margin:auto 0;height:20px;width:80px;background:#0f0">mid</div></div>',
+        { compress: false }
+      );
+      assertValidPdf(r53.pdf, 'gh53');
+      const t53 = latin1.decode(r53.pdf);
+      assert.ok(/150(?:\.0+)? 75(?:\.0+)? re/.test(t53), 'gh53 inset:0 box must stretch to 150x75pt');
+
+      // #41: abspos child inside position:relative <td> paints AFTER later <tr>
+      const r41 = engine.renderDetailed(
+        '<table style="width:100%;margin-top:40px">' +
+          '<tr style="background:#9bf"><td>x</td><td style="position:relative;width:300px">' +
+          '<div style="position:absolute;top:-10px;left:0;width:100px;height:40px;background:#fff">BADGE41</div></td></tr>' +
+          '<tr style="background:#fd9"><td>NEXT41</td><td>NEXT41</td></tr></table>',
+        { compress: false }
+      );
+      assertValidPdf(r41.pdf, 'gh41');
+      const t41 = latin1.decode(r41.pdf);
+      assert.ok(t41.indexOf('BADGE41') > t41.lastIndexOf('NEXT41'), 'gh41 abs badge must paint after later row');
+
+      // #42: display: flex on <td> lays children horizontally on one line
+      const r42 = engine.renderDetailed(
+        '<table style="width:100%"><tr><td style="display:flex;align-items:center"><b>Title42</b><div style="margin-left:16px">Beside42</div></td></tr></table>',
+        { compress: false }
+      );
+      assertValidPdf(r42.pdf, 'gh42');
+      const t42 = latin1.decode(r42.pdf);
+      assert.ok(t42.includes('Title42') && t42.includes('Beside42'), 'gh42 flex td content must render');
+
+      // #52: 80-row table inside <figure style="display:table"> splits across 2 pages with all 80 rows
+      const rows80 = Array.from({ length: 80 }, (_, i) => `<tr><td>Row ${i + 1}</td></tr>`).join('');
+      const r52 = engine.renderDetailed(
+        `<h1>Before</h1><figure style="display:table"><table>${rows80}</table></figure><h1>After</h1>`,
+        { compress: false }
+      );
+      assertValidPdf(r52.pdf, 'gh52');
+      assert.equal(r52.pageCount, 2, 'gh52 expected 2 pages matching Chrome');
+      const t52 = latin1.decode(r52.pdf);
+      assert.ok(t52.includes('Row 1') && t52.includes('Row 40') && t52.includes('Row 80') && t52.includes('After'), 'gh52 all 80 rows and After must render');
+
+      // #54 & #55: nested column flex:1 + relative inline offset
+      const r54 = engine.renderDetailed(
+        '<div style="display:flex;flex-direction:column;height:180px"><div style="flex:1;display:flex;flex-direction:column"><div>Top54</div><div style="margin-top:auto">Bot54</div></div></div>' +
+          '<p style="margin-left:60px"><span style="position:relative;left:-25px">X</span>Label55</p>',
+        { compress: false }
+      );
+      assertValidPdf(r54.pdf, 'gh54_55');
+      const t54 = latin1.decode(r54.pdf);
+      assert.ok(t54.includes('Top54') && t54.includes('Bot54') && t54.includes('Label55'), 'gh54/55 content must render');
+    } finally {
+      engine.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 

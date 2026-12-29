@@ -32,6 +32,27 @@ export interface FontInput {
   /** Backwards-compatible boolean alias for `style: 'italic'` (used when `style` is omitted). */
   italic?: boolean;
   data: Uint8Array | ArrayBuffer | ArrayBufferView;
+  /** Optional decoder hook to transcode WOFF 2.0 (`wOF2`) bytes to TTF or WOFF 1.0. */
+  fontDecoder?: FontDecoder;
+}
+
+export type FontDecoderResult =
+  | Uint8Array
+  | ArrayBuffer
+  | ArrayBufferView
+  | null
+  | undefined;
+
+export type FontDecoder = (
+  data: Uint8Array,
+  mimeType: string
+) => FontDecoderResult | Promise<FontDecoderResult>;
+
+export interface RegisterFontOptions {
+  weight?: number | 'normal' | 'regular' | 'bold' | string;
+  style?: 'normal' | 'italic' | 'oblique' | boolean;
+  italic?: boolean;
+  fontDecoder?: FontDecoder;
 }
 
 export interface DecodedRgbaImage {
@@ -59,6 +80,8 @@ export interface EngineOptions {
   maxMemoryBytes?: number;
   /** Optional decoder hook for external formats (e.g. AVIF / lossy WebP) without bloating Wasm. */
   imageDecoder?: ImageDecoder;
+  /** Optional decoder hook to transcode WOFF 2.0 (`wOF2`) fonts to TTF/WOFF1 without bloating Wasm. */
+  fontDecoder?: FontDecoder;
 }
 
 export interface RenderOptions {
@@ -83,6 +106,8 @@ export interface RenderOptions {
   maxMemoryBytes?: number;
   /** Optional per-render decoder hook for AVIF / lossy WebP data URIs. */
   imageDecoder?: ImageDecoder;
+  /** Optional per-render decoder hook for WOFF 2.0 (`data:font/woff2`) data URIs and `options.fonts`. */
+  fontDecoder?: FontDecoder;
 }
 
 export interface TopLevelRenderOptions extends RenderOptions {
@@ -126,7 +151,12 @@ export class BloodPdfEngine {
   readonly wasmBytesLength: number | null;
   readonly memoryBytes: number;
 
-  registerFont(font: FontInput): number;
+  registerFont(font: FontInput, options?: { fontDecoder?: FontDecoder }): number;
+  registerFont(
+    family: string,
+    data: Uint8Array | ArrayBuffer | ArrayBufferView,
+    options?: RegisterFontOptions
+  ): number;
   clearFonts(): void;
   registerImage(name: string, data: Uint8Array | ArrayBuffer | ArrayBufferView): number;
   clearImages(): void;

@@ -1340,7 +1340,151 @@ priv fn font_parse_gpos_marks(b: [u8], rec: TtfTableRecord, num_glyphs: u64) -> 
     (refs, mask)
 }
 
+// Decode WOFF 1.0 ("wOFF") container into a standard 4-byte-aligned TrueType SFNT byte buffer.
+priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
+    if b.len() < 44 {
+        fail PdfError { message: "WOFF data too short" }
+    }
+    let flavor = font_u32_be(b, 4)
+    if flavor == 0x4F54_544Fu32 { // "OTTO"
+        fail PdfError { message: "WOFF CFF/OpenType ('OTTO') fonts are not supported (TrueType outlines required)" }
+    }
+    if flavor == 0x7474_6366u32 { // "ttcf"
+        fail PdfError { message: "WOFF TrueType collections ('ttcf') are not supported" }
+    }
+    if flavor != 0x0001_0000u32 && flavor != 0x7472_7565u32 {
+        fail PdfError { message: "unsupported WOFF flavor (expected TrueType)" }
+    }
+    let woff_len = font_u32_be(b, 8).to_u64()
+    if woff_len != b.len() {
+        fail PdfError { message: "WOFF length does not match file size" }
+    }
+    let num_tables_u16 = font_u16_be(b, 12)
+    let num_tables = num_tables_u16.to_u64()
+    if num_tables == 0 || num_tables > 256 {
+        fail PdfError { message: "invalid WOFF table count" }
+    }
+    if font_u16_be(b, 14) != 0u16 {
+        fail PdfError { message: "invalid WOFF reserved field" }
+    }
+    let dir_end = 44 + num_tables * 20
+    if dir_end > b.len() {
+        fail PdfError { message: "truncated WOFF table directory" }
+    }
+    let max_sfnt: u64 = 67_108_864u64 // 64 MiB cap
+    let reported_sfnt = font_u32_be(b, 16).to_u64()
+    if reported_sfnt > max_sfnt {
+        fail PdfError { message: "WOFF totalSfntSize exceeds 64 MiB limit" }
+    }
+    let meta_off = font_u32_be(b, 24).to_u64()
+    let meta_len = font_u32_be(b, 28).to_u64()
+    let meta_orig = font_u32_be(b, 32).to_u64()
+    if meta_off == 0 {
+        if meta_len != 0 || meta_orig != 0 {
+            fail PdfError { message: "invalid WOFF metadata header" }
+        }
+    } else if meta_off < dir_end || meta_len == 0 || meta_off > b.len() || meta_len > b.len() - meta_off {
+        fail PdfError { message: "WOFF metadata block out of bounds" }
+    }
+    let priv_off = font_u32_be(b, 36).to_u64()
+    let priv_len = font_u32_be(b, 40).to_u64()
+    if priv_off == 0 {
+        if priv_len != 0 {
+            fail PdfError { message: "invalid WOFF private block header" }
+        }
+    } else if priv_off < dir_end || priv_len == 0 || priv_off > b.len() || priv_len > b.len() - priv_off {
+        fail PdfError { message: "WOFF private block out of bounds" }
+    }
+
+    let total_sfnt: u64 = 12 + num_tables * 16
+    let prev_tag: u32 = 0u32
+    for i in 0..num_tables {
+        let eoff = 44 + i * 20
+        let tag = font_u32_be(b, eoff)
+        if i > 0 && tag <= prev_tag {
+            fail PdfError { message: "WOFF table directory tags must be unique and sorted" }
+        }
+        prev_tag = tag
+        let off = font_u32_be(b, eoff + 4).to_u64()
+        let comp_len = font_u32_be(b, eoff + 8).to_u64()
+        let orig_len = font_u32_be(b, eoff + 12).to_u64()
+        if comp_len > orig_len {
+            fail PdfError { message: "invalid WOFF table: compLength exceeds origLength" }
+        }
+        if off < dir_end || (off & 3u64) != 0 || off > b.len() || comp_len > b.len() - off {
+            fail PdfError { message: "WOFF table offset/length invalid" }
+        }
+        let padded = (orig_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        if padded > max_sfnt || total_sfnt + padded > max_sfnt {
+            fail PdfError { message: "WOFF decompressed SFNT exceeds 64 MiB limit" }
+        }
+        total_sfnt += padded
+    }
+    if reported_sfnt != total_sfnt {
+        fail PdfError { message: "WOFF totalSfntSize mismatch" }
+    }
+
+    let max_p2: u16 = 1u16
+    let entry_sel: u16 = 0u16
+    while (max_p2 << 1) <= num_tables_u16 {
+        max_p2 = max_p2 << 1
+        entry_sel += 1u16
+    }
+    let search_range: u16 = max_p2 * 16u16
+    let range_shift: u16 = num_tables_u16 * 16u16 - search_range
+
+    let out = std.bytes.Bytes.with_capacity(total_sfnt)
+    out.push_u32_be(flavor)
+    out.push_u16_be(num_tables_u16)
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_sel)
+    out.push_u16_be(range_shift)
+
+    let cur_off: u64 = 12 + num_tables * 16
+    for i in 0..num_tables {
+        let eoff = 44 + i * 20
+        let tag = font_u32_be(b, eoff)
+        let orig_len = font_u32_be(b, eoff + 12)
+        let orig_csum = font_u32_be(b, eoff + 16)
+        out.push_u32_be(tag)
+        out.push_u32_be(orig_csum)
+        out.push_u32_be(cur_off.to_u32())
+        out.push_u32_be(orig_len)
+        cur_off += (orig_len.to_u64() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+
+    for i in 0..num_tables {
+        let eoff = 44 + i * 20
+        let off = font_u32_be(b, eoff + 4).to_u64()
+        let comp_len = font_u32_be(b, eoff + 8).to_u64()
+        let orig_len = font_u32_be(b, eoff + 12).to_u64()
+        let slice = b[off..off + comp_len]
+        if comp_len < orig_len {
+            let decomp = zlib_decompress_bounded(slice, orig_len)?
+            if decomp.len() != orig_len {
+                fail PdfError { message: "WOFF table decompressed size mismatch" }
+            }
+            out.push_bytes(decomp.view_of())
+        } else {
+            out.push_bytes(slice)
+        }
+        while (out.len() & 3u64) != 0 {
+            out.push_byte(0u8)
+        }
+    }
+
+    out.into_vec()
+}
+
 pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfError } {
+    if bytes.len() >= 4 {
+        let magic = font_u32_be(bytes.view_of(), 0)
+        if magic == 0x774F_4646u32 { // "wOFF"
+            bytes = decode_woff1_to_sfnt(bytes.view_of())?
+        } else if magic == 0x774F_4632u32 { // "wOF2"
+            fail PdfError { message: "WOFF2 font requires TTF/WOFF bytes (or a JS SDK fontDecoder hook)" }
+        }
+    }
     let b = bytes.view_of()
     if b.len() < 12 {
         fail PdfError { message: "TTF data too short" }
