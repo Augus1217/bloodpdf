@@ -65,4 +65,6 @@ Log `engine.IsPrecompiled` after construction to check which path ran. It is tru
 
 Engines using the embedded renderer share the compiled module. Each engine has its own store, memory and registrations. For parallel throughput, use one long-lived engine per worker. Custom Wasm constructors continue to use independent runtimes.
 
+The engine reuses its Wasm instance for ordinary renders. After a successful render it releases the store if guest memory exceeds the larger of 16 MiB and the size just before the instance's first render plus 10 MiB. Peak memory during rendering can exceed this threshold. A Wasm trap also releases the store and fails the current call. The next render or registration creates a fresh instance from the compiled module and restores registered fonts and images from private snapshots. Warm renders skip this step.
+
 For server workloads, run `./scripts/build.sh --speed --wasm-only` from the repository root before `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true`. This compiles the Wasm at optimization level 3 and uses Binaryen at the same level when available. It produces larger artifacts than the download-oriented `--release` build and leaves the JS and web copies unchanged.

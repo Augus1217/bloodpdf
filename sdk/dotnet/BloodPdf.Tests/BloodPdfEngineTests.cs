@@ -356,6 +356,30 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void LargeRenderPreservesPrivateFontAndImageSnapshots()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html = "<p style='font-family:Sample'>A café</p><img src='icon'>";
+        var font = File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf"));
+        var image = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAGQAAADICAAAAAA7VxsdAAAASklEQVR42u3NMQ0AAAgDsPnXg0As7OIgrYFmDkQikUgkEolEIpFIJBKJRCKRSCQSiUQikUgkEolEIpFIJJIHCQAAAAAAAAAAAFBZvz541kR8CpwAAAAASUVORK5CYII=");
+        engine.RegisterFont("Sample", font);
+        engine.RegisterImage("icon", image);
+        var expected = engine.Render(html);
+        Assert.Contains("/Subtype /Type0", Encoding.Latin1.GetString(expected));
+        Assert.Contains("/Subtype /Image", Encoding.Latin1.GetString(expected));
+        Array.Clear(font);
+        Array.Clear(image);
+
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 50_000));
+        AssertValidPdf17(engine.Render(large));
+        Assert.Equal(expected, engine.Render(html));
+
+        Assert.Throws<BloodPdfException>(() => engine.RegisterImage("icon", new byte[] { 0 }));
+        Assert.Equal(expected, engine.Render(html));
+    }
+
+    [Fact]
     public void CustomModuleRemainsIndependentOfEmbeddedCode()
     {
         using var embedded = new BloodPdfEngine();
