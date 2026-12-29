@@ -132,6 +132,7 @@ priv struct FloatExclusion {
 priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
+    print_reflow: bool = false
     dom: DomTree
     styled: StyledTree
     edges: EdgePool
@@ -1141,6 +1142,9 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
         heading_level_for_tag(tag)
     } else {
         0u8
+    }
+    if !state.styled.pool.styles[b.style_id.to_u64()].anchor_name.is_empty() {
+        let _ = box_extra_ensure(mut b, mut state.extras)
     }
     if z == 0 && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 {
         return
@@ -3539,7 +3543,15 @@ priv fn layout_inline_atoms_with_floats(
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
             let is_break_all = a.props.word_break_all || bs_word_break_all
-            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
+            // A narrow column can overflow into its neighbour without ever
+            // reaching the page edge, even at maximum print expansion.
+            // For full-width pre-wrap, prefer shrinking first. On reflow a
+            // word glued across styled spans may still overrun the page.
+            let pre_wrap = a.props.white_space == WhiteSpace.PreWrap
+                && (from_rem || line_limit * 1.5 < state.initial_cb.w
+                    || item_w > state.viewport_w * 1.5
+                    || (state.print_reflow && (cur_w > 0.0 || item_w > state.initial_cb.w)))
+            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap || pre_wrap
 
             if can_wrap_here && cur_w + item_w > line_limit + 0.01 {
                 if cur_len > line_start
@@ -4683,7 +4695,7 @@ priv fn layout_atomic_inline(
 priv fn collect_position_anchors(
     pool: StylePool,
     boxes: [LayoutBox],
-    mut anchors: Vec<(str, Rect)>,
+    mut anchors: Vec<(str, Rect, u32)>,
     depth: u32,
 ) -> () {
     if depth >= MAX_LAYOUT_DEPTH { return }
@@ -4691,7 +4703,7 @@ priv fn collect_position_anchors(
         let b = boxes[i]
         let name = pool.styles[b.style_id.to_u64()].anchor_name
         if !name.is_empty() && b.kind != BoxKind.TextLine {
-            anchors.push((name.clone(), b.rect))
+            anchors.push((name.clone(), b.rect, b.extra_id))
         }
         collect_position_anchors(pool, b.children.view_of(), mut anchors, depth + 1u32)
     }
@@ -4704,8 +4716,10 @@ priv fn resolve_position_expressions(
     sid: u32,
     cb: Rect,
     siblings: [LayoutBox],
-) -> u32 {
-    if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return sid }
+) -> (u32, Option<(u32, f64)>) {
+    if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return (sid, .None) }
+    let top_anchor: Option<(u32, f64)> = .None
+    let bottom_anchor: Option<(u32, f64)> = .None
     let used = state.styled.pool.get(sid)
     let exprs = std.mem.take(mut used.position_exprs)
     for expr in move exprs {
@@ -4724,24 +4738,26 @@ priv fn resolve_position_expressions(
             percent_base: .Some(base)
         }
         if prop != "height" && prop != "width" {
-            let anchors: Vec<(str, Rect)> = []
+            let anchors: Vec<(str, Rect, u32)> = []
             collect_position_anchors(state.styled.pool, siblings, mut anchors, 0u32)
             p.anchor_ctx = .Some(AnchorContext { cb, property: prop.clone(), anchors: move anchors })
         }
         let length = if css_calc_parse_expr(mut p) is .Some(v) && p.pos == p.src.len() {
             Length.pt(v.pt)
         } else {
+            p.resolved_anchor = .None
             layout_warn_once(mut state, "could not resolve positioned CSS expression for $prop, using auto")
             Length.auto()
         }
         if prop == "left" { used.left = length }
         else if prop == "right" { used.right = length }
-        else if prop == "top" { used.top = length }
-        else if prop == "bottom" { used.bottom = length }
+        else if prop == "top" { used.top = length; top_anchor = p.resolved_anchor }
+        else if prop == "bottom" { used.bottom = length; bottom_anchor = p.resolved_anchor }
         else if prop == "height" { used.height = length }
         else if prop == "width" { used.width = length }
     }
-    state.styled.pool.intern(move used)
+    let anchor = if used.top.is_auto() { bottom_anchor } else { top_anchor }
+    (state.styled.pool.intern(move used), anchor)
 }
 
 priv fn position_absolute_box(
@@ -4756,7 +4772,7 @@ priv fn position_absolute_box(
         return empty_box_sid(BoxKind.Block, 0u32)
     }
     let original_sid = state.styled.node_style_id(node_id)
-    let sid = resolve_position_expressions(mut state, original_sid, cb_rect, siblings)
+    let (sid, anchor) = resolve_position_expressions(mut state, original_sid, cb_rect, siblings)
     state.styled.node_style[node_id.to_u64()] = sid
     let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, cb_rect.w)
@@ -4810,6 +4826,10 @@ priv fn position_absolute_box(
         cb_rect.y + margin.top
     }
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
+    if anchor is .Some((id, y)) && id != BOX_EXTRA_NONE {
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].position_anchor = .Some((id, target_y - y))
+    }
     b
 }
 
@@ -11211,20 +11231,26 @@ priv fn new_layout_state(
 
 // Only visible overflow propagates up to the page. Coordinates in the
 // layout tree are already relative to the root, before its outer margin.
-priv fn print_overflow_right(b: LayoutBox, pool: StylePool, depth: u32) -> f64 {
-    let style = pool.styles[b.style_id.to_u64()]
+priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32) -> f64 {
+    let style = state.styled.pool.styles[b.style_id.to_u64()]
     if !style.page_name.is_empty() || style.position == Position.Fixed {
         return 0.0
     }
     // Row and section rectangles store the grid width at the first cell's
     // offset. Counting both would include leading border-spacing twice.
     let right = match b.kind {
+        // A line's border box spans the available band, but an
+        // unbreakable word can extend past its edge.
+        BoxKind.TextLine => {
+            let line = box_content_rect(b, state.edges, state.extras.view_of())
+            line.x + line.w
+        }
         BoxKind.TableRow | BoxKind.TableHeaderGroup | BoxKind.TableBodyGroup | BoxKind.TableFooterGroup => 0.0
         _ => b.rect.x + b.rect.w
     }
     if depth < MAX_LAYOUT_DEPTH && style.overflow == Overflow.Visible {
         for child in b.children {
-            right = std.f64.max(right, print_overflow_right(child, pool, depth + 1u32))
+            right = std.f64.max(right, print_overflow_right(child, state, depth + 1u32))
         }
     }
     right
@@ -11295,12 +11321,13 @@ priv fn layout_document_impl(
     // Blink expands the layout viewport once for horizontal print overflow,
     // then scales the contents back into the original paper margins.
     if page_area is .Some((w, h)) {
-        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state.styled.pool, 0u32)
+        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
         if right > content_w + 0.001 && content_w > 0.0 {
             // Headless Chromium limits the expansion to 150%.
             let scale = std.f64.max(1.0 / 1.5, content_w / right)
             let next = new_layout_state(move state.dom, move state.styled, move state.ext_images, viewport_w, viewport_h)
             next.initial_cb = fixed_page_area(w / scale, h / scale)
+            next.print_reflow = true
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
             next.lazy_tables_enabled = enable_lazy_tables
@@ -11313,7 +11340,7 @@ priv fn layout_document_impl(
             )
             let idx = box_extra_ensure(mut root_box, mut state.extras)
             state.extras[idx].print_scale = scale
-            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state.styled.pool, 0u32)
+            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
             if new_right > blink_ceil_px_pt(w / scale) + 0.001 {
                 state.warnings.push("Content still overflows the printable area after shrink-to-fit")
             }
