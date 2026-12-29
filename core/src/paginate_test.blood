@@ -2751,3 +2751,119 @@ test "pre-wrap can split a word across styled spans after print shrink reaches i
     }
     assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
 }
+
+test "gh61 table row solid and gradient backgrounds clip to each cell border-radius" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 300pt 300pt; margin: 0 } body { margin: 0 }</style>
+    <table style="width: 100%; border-collapse: collapse">
+      <tr style="background: #3366cc">
+        <td style="padding: 10px; border-radius: 12px 0 0 12px">left</td>
+        <td style="padding: 10px; border-radius: 0 12px 12px 0">right</td>
+      </tr>
+    </table>
+    <table style="width: 100%; border-collapse: separate; border-spacing: 6px">
+      <tr style="background: linear-gradient(90deg, #ff0000, #0000ff)">
+        <td style="padding: 10px; border-radius: 12px">a</td>
+        <td style="padding: 10px; border-radius: 12px">b</td>
+      </tr>
+    </table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let blue_fills: u32 = 0
+    let left_rounded = false
+    let right_rounded = false
+    let grad_clips: u32 = 0
+    let grad_fills: u32 = 0
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { radii, color, .. } => {
+                if color == Color.rgb(0x33u8, 0x66u8, 0xCCu8) {
+                    blue_fills += 1u32
+                    if radii.tl > 8.0 && radii.bl > 8.0 && radii.tr == 0.0 && radii.br == 0.0 {
+                        left_rounded = true
+                    }
+                    if radii.tr > 8.0 && radii.br > 8.0 && radii.tl == 0.0 && radii.bl == 0.0 {
+                        right_rounded = true
+                    }
+                }
+            }
+            DrawCommand.ClipRect { radii, .. } => {
+                if radii.tl > 8.0 && radii.tr > 8.0 && radii.bl > 8.0 && radii.br > 8.0 {
+                    grad_clips += 1u32
+                }
+            }
+            DrawCommand.FillLinearGradient { rect, .. } => {
+                // Row-wide gradient coordinate space (~288pt+, not individual cell ~140pt)
+                if rect.w > 250.0 {
+                    grad_fills += 1u32
+                }
+            }
+            _ => {}
+        }
+    }
+    assert blue_fills == 2u32 && left_rounded && right_rounded
+    assert grad_clips == 2u32 && grad_fills == 2u32
+}
+
+test "gh63 collapsed border-top on tr closes the bottom of the last row before a page split" {
+    let html = std.bytes.Bytes.new()
+    html.push_str("<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/12pt sans-serif }</style>")
+    html.push_str("<table style=\"width: 100%; border-collapse: collapse\">")
+    for i in 0..12u64 {
+        if i > 0u64 {
+            html.push_str("<tr style=\"border-top: 1px solid #000\"><td style=\"padding: 8px\">row ")
+        } else {
+            html.push_str("<tr><td style=\"padding: 8px\">row ")
+        }
+        html.push_str(std.text.show(i + 1u64))
+        html.push_str("</td></tr>")
+    }
+    html.push_str("</table>")
+    let out = pt_run_paginate(html.into_str()?, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    // Page 0 must have a horizontal line BELOW its last row's text baseline!
+    let max_text_y = 0.0
+    let max_line_y = 0.0
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.DrawText { run } => {
+                if run.y > max_text_y { max_text_y = run.y }
+            }
+            DrawCommand.DrawLine { x1, y1, x2, y2, .. } => {
+                if std.f64.abs(y1 - y2) < 0.01 && std.f64.abs(x2 - x1) > 100.0 && y1 > max_line_y {
+                    max_line_y = y1
+                }
+            }
+            DrawCommand.FillRect { rect, .. } => {
+                if rect.w > 100.0 && rect.h > 0.0 && rect.h <= 2.0 && rect.y > max_line_y {
+                    max_line_y = rect.y
+                }
+            }
+            _ => {}
+        }
+    }
+    assert max_text_y > 0.0
+    assert max_line_y > max_text_y
+    // Page 1 must also keep its top horizontal border above its first row's text!
+    let min_text_y = 1.0e9
+    let min_line_y = 1.0e9
+    for cmd in out.pages[1].commands {
+        match cmd {
+            DrawCommand.DrawText { run } => {
+                if run.y < min_text_y { min_text_y = run.y }
+            }
+            DrawCommand.DrawLine { x1, y1, x2, y2, .. } => {
+                if std.f64.abs(y1 - y2) < 0.01 && std.f64.abs(x2 - x1) > 100.0 && y1 < min_line_y {
+                    min_line_y = y1
+                }
+            }
+            DrawCommand.FillRect { rect, .. } => {
+                if rect.w > 100.0 && rect.h > 0.0 && rect.h <= 2.0 && rect.y < min_line_y {
+                    min_line_y = rect.y
+                }
+            }
+            _ => {}
+        }
+    }
+    assert min_line_y < min_text_y
+}

@@ -1687,8 +1687,17 @@ priv fn measure_node_intrinsic_impl(
     // Inline <svg>
     if is_svg_tag(tag, node.is_svg) {
         let sz = svg_intrinsic_size(state.dom, node_id)
-        let w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
-        let outer = w + h_chrome + h_margin
+        let ar = if s.aspect_ratio > 0.001 {
+            s.aspect_ratio
+        } else if sz.aspect_ratio > 0.001 {
+            sz.aspect_ratio
+        } else {
+            1.0
+        }
+        let nat_w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
+        let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
+        let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, .None, .None, pad, border)
+        let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
 
@@ -1720,10 +1729,23 @@ priv fn measure_node_intrinsic_impl(
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
 
-    // Replaced <img>
+    // Replaced <img> (GH #62: transfer natural aspect ratio through height / max-height / min-height)
     if tag == "img" {
-        let w = if parse_attr_length_pt(state.dom, node_id, "width") is .Some(aw) { aw } else { 80.0 }
-        let outer = w + h_chrome + h_margin
+        let src = state.dom.node_get_attr(node_id, "src") ?? ""
+        let (nat_w, nat_h, svg_ar_opt) = peek_img_natural_size_pt(state, src)
+        let ar = if s.aspect_ratio > 0.001 {
+            s.aspect_ratio
+        } else if svg_ar_opt is .Some(sar) {
+            sar
+        } else if nat_h > 0.001 {
+            nat_w / nat_h
+        } else {
+            1.0
+        }
+        let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
+        let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
+        let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, attr_w, attr_h, pad, border)
+        let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
 
@@ -1951,6 +1973,118 @@ priv fn measure_node_intrinsic_impl(
         min_w: best_min + h_chrome + h_margin
         max_w: best_max + h_chrome + h_margin
     }
+}
+
+// CSS Sizing 3 / CSS 2.1 §10.4: intrinsic content width of a replaced element
+// transferring definite Pt height / min-height / max-height constraints through its aspect ratio.
+// Percentage constraints behave as auto/none during intrinsic sizing.
+priv fn intrinsic_replaced_width(
+    s: ComputedStyle,
+    nat_w: f64,
+    nat_h: f64,
+    ar: f64,
+    attr_w: Option<f64>,
+    attr_h: Option<f64>,
+    pad: EdgeValues,
+    border: EdgeValues,
+) -> f64 {
+    let eff_w: Option<f64> = if s.width.kind == LengthKind.Pt {
+        .Some(to_content_w(s, s.width.value, pad, border))
+    } else {
+        attr_w
+    }
+    let eff_h: Option<f64> = if s.height.kind == LengthKind.Pt {
+        .Some(to_content_h(s, s.height.value, pad, border))
+    } else {
+        attr_h
+    }
+    let min_w = if s.min_width.kind == LengthKind.Pt { to_content_w(s, s.min_width.value, pad, border) } else { 0.0 }
+    let max_w = if s.max_width.kind == LengthKind.Pt {
+        std.f64.max(min_w, to_content_w(s, s.max_width.value, pad, border))
+    } else {
+        1.0e9
+    }
+    let min_h = if s.min_height.kind == LengthKind.Pt { to_content_h(s, s.min_height.value, pad, border) } else { 0.0 }
+    let max_h = if s.max_height.kind == LengthKind.Pt {
+        std.f64.max(min_h, to_content_h(s, s.max_height.value, pad, border))
+    } else {
+        1.0e9
+    }
+    if eff_w is .Some(w) {
+        return std.f64.max(0.0, std.f64.clamp(w, min_w, max_w))
+    }
+    if eff_h is .Some(h) {
+        let ch = std.f64.clamp(h, min_h, max_h)
+        let cw = if ar > 0.001 { ch * ar } else { nat_w }
+        return std.f64.max(0.0, std.f64.clamp(cw, min_w, max_w))
+    }
+    let cw = nat_w
+    let ch = nat_h
+    let w_gt = cw > max_w
+    let w_lt = cw < min_w
+    let h_gt = ch > max_h
+    let h_lt = ch < min_h
+    if ar > 0.001 {
+        if w_gt && h_gt {
+            if (max_w / std.f64.max(0.001, cw)) <= (max_h / std.f64.max(0.001, ch)) {
+                cw = max_w
+            } else {
+                cw = std.f64.max(min_w, max_h * ar)
+            }
+        } else if w_lt && h_lt {
+            if (min_w / std.f64.max(0.001, cw)) <= (min_h / std.f64.max(0.001, ch)) {
+                cw = std.f64.min(max_w, min_h * ar)
+            } else {
+                cw = min_w
+            }
+        } else if w_gt && h_lt {
+            cw = max_w
+        } else if w_lt && h_gt {
+            cw = min_w
+        } else if w_gt {
+            cw = max_w
+        } else if w_lt {
+            cw = min_w
+        } else if h_gt {
+            cw = std.f64.max(min_w, max_h * ar)
+        } else if h_lt {
+            cw = std.f64.min(max_w, min_h * ar)
+        }
+    } else {
+        cw = std.f64.clamp(cw, min_w, max_w)
+    }
+    std.f64.max(0.0, cw)
+}
+
+priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> (f64, f64, Option<f64>) {
+    if !src.is_empty() {
+        if state.image_cache.get_view(src) is .Some(cached_id) {
+            let idx = cached_id.to_owned().to_u64()
+            if idx > 0u64 && idx - 1u64 < state.images.len() {
+                let img = state.images[idx - 1u64]
+                return (img.width.to_f64() * 0.75, img.height.to_f64() * 0.75, .None)
+            }
+        }
+        if state.ext_images.peek_src_size(src) is .Some(payload) {
+            match move payload {
+                DataUriPayload.Image { image } => {
+                    return (image.width.to_f64() * 0.75, image.height.to_f64() * 0.75, .None)
+                }
+                DataUriPayload.Svg { source } => {
+                    let (sdom, srid_opt) = svg_parse_mini_dom(source)
+                    if srid_opt is .Some(srid) {
+                        let sz = svg_intrinsic_size(sdom, srid)
+                        let nw = if sz.width > 0.0 { sz.width } else { 100.0 }
+                        let nh = if sz.height > 0.0 { sz.height } else { 100.0 }
+                        let ar_opt: Option<f64> = if sz.aspect_ratio > 0.001 { .Some(sz.aspect_ratio) } else { .None }
+                        return (nw, nh, ar_opt)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (100.0, 100.0, .None)
 }
 
 // ============================================================================
