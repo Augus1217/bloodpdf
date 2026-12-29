@@ -2202,4 +2202,107 @@ test "issue 43 woff1 decoder register_ttf_owned @font-face and woff2 error" {
         ""
     } catch { PdfError { message } => message }
     assert !trunc_err.is_empty()
+
+    // 6. Chromium OTS edge cases: metadata + private blocks accepted; bad reserved/trailing/totalSfnt/align/tags/ttcf/zlib-bomb rejected
+    // 6a. Valid WOFF1 with XML metadata block and private data block
+    let meta_xml_src = std.bytes.of_str("<metadata version=\"1.0\"/>")
+    let meta_xml = zlib_compress(meta_xml_src.view_of())
+    let priv_data: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let woff_meta = woff_bytes.clone()
+    let meta_off = woff_meta.len().to_u32()
+    let meta_len = meta_xml.len().to_u32()
+    for b in meta_xml { woff_meta.push(b) }
+    while (woff_meta.len() & 3u64) != 0 { woff_meta.push(0u8) }
+    let priv_off = woff_meta.len().to_u32()
+    for b in priv_data { woff_meta.push(b) }
+    let new_len = woff_meta.len().to_u32()
+    woff_meta[8] = ((new_len >> 24) & 0xFFu32).to_u8()
+    woff_meta[9] = ((new_len >> 16) & 0xFFu32).to_u8()
+    woff_meta[10] = ((new_len >> 8) & 0xFFu32).to_u8()
+    woff_meta[11] = (new_len & 0xFFu32).to_u8()
+    woff_meta[24] = ((meta_off >> 24) & 0xFFu32).to_u8()
+    woff_meta[25] = ((meta_off >> 16) & 0xFFu32).to_u8()
+    woff_meta[26] = ((meta_off >> 8) & 0xFFu32).to_u8()
+    woff_meta[27] = (meta_off & 0xFFu32).to_u8()
+    woff_meta[28] = ((meta_len >> 24) & 0xFFu32).to_u8()
+    woff_meta[29] = ((meta_len >> 16) & 0xFFu32).to_u8()
+    woff_meta[30] = ((meta_len >> 8) & 0xFFu32).to_u8()
+    woff_meta[31] = (meta_len & 0xFFu32).to_u8()
+    woff_meta[35] = 25u8 // metaOrigLength = 25
+    woff_meta[36] = ((priv_off >> 24) & 0xFFu32).to_u8()
+    woff_meta[37] = ((priv_off >> 16) & 0xFFu32).to_u8()
+    woff_meta[38] = ((priv_off >> 8) & 0xFFu32).to_u8()
+    woff_meta[39] = (priv_off & 0xFFu32).to_u8()
+    woff_meta[43] = 4u8 // privLength = 4
+    let ok_meta = try {
+        let _ = parse_truetype_owned(move woff_meta)?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok_meta
+
+    // 6b. Non-zero reserved field rejected
+    let woff_res = woff_bytes.clone()
+    woff_res[15] = 1u8
+    let res_err = try { let _ = parse_truetype_owned(move woff_res)?; "" } catch { PdfError { message } => message }
+    assert res_err.contains("reserved")
+
+    // 6c. Trailing junk (woff_len != file size) rejected
+    let woff_junk = woff_bytes.clone()
+    woff_junk.push(0u8)
+    let junk_err = try { let _ = parse_truetype_owned(move woff_junk)?; "" } catch { PdfError { message } => message }
+    assert junk_err.contains("length")
+
+    // 6d. totalSfntSize mismatch rejected
+    let woff_sfnt = woff_bytes.clone()
+    woff_sfnt[19] = woff_sfnt[19] ^ 4u8
+    let sfnt_err = try { let _ = parse_truetype_owned(move woff_sfnt)?; "" } catch { PdfError { message } => message }
+    assert sfnt_err.contains("totalSfntSize")
+
+    // 6e. Misaligned table offset (off % 4 != 0) rejected
+    let woff_align = woff_bytes.clone()
+    woff_align[51] = woff_align[51] | 1u8
+    let align_err = try { let _ = parse_truetype_owned(move woff_align)?; "" } catch { PdfError { message } => message }
+    assert align_err.contains("offset")
+
+    // 6f. Duplicate/unsorted table tags rejected
+    let woff_dup = woff_bytes.clone()
+    woff_dup[64] = woff_dup[44]; woff_dup[65] = woff_dup[45]
+    woff_dup[66] = woff_dup[46]; woff_dup[67] = woff_dup[47]
+    let dup_err = try { let _ = parse_truetype_owned(move woff_dup)?; "" } catch { PdfError { message } => message }
+    assert dup_err.contains("unique")
+
+    // 6g. TrueType collection ('ttcf') flavor rejected clearly
+    let woff_ttcf = woff_bytes.clone()
+    woff_ttcf[4] = 0x74u8; woff_ttcf[5] = 0x74u8; woff_ttcf[6] = 0x63u8; woff_ttcf[7] = 0x66u8
+    let ttcf_err = try { let _ = parse_truetype_owned(move woff_ttcf)?; "" } catch { PdfError { message } => message }
+    assert ttcf_err.contains("ttcf")
+
+    // 6h. Zlib bomb: compressed table expanding past origLength aborts early at origLength without OOM
+    let bomb_raw = Vec.filled<u8>(65536, 0x41u8)
+    let bomb_z = zlib_compress(bomb_raw.view_of())
+    assert bomb_z.len() < 1024
+    let bomb_err = try { let _ = zlib_decompress_bounded(bomb_z.view_of(), 128)?; "" } catch { PdfError { message } => message }
+    assert bomb_err.contains("exceeds maximum size")
+
+    // 7. Arabic OpenType (GSUB/GPOS/RTL/tashkeel/ligatures) WOFF1 roundtrip parity with TTF
+    let ar_ttf = font_test_build_arabic_ot_ttf()
+    let (ar_woff, ar_comp) = font_test_ttf_to_woff1(ar_ttf.view_of())
+    assert ar_comp > 0
+    let reg_ar_ttf = FontRegistry.new()
+    let reg_ar_woff = FontRegistry.new()
+    let fid_ar_ttf = try {
+        reg_ar_ttf.register_ttf_owned(FontInput { family: "ArWoff", weight: 400, style: FontStyle.Normal, data: ar_ttf })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let fid_ar_woff = try {
+        reg_ar_woff.register_ttf_owned(FontInput { family: "ArWoff", weight: 400, style: FontStyle.Normal, data: ar_woff })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let ar_sample = "لَا بَـبِ (ب) ﴿ب﴾"
+    assert reg_ar_ttf.measure_text(fid_ar_ttf, ar_sample, 14.0, 0.0) == reg_ar_woff.measure_text(fid_ar_woff, ar_sample, 14.0, 0.0)
+    let s_ttf = reg_ar_ttf.shape_run(fid_ar_ttf, ar_sample, 14.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let s_woff = reg_ar_woff.shape_run(fid_ar_woff, ar_sample, 14.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert s_ttf.width == s_woff.width
+    assert s_ttf.pos_marks == s_woff.pos_marks
+    assert s_ttf.gids.len() == s_woff.gids.len()
+    assert s_ttf.kerns.len() == s_woff.kerns.len()
+    assert s_ttf.y_offsets.len() == s_woff.y_offsets.len()
 }

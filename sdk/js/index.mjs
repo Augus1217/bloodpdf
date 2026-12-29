@@ -428,7 +428,10 @@ function normalizeDecodedImageToDataUri(decoded) {
 }
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
-const WOFF2_DATA_URI_RE = /data:(font\/woff2|application\/(?:x-)?font-woff2);base64,([A-Za-z0-9+/=\s]+)/gi;
+const WOFF2_DATA_URI_HAS_RE =
+  /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,/i;
+const WOFF2_DATA_URI_RE =
+  /data:(font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,([A-Za-z0-9+/=\r\n\t]+)/gi;
 
 function isWoff2Bytes(bytes) {
   return (
@@ -491,7 +494,7 @@ async function transcodeFontBytesAsync(bytes, fontDecoder) {
  */
 function preprocessFontsSync(text, fontDecoder) {
   if (!text || typeof fontDecoder !== 'function') return text;
-  if (!/data:(?:font\/woff2|application\/(?:x-)?font-woff2);base64,/i.test(text)) return text;
+  if (!WOFF2_DATA_URI_HAS_RE.test(text)) return text;
   return text.replace(WOFF2_DATA_URI_RE, (full, mime, b64) => {
     const decoded = fontDecoder(base64ToBytes(b64), mime.toLowerCase());
     if (decoded && typeof decoded.then === 'function') {
@@ -511,7 +514,7 @@ function preprocessFontsSync(text, fontDecoder) {
  */
 async function preprocessFontsAsync(text, fontDecoder) {
   if (!text || typeof fontDecoder !== 'function') return text;
-  if (!/data:(?:font\/woff2|application\/(?:x-)?font-woff2);base64,/i.test(text)) return text;
+  if (!WOFF2_DATA_URI_HAS_RE.test(text)) return text;
   const matches = [...text.matchAll(WOFF2_DATA_URI_RE)];
   if (matches.length === 0) return text;
 
