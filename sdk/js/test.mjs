@@ -1412,10 +1412,47 @@ async function main() {
       const { text: decTxt } = assertValidPdf(decodedRes.pdf, 'custom imageDecoder');
       assert.ok(decTxt.includes('/Subtype /Image') && decTxt.includes('/SMask '));
 
-      // clearImages() removes registered named image
+      assert.deepEqual(r1.warnings, []);
+      assert.deepEqual(decodedRes.warnings, []);
+
+      const url = 'https://assets.example.test/logo.png?signature=synthetic';
+      assert.equal(engine.registerImage(url, pngBytes), 2);
+      const background = `<div style="width:16px;height:16px;background-image:url('${url}')"></div>`;
+      const img = `<img src="${url}" width="16" height="16">`;
+      const registered = engine.renderDetailed(background);
+      assert.deepEqual(registered.warnings, []);
+      assert.ok(latin1.decode(registered.pdf).includes('/Subtype /Image'));
+
+      const svg = `<svg width="16" height="16"><image href="${url}" width="16" height="16"/></svg>`;
+      const registeredSvg = engine.renderDetailed(svg);
+      assert.deepEqual(registeredSvg.warnings, []);
+      assert.ok(latin1.decode(registeredSvg.pdf).includes('/Subtype /Image'));
+
+      const rows = '<tr><td>item</td></tr>'.repeat(128);
+      const table = `<body><table><tbody>${rows}<tr><td>${img}</td></tr>${rows}</tbody></table>${background}</body>`;
+      const registeredTable = engine.renderDetailed(table);
+      assert.deepEqual(registeredTable.warnings, []);
+      assert.ok(latin1.decode(registeredTable.pdf).includes('/Subtype /Image'));
+      assert.deepEqual(engine.renderDetailed(img).warnings, []);
+
+      // clearImages() removes registered images. A repeated miss reports each kind once.
       engine.clearImages();
-      const afterClear = engine.renderDetailed('<img src="brand-logo" width="48" height="48" />', { pageSize: 'A4' });
+      const afterClear = engine.renderDetailed((background + img).repeat(2), { headerTemplate: img });
+      assertValidPdf(afterClear.pdf, 'missing image sources');
       assert.ok(!latin1.decode(afterClear.pdf).includes('/Subtype /Image'), 'clearImages() must drop registered images');
+      const expected = [
+        'bg-image source unresolved: register image bytes or use a data URI',
+        'img source unresolved: register image bytes or use a data URI',
+      ];
+      assert.deepEqual(afterClear.warnings.sort(), expected);
+      assert.deepEqual(engine.renderDetailed(svg.repeat(2)).warnings, [
+        'img source unresolved: register image bytes or use a data URI',
+      ]);
+
+      // Defer both misses until after the first 128-row streaming batch.
+      const streamed = engine.renderDetailed(table);
+      assert.deepEqual(streamed.warnings.sort(), expected);
+      assert.deepEqual(engine.renderDetailed('<p>Clean</p>').warnings, []);
     } finally {
       engine.dispose();
     }
@@ -1679,6 +1716,7 @@ async function main() {
       for (const [label, b64] of [['corrupt IHDR CRC', badIhdrB64], ['corrupt IDAT CRC', badIdatB64]]) {
         const badRes = engine.renderDetailed(`<p>ok</p><img src="data:image/png;base64,${b64}" width="16" height="16">`);
         assertValidPdf(badRes.pdf, `Goldmine ${label}`);
+        assert.equal(badRes.warnings.length, 1);
         assert.ok(
           badRes.warnings.some((w) => /CRC|PNG|image/i.test(w)),
           `expected PNG warning for ${label}, got: ${JSON.stringify(badRes.warnings)}`

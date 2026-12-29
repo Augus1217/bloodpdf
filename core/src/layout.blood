@@ -81,6 +81,7 @@ pub struct LazyTableContext {
     sections: Vec<LazyTableSection>
     cell_style_cache: Vec<CellStyleCacheEntry>
     sid_font_cache: Vec<SidFontMetrics>
+    unresolved: UnresolvedImages
     scratch: Option<LazyScratchPools>
     edge_mru_a: BoxEdges
     edge_mru_a_id: u32
@@ -148,6 +149,7 @@ priv struct LayoutState {
     counter_depth: u32
     layout_depth: u32
     warnings: Vec<str>
+    unresolved: UnresolvedImages
     lazy_tables_enabled: bool
     allow_lazy_table_here: bool
     lazy_sections: Vec<LazyTableSection>
@@ -958,6 +960,42 @@ priv fn counters_get_all(state: LayoutState, name: str) -> Vec<i32> {
     out
 }
 
+// Keep only two flags across repeated rows. Image sources can contain signed URLs.
+@derive(Copy)
+priv struct UnresolvedImages {
+    img: bool
+    background: bool
+}
+
+priv fn report_unresolved_images(missing: UnresolvedImages, mut warnings: Vec<str>) {
+    if missing.img { warn_image_once(mut warnings, "img source unresolved: register image bytes or use a data URI") }
+    if missing.background { warn_image_once(mut warnings, "bg-image source unresolved: register image bytes or use a data URI") }
+}
+
+priv fn warn_image_once(mut warnings: Vec<str>, message: str) {
+    for w in warnings {
+        if w == message { return }
+    }
+    warnings.push(message.clone())
+}
+
+priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
+    let next_id = (state.images.len() + 1u64).to_u32()
+    try {
+        let payload = state.ext_images.resolve_src(next_id, src)?
+        if payload.is_none() && !src.trim().is_empty() {
+            if background { state.unresolved.background = true } else { state.unresolved.img = true }
+        }
+        payload
+    } catch {
+        PdfError { message } => {
+            let kind = if background { "bg-image" } else { "img" }
+            state.warnings.push("$kind decode failed: $message")
+            .None
+        }
+    }
+}
+
 priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
     if url.is_empty() {
         return .None
@@ -965,15 +1003,7 @@ priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
     if state.image_cache.get_view(url) is .Some(cached_id) {
         return .Some(cached_id.to_owned())
     }
-    let next_id = (state.images.len() + 1u64).to_u32()
-    let decoded_res: Option<DataUriPayload> = try {
-        state.ext_images.resolve_src(next_id, url)?
-    } catch {
-        PdfError { message } => {
-            state.warnings.push("bg-image decode failed: $message")
-            .None
-        }
-    }
+    let decoded_res = resolve_layout_image(mut state, url, true)
     if decoded_res is .Some(payload) {
         match payload {
             DataUriPayload.Image { image } => {
@@ -1770,26 +1800,19 @@ priv enum LayoutImageSource {
 
 // Both HTML <img> and inline SVG <image> share the document's raster
 // resources. Keep vector sources separate since their viewport can vary.
-priv fn resolve_layout_image(mut state: LayoutState, src: str) -> Option<LayoutImageSource> {
+priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutImageSource> {
     if src.is_empty() { return .None }
     let id = if state.image_cache.get_view(src) is .Some(cached) {
         cached.to_owned()
     } else {
-        let next_id = (state.images.len() + 1u64).to_u32()
-        let decoded: Option<DataUriPayload> = try {
-            state.ext_images.resolve_src(next_id, src)?
-        } catch {
-            PdfError { message } => {
-                state.warnings.push("img decode failed: $message")
-                .None
-            }
-        }
+        let decoded = resolve_layout_image(mut state, src, false)
         let .Some(payload) = move decoded else { return .None }
         match move payload {
             DataUriPayload.Image { image } => {
-                state.image_cache.insert(src.clone(), next_id)
+                let assigned_id = image.id
+                state.image_cache.insert(src.clone(), assigned_id)
                 state.images.push(move image)
-                next_id
+                assigned_id
             }
             DataUriPayload.Svg { source } => return .Some(LayoutImageSource.Svg { source })
             _ => return .None
@@ -1809,7 +1832,7 @@ priv fn collect_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut
         if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
             if state.dom.node_tag(cid) == "image" {
                 let src = state.dom.node_get_attr(cid, "href") ?? (state.dom.node_get_attr(cid, "xlink:href") ?? "")
-                if resolve_layout_image(mut state, src) is .Some(LayoutImageSource.Raster { raster }) {
+                if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) {
                     images.insert(cid, raster)
                 }
             } else {
@@ -1894,7 +1917,7 @@ priv fn layout_img_element(
     let nat_w = 100.0
     let nat_h = 100.0
 
-    if resolve_layout_image(mut state, src) is .Some(resolved) {
+    if resolve_image_source(mut state, src) is .Some(resolved) {
         match resolved {
             LayoutImageSource.Raster { raster } => {
                 nat_w = raster.width * 0.75
@@ -2421,9 +2444,6 @@ priv struct InlineTextProps {
     white_space: WhiteSpace
     vertical_align: VerticalAlign
     vertical_align_offset: Length
-    text_underline: bool
-    text_line_through: bool
-    text_overline: bool
     word_break_all: bool
     overflow_wrap_break: bool
 }
@@ -2437,9 +2457,6 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         white_space: s.white_space
         vertical_align: s.vertical_align
         vertical_align_offset: s.vertical_align_offset
-        text_underline: s.text_underline
-        text_line_through: s.text_line_through
-        text_overline: s.text_overline
         word_break_all: s.word_break_all
         overflow_wrap_break: s.overflow_wrap_break
     }
@@ -2686,7 +2703,7 @@ priv fn push_text_atoms_impl(
         props.vertical_align = VerticalAlign.Baseline
         props.vertical_align_offset = Length.auto()
     }
-    let need_span_style = span_chrome || s.text_underline || s.text_line_through || s.text_overline
+    let need_span_style = span_chrome || s.has_decoration()
     let sp_sid = if need_span_style { style_id } else { STYLE_NONE }
 
     let pad_l = if span_chrome { s.padding_left.resolve(0.0) + border_side_w(s.border_left) } else { 0.0 }
@@ -3912,7 +3929,7 @@ priv fn layout_inline_atoms_with_floats(
                                 k = k + 1u64
                                 continue
                             }
-                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_span_sid) {
                                 break
                             }
                             if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -4136,6 +4153,7 @@ priv fn same_inline_atom_group(
     run_props: InlineTextProps,
     run_href: str,
     run_chrome: bool,
+    run_span_sid: u32,
 ) -> bool {
     cur.font_id == run_font
         && cur.props.font_size == run_props.font_size
@@ -4144,9 +4162,7 @@ priv fn same_inline_atom_group(
         && cur.props.vertical_align == run_props.vertical_align
         && cur.link_href == run_href
         && cur.has_span_chrome == run_chrome
-        && cur.props.text_underline == run_props.text_underline
-        && cur.props.text_line_through == run_props.text_line_through
-        && cur.props.text_overline == run_props.text_overline
+        && cur.span_style_id == run_span_sid
 }
 
 priv fn emit_atomic_inline_atom(
@@ -4306,9 +4322,8 @@ priv fn emit_inline_text_run(
     }
     let rw_shaped = state.runs.run_width(r_idx.to_u64())
     let shaped_w = if rw_shaped > 0.0 { rw_shaped } else { geom.est_w }
-    let has_deco = run_props.text_underline || run_props.text_line_through || run_props.text_overline
 
-    if geom.has_chrome || !run_href.is_empty() || has_deco {
+    if geom.has_chrome || !run_href.is_empty() || run_span_sid != STYLE_NONE {
         let span_w = shaped_w + (if geom.has_chrome { geom.pad_l + geom.pad_r } else { 0.0 })
         push_inline_span_box(
             mut state, run_span_sid, run_href, run_start_x, text_x, text_y,
@@ -4488,7 +4503,7 @@ priv fn emit_bidi_line_atoms(
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
             }
-            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, run_span_sid) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }
@@ -10239,6 +10254,7 @@ priv fn lazy_ctx_into_layout_state(
         counter_depth: 0u32
         layout_depth
         warnings: []
+        unresolved: lazy.unresolved
         lazy_tables_enabled: false
         allow_lazy_table_here: false
         lazy_sections: []
@@ -10259,6 +10275,7 @@ priv fn layout_state_back_to_lazy_ctx(
     mut extras: Vec<LayoutExtra>,
     mut images: Vec<DecodedImage>,
 ) -> () {
+    lazy.unresolved = state.unresolved
     lazy.dom = move state.dom
     lazy.node_style = move state.styled.node_style
     let sb = std.mem.replace(mut lazy.before_styles, move state.styled.before_styles)
@@ -11131,6 +11148,7 @@ priv fn new_layout_state(
         counter_depth: 0u32
         layout_depth: 0u32
         warnings: []
+        unresolved: UnresolvedImages { img: false, background: false }
         lazy_tables_enabled: false
         allow_lazy_table_here: false
         lazy_sections: []
@@ -11193,6 +11211,7 @@ priv fn layout_document_impl(
     }
     ext_images = move state.ext_images
 
+    report_unresolved_images(state.unresolved, mut state.warnings)
     let lazy_ctx: Option<LazyTableContext> = if !state.lazy_sections.is_empty() {
         .Some(LazyTableContext {
             dom: move state.dom
@@ -11204,6 +11223,7 @@ priv fn layout_document_impl(
             sections: move state.lazy_sections
             cell_style_cache: []
             sid_font_cache: move state.sid_font_cache
+            unresolved: UnresolvedImages { img: false, background: false }
             scratch: .Some(make_lazy_scratch_pools())
             edge_mru_a: state.edge_mru_a
             edge_mru_a_id: state.edge_mru_a_id
