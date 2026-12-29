@@ -628,6 +628,26 @@ test "engine compressed pdf is smaller than uncompressed with FlateDecode" {
     assert engine_test_bytes_contains_ascii(r_c.pdf_bytes.view_of(), "/Filter /FlateDecode")
 }
 
+test "only gradients inside page margin boxes defer streamed table output" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<style>@page { margin: 20pt } .unused { background: linear-gradient(red, blue) }</style><body><table><tbody>")
+    for _ in 0..300u64 { b.push_str("<tr><td>Row</td></tr>") }
+    b.push_str("</tbody></table></body>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let streamed = StreamingRenderer.new(RenderOptions.default())
+    streamed.push_html_chunk(raw.view_of())
+    assert streamed.output_len() > 0u64
+
+    let opts = RenderOptions.default()
+    opts.extra_css = "@page :first { @top-center { content: 'Title'; background: linear-gradient(red, blue) } }"
+    let deferred = StreamingRenderer.new(move opts)
+    deferred.push_html_chunk(raw.view_of())
+    assert deferred.output_len() == 0u64
+    while deferred.finish_step() {}
+    let pdf = deferred.take_output_chunk()
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+}
+
 test "engine end-to-end 3-page document with margin box counters and fixed watermark" {
     let html = """
     <!doctype html><html><head><title>3-Page Counters</title><style>
@@ -1032,6 +1052,28 @@ test "engine gh5 missing glyph warnings deduplicated across wasm non-streaming a
     let sw = sr.warnings()
     assert sw.len() == 1u64
     assert sw[0] == "no glyph for U+2605"
+}
+
+test "engine margin box paints first-page image over a gradient in the deferred overlay" {
+    let png = engine_test_make_png_uri()
+    let html = """
+    <style>
+      @page { size: 360pt 450pt; margin: 45pt 30pt;
+        @top-right { content: ""; width: 90pt; }
+      }
+      @page :first {
+        @top-right { background: url("$png") no-repeat right 6pt bottom 3pt / 21pt auto,
+                                 linear-gradient(to right, #00aaff, #001144) }
+      }
+    </style><p>One</p><p style="break-before:page">Two</p>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 2u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Im1 Do") == 1u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "21 0 0 21 303 408 cm")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ShadingType 2")
 }
 
 test "engine gh6 soft hyphen pdf output unbroken vs narrow broken" {
