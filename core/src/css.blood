@@ -846,6 +846,7 @@ priv struct CssCalcParser {
     ch_pt: f64
     size: Option<f64> = .None
     percent_base: Option<f64> = .None
+    checking_size: bool = false
     depth: u32
 }
 
@@ -971,9 +972,9 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     // Nested calc(...), min(...), max(...), clamp(...)
     let rest_lower = std.text.ascii_lower_str(css_slice(p.src, p.pos, p.pos + 6))
     if rest_lower.starts_with("size") {
-        let .Some(size) = p.size else { return .None }
+        if !p.checking_size && p.size.is_none() { return .None }
         p.pos += 4
-        return .Some(CssCalcVal { pt: size, pct: 0.0, is_number: false })
+        return .Some(CssCalcVal { pt: p.size ?? 0.0, pct: 0.0, is_number: false })
     }
     if rest_lower.starts_with("round(") {
         p.pos += 6
@@ -989,11 +990,18 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
         let .Some(value) = css_calc_parse_expr(mut p) else { return .None }
         if p.pos >= p.src.len() || p.src.byte(p.pos) != ',' { return .None }
         p.pos += 1
+        let step_start = p.pos
         let .Some(step) = css_calc_parse_expr(mut p) else { return .None }
         p.depth -= 1
         if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
         p.pos += 1
         if step.is_number != value.is_number { return .None }
+        // Validate the operands' types now. A size-dependent interval
+        // cannot be checked for zero until layout supplies the actual size.
+        if p.checking_size {
+            let interval = css_slice(p.src, step_start, p.pos - 1)
+            if interval.contains("size") || interval.contains("%") { return .Some(value) }
+        }
         if step.pct != 0.0 && step.pt == 0.0 && value.pt == 0.0 {
             let unit = std.f64.abs(step.pct)
             return .Some(CssCalcVal { pt: 0.0, pct: std.f64.ceil(value.pct / unit) * unit, is_number: false })
@@ -1130,10 +1138,14 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
 }
 
 pub fn CalcSize.evaluate(calc: CalcSize, size: f64, percent_base: f64) -> Option<f64> {
+    css_calc_size(calc, .Some(size), percent_base)
+}
+
+priv fn css_calc_size(calc: CalcSize, size: Option<f64>, percent_base: f64) -> Option<f64> {
     let p = CssCalcParser {
         src: calc.expr.clone(), pos: 0, depth: 0, em_pt: calc.em_pt, rem_pt: calc.rem_pt,
         vw_pt: calc.vw_pt, vh_pt: calc.vh_pt, ch_pt: calc.ch_pt,
-        size: .Some(size), percent_base: .Some(percent_base)
+        size, checking_size: size.is_none(), percent_base: .Some(percent_base)
     }
     let .Some(v) = css_calc_parse_expr(mut p) else { return .None }
     if p.pos != p.src.len() || v.is_number { return .None }
@@ -5034,7 +5046,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                         expr: args[1].clone(), em_pt: ctx.em_pt, rem_pt: ctx.rem_pt,
                         vw_pt: ctx.vw_pt, vh_pt: ctx.vh_pt, ch_pt: ctx.ch_pt
                     }
-                    if calc.evaluate(1.0, ctx.vh_pt).is_some() {
+                    if css_calc_size(calc, .None, ctx.vh_pt).is_some() {
                         style.calc_height = .Some(move calc)
                         style.height = Length.auto()
                         return
