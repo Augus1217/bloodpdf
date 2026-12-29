@@ -13,7 +13,7 @@
 
 > **Try it live in your browser:** **[ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/)** · **[bloodpdf.bloodpkgs.org](https://bloodpdf.bloodpkgs.org/)** — Interactive zero-dependency HTML/CSS-to-PDF studio powered by `bloodpdf.wasm` (0 Wasm host imports) with live editing, **13 global production presets** (enterprise SaaS invoice, multi-page financial report, media lab, product catalog, telemetry sheet, resume, technical spec, boarding pass, multilingual UTF-8, Arabic/Persian RTL invoice, 14-script World Scripts specimen, and 50/100-page stress tests), and instant PDF 1.7 preview.
 
-# bloodpdf v1.2.3
+# bloodpdf v1.3.0
 
 A **pure-Blood (`caps: []`) HTML5 + CSS3 Paged Media to PDF 1.7 rendering engine** with **zero `unsafe` blocks**, **zero C dependencies**, and **zero WebAssembly host imports** — achieving **`0.9983 SSIM` (Mean MAE `0.11`) Chrome 159 1:1 visual parity across 29 verification cases (including Arabic/Persian RTL `0.9971` and 14 world scripts `0.9920`)** and **`O(1)` streaming memory (`6.4 MiB` peak RSS at 1,001 pages / `4.3 MiB` in Wasm)** while replacing 400 MB+ Headless Chrome / Puppeteer containers with a single deterministic, **SSRF-impossible** sub-megabyte binary:
 
