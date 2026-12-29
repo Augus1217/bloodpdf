@@ -1692,11 +1692,25 @@ priv fn measure_node_intrinsic_impl(
         } else if sz.aspect_ratio > 0.001 {
             sz.aspect_ratio
         } else {
-            1.0
+            2.0
         }
-        let nat_w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
-        let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
-        let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, .None, .None, pad, border)
+        let nat_w = if sz.has_width && sz.width > 0.0 {
+            sz.width
+        } else if sz.has_height && sz.height > 0.0 {
+            if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { 225.0 }
+        } else {
+            225.0
+        }
+        let nat_h = if sz.has_height && sz.height > 0.0 {
+            sz.height
+        } else if sz.has_viewbox && ar > 0.001 {
+            nat_w / ar
+        } else {
+            112.5
+        }
+        let attr_w: Option<f64> = if sz.has_width && sz.width > 0.0 { .Some(sz.width) } else { .None }
+        let attr_h: Option<f64> = if sz.has_height && sz.height > 0.0 { .Some(sz.height) } else { .None }
+        let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, attr_w, attr_h, pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
@@ -2347,14 +2361,66 @@ priv fn layout_svg_element(
     } else if sz.aspect_ratio > 0.001 {
         sz.aspect_ratio
     } else {
-        1.0
+        2.0
     }
     let css_w = s.width.resolve_opt(avail_w)
     let css_h = s.height.resolve_opt(avail_h)
-    let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { .None }
-    let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { .None }
-    let nat_w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
-    let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
+    let attr_w_pct: Option<f64> = if state.dom.node_get_attr(node_id, "width") is .Some(ws) {
+        let wt = ws.trim()
+        if wt.ends_with("%") {
+            if css_parse_f64(wt[0..wt.len() - 1].trim()) is .Some(pv) {
+                .Some(std.f64.max(0.0, (pv / 100.0) * avail_w))
+            } else { .None }
+        } else { .None }
+    } else { .None }
+    let attr_h_pct: Option<f64> = if avail_h < 1.0e8 {
+        if state.dom.node_get_attr(node_id, "height") is .Some(hs) {
+            let ht = hs.trim()
+            if ht.ends_with("%") {
+                if css_parse_f64(ht[0..ht.len() - 1].trim()) is .Some(pv) {
+                    .Some(std.f64.max(0.0, (pv / 100.0) * avail_h))
+                } else { .None }
+            } else { .None }
+        } else { .None }
+    } else { .None }
+    let eff_w: Option<f64> = if css_w is .Some(v) {
+        .Some(to_content_w(s, v, pad, border))
+    } else if attr_w_pct is .Some(v) {
+        .Some(v)
+    } else if sz.has_width && sz.width > 0.0 {
+        .Some(sz.width)
+    } else {
+        .None
+    }
+    let eff_h: Option<f64> = if css_h is .Some(v) {
+        .Some(to_content_h(s, v, pad, border))
+    } else if attr_h_pct is .Some(v) {
+        .Some(v)
+    } else if sz.has_height && sz.height > 0.0 {
+        .Some(sz.height)
+    } else {
+        .None
+    }
+    let nat_w = if sz.has_width && sz.width > 0.0 {
+        sz.width
+    } else if sz.has_height && sz.height > 0.0 {
+        if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { 225.0 }
+    } else if sz.has_viewbox {
+        // Inline <svg viewBox="..."> without width/height: fill containing block width
+        // (or 300px = 225pt fallback when containing block width is indefinite).
+        let inner_avail = avail_w - pad.left - pad.right - border.left - border.right - margin.left - margin.right
+        if avail_w < 1.0e7 && inner_avail > 0.0 { inner_avail } else { 225.0 }
+    } else {
+        // Default replaced object size: 300px x 150px (225pt x 112.5pt)
+        225.0
+    }
+    let nat_h = if sz.has_height && sz.height > 0.0 {
+        sz.height
+    } else if sz.has_viewbox && ar > 0.001 {
+        nat_w / ar
+    } else {
+        112.5
+    }
     let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, avail_h, pad, border)
 
     // Blink resolves the SVG viewport to LayoutUnits before computing the

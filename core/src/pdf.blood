@@ -1073,13 +1073,14 @@ priv fn emit_shading_pattern(
     pat_idx
 }
 
-@derive(Copy)
 priv struct RadialShadingResult {
     sh_idx: u32
     gs_idx: Option<u32>
     needs_scale: bool
     sy: f64
     cy_pdf: f64
+    has_custom_cm: bool = false
+    cm: Matrix2D = Matrix2D.identity()
 }
 
 priv fn emit_radial_gradient_shading(
@@ -1091,6 +1092,30 @@ priv fn emit_radial_gradient_shading(
 ) -> Option<RadialShadingResult> {
     if grad.stops.len() < 2 {
         return .None
+    }
+    if grad.grad_matrix is .Some(m) {
+        if grad.rx <= 0.0001 {
+            return .None
+        }
+        let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, grad.rx)
+        if stops.len() < 2 { return .None }
+        let safe_r0 = if grad.r0 > 0.0 { grad.r0 } else { 0.0 }
+        let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
+        let coords: [f64; 6] = [grad.fx, grad.fy, safe_r0, grad.cx, grad.cy, grad.rx]
+        let sh_obj_id = emit_shading_dict_obj(mut w, 3u8, false, coords, fn_obj_id)
+        let sh_idx = tr.shading_obj_ids.len().to_u32()
+        tr.shading_obj_ids.push(sh_obj_id)
+        // Map gradient space (gx, gy) -> PDF page space (M.a*gx + M.c*gy + M.e, page_h - (M.b*gx + M.d*gy + M.f))
+        let pdf_cm = Matrix2D { a: m.a, b: -m.b, c: m.c, d: -m.d, e: m.e, f: page_h - m.f }
+        return .Some(RadialShadingResult {
+            sh_idx
+            gs_idx: .None
+            needs_scale: false
+            sy: 1.0
+            cy_pdf: 0.0
+            has_custom_cm: true
+            cm: pdf_cm
+        })
     }
     let cx_td = rect.x + (if grad.is_pct { grad.cx * rect.w } else { grad.cx })
     let cy_td = rect.y + (if grad.is_pct { grad.cy * rect.h } else { grad.cy })
@@ -1359,7 +1384,20 @@ priv fn push_sh_end(mut s: std.bytes.Bytes, sh_idx: u32) -> () {
 }
 
 priv fn push_radial_scale_cm(mut s: std.bytes.Bytes, res: RadialShadingResult) -> () {
-    if res.needs_scale {
+    if res.has_custom_cm {
+        push_num_6(mut s, res.cm.a)
+        s.push_byte(32u8)
+        push_num_6(mut s, res.cm.b)
+        s.push_byte(32u8)
+        push_num_6(mut s, res.cm.c)
+        s.push_byte(32u8)
+        push_num_6(mut s, res.cm.d)
+        s.push_byte(32u8)
+        push_num_6(mut s, res.cm.e)
+        s.push_byte(32u8)
+        push_num_6(mut s, res.cm.f)
+        s.push_str(" cm\n")
+    } else if res.needs_scale {
         s.push_str("1 0 0 ")
         push_num(mut s, res.sy)
         s.push_str(" 0 ")
@@ -1952,6 +1990,18 @@ priv fn emit_text_run(
     if run.text.is_empty() && run.gids.is_empty() {
         return
     }
+    if run.paint_order_stroke_first && has_fill && has_stroke {
+        let stroke_run = run.clone()
+        stroke_run.color = Color.transparent()
+        stroke_run.paint_order_stroke_first = false
+        emit_text_run(mut w, mut tr, mut s, mut st, stroke_run, page_h, fonts, tt_end_id)
+        let fill_run = run.clone()
+        fill_run.stroke_color = .None
+        fill_run.stroke_width = 0.0
+        fill_run.paint_order_stroke_first = false
+        emit_text_run(mut w, mut tr, mut s, mut st, fill_run, page_h, fonts, tt_end_id)
+        return
+    }
     let fill_a = if has_fill { run.color.alpha_f64() } else { 1.0 }
     let stroke_a = match run.stroke_color {
         .Some(sc) => if has_stroke { sc.alpha_f64() } else { 1.0 }
@@ -2271,6 +2321,48 @@ priv fn emit_vector_path(
         .None => false
     }
     if !has_grad && !has_solid_fill && !has_solid_stroke && !has_stroke_grad {
+        return
+    }
+
+    if path.paint_order_stroke_first && (has_grad || has_solid_fill) && (has_solid_stroke || has_stroke_grad) {
+        let stroke_only = VectorPath {
+            ops: path.ops.clone()
+            fill_color: .None
+            fill_gradient: .None
+            fill_rule: path.fill_rule
+            stroke_color: path.stroke_color
+            stroke_width: path.stroke_width
+            line_cap: path.line_cap
+            line_join: path.line_join
+            dash_array: path.dash_array.clone()
+            dash_offset: path.dash_offset
+            fill_opacity: 0.0
+            stroke_opacity: path.stroke_opacity
+            fill_radial_gradient: .None
+            stroke_gradient: path.stroke_gradient.clone()
+            stroke_radial_gradient: path.stroke_radial_gradient.clone()
+            paint_order_stroke_first: false
+        }
+        emit_vector_path(mut w, mut tr, mut s, stroke_only, page_h)
+        let fill_only = VectorPath {
+            ops: path.ops.clone()
+            fill_color: path.fill_color
+            fill_gradient: path.fill_gradient.clone()
+            fill_rule: path.fill_rule
+            stroke_color: .None
+            stroke_width: 0.0
+            line_cap: path.line_cap
+            line_join: path.line_join
+            dash_array: []
+            dash_offset: 0.0
+            fill_opacity: path.fill_opacity
+            stroke_opacity: 0.0
+            fill_radial_gradient: path.fill_radial_gradient.clone()
+            stroke_gradient: .None
+            stroke_radial_gradient: .None
+            paint_order_stroke_first: false
+        }
+        emit_vector_path(mut w, mut tr, mut s, fill_only, page_h)
         return
     }
 
