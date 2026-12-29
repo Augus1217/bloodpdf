@@ -2256,8 +2256,9 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     }
 }
 
-priv fn css_extract_url_data_uri(src_val: str) -> str {
+priv fn css_extract_url(src_val: str, data_only: bool) -> str {
     let lower = std.text.ascii_lower_str(src_val)
+    let fallback = ""
     let pos: u64 = 0
     while pos < lower.len() {
         let idx = std.text.find_from(lower, "url(", pos) catch {
@@ -2288,9 +2289,11 @@ priv fn css_extract_url_data_uri(src_val: str) -> str {
         if std.text.ascii_lower_str(inner).starts_with("data:") {
             return inner
         }
+        // Keep preferring inline data. Backgrounds can also use registered image names.
+        if !data_only && fallback.is_empty() { fallback = inner }
         pos = j + 1
     }
-    ""
+    fallback
 }
 
 priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
@@ -2309,7 +2312,7 @@ priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
                 style = fs
             }
         } else if d.property == "src" {
-            let uri = css_extract_url_data_uri(d.value)
+            let uri = css_extract_url(d.value, true)
             if !uri.is_empty() {
                 src_data_uri = uri
             }
@@ -4745,7 +4748,7 @@ priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str) {
         style.background_gradient = .Some(lg)
         style.background_radial_gradient = .None
     } else {
-        let uri = css_extract_url_data_uri(val)
+        let uri = css_extract_url(val, false)
         if !uri.is_empty() { style.background_image_url = uri }
     }
 }
@@ -5572,6 +5575,26 @@ priv fn css_decl_gt(x: CssMatchedDecl, y: CssMatchedDecl) -> bool {
     x.decl_idx > y.decl_idx
 }
 
+// Line decorations propagate through in-flow boxes independently of the
+// cascade. A child can add a line but cannot cancel its parent's with none.
+priv fn css_decoration_parent(parent: ComputedStyle, sid: u32, child: ComputedStyle) -> u32 {
+    if !parent.has_decoration() || child.position == Position.Absolute || child.position == Position.Fixed {
+        return STYLE_NONE
+    }
+    // Flex and grid items are blockified, even when declared inline-block.
+    if parent.display != Display.Flex && parent.display != Display.InlineFlex
+        && parent.display != Display.Grid && parent.display != Display.InlineGrid
+    {
+        if child.float != FloatKind.None || child.display == Display.InlineBlock
+            || child.display == Display.InlineTable || child.display == Display.InlineFlex
+            || child.display == Display.InlineGrid
+        {
+            return STYLE_NONE
+        }
+    }
+    if parent.has_own_decoration() { sid } else { parent.decoration_parent }
+}
+
 priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     let s = ComputedStyle.default()
     s.color = parent.color
@@ -6299,26 +6322,29 @@ priv fn css_compute_single_element(
         }
     }
 
+    computed.decoration_parent = css_decoration_parent(parent_style, parent_sid, computed)
+    let sid = pool.intern(move computed)
+    node_style[idx] = sid
+
     // Pseudo-elements ::before and ::after
     if !matched_before.is_empty() {
-        let pb = css_inherit_from(computed)
-        let _ = css_apply_matched_list(mut pb, computed, mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        let pb = css_inherit_from(pool.styles[sid.to_u64()])
+        let _ = css_apply_matched_list(mut pb, pool.styles[sid.to_u64()], mut matched_before, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
         if pb.has_content {
+            pb.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pb)
             let b_sid = pool.intern(move pb)
             before_styles.insert(node_id, b_sid)
         }
     }
     if !matched_after.is_empty() {
-        let pa = css_inherit_from(computed)
-        let _ = css_apply_matched_list(mut pa, computed, mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
+        let pa = css_inherit_from(pool.styles[sid.to_u64()])
+        let _ = css_apply_matched_list(mut pa, pool.styles[sid.to_u64()], mut matched_after, tree, node_id, mut node_props, rem_pt, vw_pt, vh_pt)
         if pa.has_content {
+            pa.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pa)
             let a_sid = pool.intern(move pa)
             after_styles.insert(node_id, a_sid)
         }
     }
-
-    let sid = pool.intern(move computed)
-    node_style[idx] = sid
 
     if can_cache {
         let prev_head = sig_cache.lookup(sig_h) ?? DOM_NONE
