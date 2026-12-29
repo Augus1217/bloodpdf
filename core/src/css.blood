@@ -260,18 +260,40 @@ priv fn css_parse_f64(s: str) -> Option<f64> {
 
 priv fn css_parse_i32(s: str) -> Option<i32> {
     let t = s.trim()
-    if t.is_empty() {
+    let n = t.len()
+    if n == 0 {
         return .None
     }
-    let clean = if t.starts_with("+") { css_slice(t, 1, t.len()) } else { t }
-    let v = try {
-        std.num.parse_i64(clean)?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => {
+    let neg = false
+    let start: u64 = 0
+    let b0 = t.byte(0)
+    if b0 == '+' {
+        start = 1
+    } else if b0 == '-' {
+        neg = true
+        start = 1
+    }
+    if start >= n {
+        return .None
+    }
+    let v: view str = t[start..n]
+    let .Some(u) = parse_u64_ascii(v) else {
+        return .None
+    }
+    if neg {
+        if u == 9223372036854775808u64 {
+            return .Some((-9223372036854775807i64 - 1i64).to_i32())
+        }
+        if u > 9223372036854775807u64 {
             return .None
         }
+        .Some((-(u.to_i64())).to_i32())
+    } else {
+        if u > 9223372036854775807u64 {
+            return .None
+        }
+        .Some(u.to_i64().to_i32())
     }
-    .Some(v.to_i32())
 }
 
 priv fn css_hex_digit(b: u8) -> Option<u8> {
@@ -3073,7 +3095,11 @@ priv fn css_parse_compound_depth(s: str, mut pos: u64, depth: u32) -> Option<Css
                 pseudo_elem = CssPseudoElem.Before
             } else if pname == "after" {
                 pseudo_elem = CssPseudoElem.After
-            } else if !is_double {
+            } else if is_double {
+                // Unsupported pseudo-elements (::placeholder, ::-webkit-*, ::file-selector-button, etc.)
+                // must never match any element instead of degrading to `*`.
+                return .None
+            } else {
                 let pc = match packed_str_idx(";first-child;last-child;only-child;first-of-type;last-of-type;only-of-type;root;empty;link;visited;any-link;nth-child;nth-last-child;nth-of-type;nth-last-of-type;checked;disabled;enabled;lang;not;is;where;", pname) {
                     0 => CssPseudoClass.FirstChild
                     1 => CssPseudoClass.LastChild
@@ -3216,6 +3242,9 @@ priv fn css_parse_complex_selector_depth(raw: str, depth: u32) -> Option<CssComp
 
     let spec = Specificity { a: 0, b: 0, c: 0 }
     for idx in 0..compounds.len() {
+        if idx + 1 < compounds.len() && compounds[idx].pseudo_elem != CssPseudoElem.None {
+            return .None
+        }
         spec = css_add_spec(spec, css_compound_specificity(compounds[idx]))
     }
     let pe = compounds[compounds.len() - 1].pseudo_elem
@@ -3762,7 +3791,7 @@ pub fn matches_selector(tree: DomTree, node_id: u32, selector: str) -> bool {
 // ============================================================================
 
 pub fn ua_stylesheet() -> Stylesheet {
-    let css = "head,title,style,script,meta,link,template,[hidden],input[type=\"hidden\"]{display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup{display:block}body{margin:8px;font-size:16px;line-height:normal;color:#000}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0;break-after:avoid}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0;break-after:avoid}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0;break-after:avoid}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0;break-after:avoid}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0;break-after:avoid}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0;break-after:avoid}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}fieldset{display:block;border:1px solid #9ca3af;padding:8pt 12pt;margin:8pt 0}legend{display:block;font-weight:bold;padding:0 4pt}summary{display:block;font-weight:bold}blockquote{display:block;margin:1em 40px}hr{display:block;border-top:1px solid #9a9a9a;border-right:1px solid #eee;border-bottom:1px solid #eee;border-left:1px solid #9a9a9a;margin:.5em 0}ul,ol{display:block;margin:1em 0;padding-left:40px}ul ul,ol ul,ul ol,ol ol{margin-top:0;margin-bottom:0}ul{list-style-type:disc}ul ul,ol ul{list-style-type:circle}ul ul ul,ol ul ul,ul ol ul,ol ol ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\"]{list-style-type:lower-alpha}ol[type=\"A\"]{list-style-type:upper-alpha}ol[type=\"i\"]{list-style-type:lower-roman}ol[type=\"I\"]{list-style-type:upper-roman}ol[type=\"1\"]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-left:40px}pre{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bold}em,i,cite,var,dfn{font-style:italic}mark{background-color:#fef08a;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:\"\\201C\"}q::after{content:\"\\201D\"}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:.8333em}sub{font-size:.8333em;vertical-align:sub}sup{font-size:.8333em;vertical-align:super}a{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none}button,input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{padding:3pt 8pt;border:1px solid #94a3b8;background-color:#f1f5f9;border-radius:3pt}input[type=\"text\"],input[type=\"password\"],input[type=\"email\"],input[type=\"number\"],input[type=\"search\"],input[type=\"url\"],input[type=\"date\"],textarea{padding:3pt 6pt;border:1px solid #cbd5e1;background-color:#fff;border-radius:2pt}select{font-size:10pt;padding:0 2px;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}progress,meter{display:inline-block;width:10em;height:1em}table{display:table;border-collapse:separate;border-spacing:0}thead{display:table-header-group}tbody{display:table-row-group}tfoot{display:table-footer-group}tr{display:table-row}th,td{display:table-cell;vertical-align:middle}th{font-weight:bold;text-align:center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}"
+    let css = "head,title,style,script,meta,link,template,[hidden],input[type=\"hidden\"]{display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup{display:block}body{margin:8px;font-size:16px;line-height:normal;color:#000}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0;break-after:avoid}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0;break-after:avoid}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0;break-after:avoid}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0;break-after:avoid}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0;break-after:avoid}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0;break-after:avoid}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}fieldset{display:block;border:1px solid #9ca3af;padding:8pt 12pt;margin:8pt 0}legend{display:block;font-weight:bold;padding:0 4pt}summary{display:block;font-weight:bold}blockquote{display:block;margin:1em 40px}hr{display:block;border-top:1px solid #9a9a9a;border-right:1px solid #eee;border-bottom:1px solid #eee;border-left:1px solid #9a9a9a;margin:.5em 0}ul,ol{display:block;margin:1em 0;padding-inline-start:40px}ul ul,ol ul,ul ol,ol ol{margin-top:0;margin-bottom:0}ul{list-style-type:disc}ul ul,ol ul{list-style-type:circle}ul ul ul,ol ul ul,ul ol ul,ol ol ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\"]{list-style-type:lower-alpha}ol[type=\"A\"]{list-style-type:upper-alpha}ol[type=\"i\"]{list-style-type:lower-roman}ol[type=\"I\"]{list-style-type:upper-roman}ol[type=\"1\"]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-inline-start:40px}pre{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bold}em,i,cite,var,dfn{font-style:italic}mark{background-color:#fef08a;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:\"\\201C\"}q::after{content:\"\\201D\"}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:.8333em}sub{font-size:.8333em;vertical-align:sub}sup{font-size:.8333em;vertical-align:super}a{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none}button,input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{padding:3pt 8pt;border:1px solid #94a3b8;background-color:#f1f5f9;border-radius:3pt}input[type=\"text\"],input[type=\"password\"],input[type=\"email\"],input[type=\"number\"],input[type=\"search\"],input[type=\"url\"],input[type=\"date\"],textarea{padding:3pt 6pt;border:1px solid #cbd5e1;background-color:#fff;border-radius:2pt}select{font-size:10pt;padding:0 2px;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}progress,meter{display:inline-block;width:10em;height:1em}table{display:table;border-collapse:separate;border-spacing:0}thead{display:table-header-group}tbody{display:table-row-group}tfoot{display:table-footer-group}tr{display:table-row}th,td{display:table-cell;vertical-align:middle}th{font-weight:bold;text-align:center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}"
     parse_stylesheet(css)
 }
 
@@ -4569,12 +4598,9 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
     packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;"
 
-priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
-    let pid = packed_str_idx(CSS_COPY_PROPS, prop)
-    if pid < 0 { return false }
-    let src = if use_parent { parent } else { ComputedStyle.default() }
+priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32) {
     match pid {
         0 => dst.display = src.display
         1 => dst.position = src.position
@@ -4630,7 +4656,22 @@ priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_
         54 => dst.page_name = src.page_name.clone()
         55 => dst.list_style_type = src.list_style_type
         56 => dst.list_style_inside = src.list_style_inside
-        _ => return false
+        57 => { dst.margin_left = src.margin_left; dst.margin_right = src.margin_right }
+        58 => { dst.margin_top = src.margin_top; dst.margin_bottom = src.margin_bottom }
+        59 => { dst.padding_left = src.padding_left; dst.padding_right = src.padding_right }
+        60 => { dst.padding_top = src.padding_top; dst.padding_bottom = src.padding_bottom }
+        _ => {}
+    }
+}
+
+priv fn css_copy_single_prop(mut dst: ComputedStyle, parent: ComputedStyle, use_parent: bool, prop: str) -> bool {
+    let pid = packed_str_idx(CSS_COPY_PROPS, prop)
+    if pid < 0 { return false }
+    if use_parent {
+        css_copy_prop_by_id(mut dst, parent, pid)
+    } else {
+        let def = ComputedStyle.default()
+        css_copy_prop_by_id(mut dst, def, pid)
     }
     true
 }
@@ -4786,7 +4827,7 @@ priv fn css_resolve_logical_prop(prop: str, is_rtl: bool) -> str {
     "${pfx}${side}${tail}"
 }
 
-const CSS_BDR_PROPS: str = ";border;border-inline;border-block;border-top;border-right;border-bottom;border-left;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;"
+const CSS_BDR_PROPS: str = ";border;border-inline;border-block;border-top;border-right;border-bottom;border-left;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;border-inline-width;border-inline-style;border-inline-color;border-block-width;border-block-style;border-block-color;"
 
 priv fn css_apply_border_prop(
     mut bt: BorderSide,
@@ -4848,6 +4889,12 @@ priv fn css_apply_border_prop(
         19 => css_set_bdr_c(mut br, val, cur_color)
         20 => css_set_bdr_c(mut bb, val, cur_color)
         21 => css_set_bdr_c(mut bl, val, cur_color)
+        22 => { css_set_bdr_w(mut bl, val, ctx); css_set_bdr_w(mut br, val, ctx) }
+        23 => { let vl = std.text.ascii_lower_str(val.trim()); css_set_bdr_s(mut bl, vl); css_set_bdr_s(mut br, vl) }
+        24 => { css_set_bdr_c(mut bl, val, cur_color); css_set_bdr_c(mut br, val, cur_color) }
+        25 => { css_set_bdr_w(mut bt, val, ctx); css_set_bdr_w(mut bb, val, ctx) }
+        26 => { let vl = std.text.ascii_lower_str(val.trim()); css_set_bdr_s(mut bt, vl); css_set_bdr_s(mut bb, vl) }
+        27 => { css_set_bdr_c(mut bt, val, cur_color); css_set_bdr_c(mut bb, val, cur_color) }
         _ => return false
     }
     true
@@ -5515,26 +5562,14 @@ priv struct CssMatchedDecl {
     value: str
 }
 
-priv fn css_cmp_matched_decl(x: CssMatchedDecl, y: CssMatchedDecl) -> Ordering {
-    if x.priority_tier != y.priority_tier {
-        return x.priority_tier.cmp(y.priority_tier)
-    }
-    if x.layer_rank != y.layer_rank {
-        return x.layer_rank.cmp(y.layer_rank)
-    }
-    if x.spec_a != y.spec_a {
-        return x.spec_a.cmp(y.spec_a)
-    }
-    if x.spec_b != y.spec_b {
-        return x.spec_b.cmp(y.spec_b)
-    }
-    if x.spec_c != y.spec_c {
-        return x.spec_c.cmp(y.spec_c)
-    }
-    if x.order != y.order {
-        return x.order.cmp(y.order)
-    }
-    x.decl_idx.cmp(y.decl_idx)
+priv fn css_decl_gt(x: CssMatchedDecl, y: CssMatchedDecl) -> bool {
+    if x.priority_tier != y.priority_tier { return x.priority_tier > y.priority_tier }
+    if x.layer_rank != y.layer_rank { return x.layer_rank > y.layer_rank }
+    if x.spec_a != y.spec_a { return x.spec_a > y.spec_a }
+    if x.spec_b != y.spec_b { return x.spec_b > y.spec_b }
+    if x.spec_c != y.spec_c { return x.spec_c > y.spec_c }
+    if x.order != y.order { return x.order > y.order }
+    x.decl_idx > y.decl_idx
 }
 
 priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
@@ -5631,7 +5666,22 @@ priv fn css_apply_matched_list(
     if matched.is_empty() {
         return false
     }
-    matched.sort_by { a, b => css_cmp_matched_decl(a, b) }
+    let mn = matched.len()
+    let gap: u64 = 1
+    while gap < mn / 3 { gap = gap * 3 + 1 }
+    while gap > 0 {
+        for i in gap..mn {
+            let key = std.mem.replace(mut matched[i], CssMatchedDecl { priority_tier: 0, layer_rank: 0, spec_a: 0, spec_b: 0, spec_c: 0, order: 0, decl_idx: 0, property: "", value: "" })
+            let j = i
+            while j >= gap && css_decl_gt(matched[j - gap], key) {
+                let mv = std.mem.replace(mut matched[j - gap], CssMatchedDecl { priority_tier: 0, layer_rank: 0, spec_a: 0, spec_b: 0, spec_c: 0, order: 0, decl_idx: 0, property: "", value: "" })
+                matched[j] = move mv
+                j -= gap
+            }
+            matched[j] = move key
+        }
+        gap = gap / 3
+    }
 
     // Pass 1a: store ALL raw custom properties (`--*`) in cascade order first so
     // forward references (`--a: var(--b); --b: #ff0000;`) resolve lazily!
@@ -5931,6 +5981,7 @@ priv struct CssStyleCacheEntry {
     cp_scope: u32
     rule_ids: Vec<u32>
     style_id: u32
+    next: u32
 }
 
 priv struct CssFastElemEntry {
@@ -6011,7 +6062,7 @@ priv fn css_compute_single_element(
     mut before_styles: Map<u32, u32>,
     mut after_styles: Map<u32, u32>,
     mut node_props: CssNodePropStore,
-    mut sig_cache: Map<u64, Vec<u32>>,
+    mut sig_cache: Map<u32, u32>,
     mut sig_entries: Vec<CssStyleCacheEntry>,
     mut fast_elem_slots: Vec<u32>,
     mut fast_elem_entries: Vec<CssFastElemEntry>,
@@ -6157,35 +6208,36 @@ priv fn css_compute_single_element(
     // with no inline style, no presentational hints, no pseudo-elements, no --* decls, and not <html>
     let can_cache = !has_inline_style && !has_pres && before_ids.is_empty() && after_ids.is_empty()
         && !any_custom_prop && !is_html_elem
-    let sig_h: u64 = if can_cache { css_sig_hash(parent_sid, cp_scope, main_ids.view_of()) } else { 0u64 }
+    let sig_h64: u64 = if can_cache { css_sig_hash(parent_sid, cp_scope, main_ids.view_of()) } else { 0u64 }
+    let sig_h: u32 = (sig_h64 ^ (sig_h64 >> 32)).to_u32()
     if can_cache {
-        if sig_cache.get_view(sig_h) is .Some(eidxs) {
-            for ei in 0..eidxs.len() {
-                let eidx = eidxs[ei].to_u64()
-                if sig_entries[eidx].parent_sid == parent_sid
-                    && sig_entries[eidx].cp_scope == cp_scope
-                    && css_u32_slice_eq(sig_entries[eidx].rule_ids.view_of(), main_ids.view_of())
-                {
-                    node_style[idx] = sig_entries[eidx].style_id
-                    if fast_eligible {
-                        let cls_v: view str = tree.text_buf[fast_cls_s..fast_cls_e]
-                        let entry = CssFastElemEntry {
-                            parent_sid, grandparent_id: fast_gp, cp_scope, tag_id: node.tag_id,
-                            parent_tag_id: fast_ptag, flags_bits: fast_fbits,
-                            cls_str: cls_v.to_owned(), style_id: sig_entries[eidx].style_id
-                        }
-                        let cur_slot = fast_elem_slots[fast_slot]
-                        if cur_slot != DOM_NONE {
-                            fast_elem_entries[cur_slot.to_u64()] = move entry
-                        } else {
-                            let ne = fast_elem_entries.len().to_u32()
-                            fast_elem_entries.push(move entry)
-                            fast_elem_slots[fast_slot] = ne
-                        }
+        let cur = sig_cache.lookup(sig_h) ?? DOM_NONE
+        while cur != DOM_NONE {
+            let eidx = cur.to_u64()
+            if sig_entries[eidx].parent_sid == parent_sid
+                && sig_entries[eidx].cp_scope == cp_scope
+                && css_u32_slice_eq(sig_entries[eidx].rule_ids.view_of(), main_ids.view_of())
+            {
+                node_style[idx] = sig_entries[eidx].style_id
+                if fast_eligible {
+                    let cls_v: view str = tree.text_buf[fast_cls_s..fast_cls_e]
+                    let entry = CssFastElemEntry {
+                        parent_sid, grandparent_id: fast_gp, cp_scope, tag_id: node.tag_id,
+                        parent_tag_id: fast_ptag, flags_bits: fast_fbits,
+                        cls_str: cls_v.to_owned(), style_id: sig_entries[eidx].style_id
                     }
-                    return false
+                    let cur_slot = fast_elem_slots[fast_slot]
+                    if cur_slot != DOM_NONE {
+                        fast_elem_entries[cur_slot.to_u64()] = move entry
+                    } else {
+                        let ne = fast_elem_entries.len().to_u32()
+                        fast_elem_entries.push(move entry)
+                        fast_elem_slots[fast_slot] = ne
+                    }
                 }
+                return false
             }
+            cur = sig_entries[eidx].next
         }
     }
 
@@ -6269,20 +6321,16 @@ priv fn css_compute_single_element(
     node_style[idx] = sid
 
     if can_cache {
+        let prev_head = sig_cache.lookup(sig_h) ?? DOM_NONE
         let eidx = sig_entries.len().to_u32()
         sig_entries.push(CssStyleCacheEntry {
             parent_sid
             cp_scope
             rule_ids: main_ids.clone()
             style_id: sid
+            next: prev_head
         })
-        if sig_cache.get_view(sig_h) is .Some(existing) {
-            let updated = existing.to_owned()
-            updated.push(eidx)
-            sig_cache.insert(sig_h, updated)
-        } else {
-            sig_cache.insert(sig_h, [eidx])
-        }
+        sig_cache.insert(sig_h, eidx)
         if fast_eligible {
             let cls_v: view str = tree.text_buf[fast_cls_s..fast_cls_e]
             let entry = CssFastElemEntry {
@@ -6321,7 +6369,7 @@ pub struct CssStyleSession {
     pub before_styles: Map<u32, u32>
     pub after_styles: Map<u32, u32>
     node_props: CssNodePropStore
-    sig_cache: Map<u64, Vec<u32>>
+    sig_cache: Map<u32, u32>
     sig_entries: Vec<CssStyleCacheEntry>
     fast_elem_slots: Vec<u32>
     fast_elem_entries: Vec<CssFastElemEntry>

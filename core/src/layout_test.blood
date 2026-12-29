@@ -2626,6 +2626,251 @@ test "gh15 block-in-inline splitting exact repro, nesting, links, tables, chrome
     assert w_atom.children[0].kind == BoxKind.TextLine
 }
 
+test "gh30 table inside display table wrapper renders cleanly between headings" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica,sans-serif;font-size:12pt">
+      <h1 id="before">Before</h1>
+      <figure id="fig" style="display:table">
+        <table id="inner">
+          <tr><td id="r1">Row 1</td></tr>
+          <tr><td id="r2">Row 2</td></tr>
+        </table>
+      </figure>
+      <h1 id="after">After</h1>
+      <div id="wrap2" style="display:table">
+        <table id="inner2">
+          <tr><td id="c1">Alpha Col</td><td id="c2">Beta Col</td></tr>
+        </table>
+        <div id="cap2">Figure caption</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let before = lt_must_id(lo, "before")
+    let fig = lt_must_id(lo, "fig")
+    let inner = lt_must_id(lo, "inner")
+    let r1 = lt_must_id(lo, "r1")
+    let r2 = lt_must_id(lo, "r2")
+    let after = lt_must_id(lo, "after")
+
+    assert fig.kind == BoxKind.Table
+    assert inner.kind == BoxKind.Table
+    assert r1.rect.h > 8.0 && r2.rect.h > 8.0
+    assert r2.rect.y >= r1.rect.y + r1.rect.h - 0.5
+    assert fig.rect.h >= inner.rect.h - 0.5
+    assert fig.rect.y >= before.rect.y + before.rect.h - 0.5
+    assert after.rect.y >= fig.rect.y + fig.rect.h - 0.5
+
+    // Multi-column inner table inside auto-width display:table wrapper sums columns (doesn't squeeze)
+    let c1 = lt_must_id(lo, "c1")
+    let c2 = lt_must_id(lo, "c2")
+    let cap2 = lt_must_id(lo, "cap2")
+    assert c2.rect.x >= c1.rect.x + c1.rect.w - 0.5
+    assert lt_approx(c1.rect.y, c2.rect.y, 0.5)
+    assert cap2.rect.y >= c1.rect.y + c1.rect.h - 0.5
+}
+
+test "gh17 auto table fixed widths on spanning cells do not override percentage widths" {
+    let html = """
+    <html><body style="margin:0;font-family:Helvetica,sans-serif;font-size:10pt">
+      <table id="t" width="600" style="width:100%; border-collapse:collapse">
+        <tr>
+          <td id="a" colspan="2" style="width:20%; border:1px solid black">A</td>
+          <td id="b" colspan="2" style="width:20%; border:1px solid black">B</td>
+          <td id="c" colspan="2" style="width:20%; border:1px solid black">C</td>
+          <td id="d" colspan="2" style="width:20%; border:1px solid black">D</td>
+          <td id="e" style="width:20%; border:1px solid black">E</td>
+        </tr>
+        <tr>
+          <td id="f" colspan="3" style="width:150pt; border:1px solid black">F</td>
+          <td id="g" colspan="2" style="width:110pt; border:1px solid black">G</td>
+          <td id="h" colspan="2" style="width:115pt; border:1px solid black">H</td>
+          <td id="i" colspan="2" style="width:170pt; border:1px solid black">I</td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let tbl = lt_must_id(lo, "t")
+    let ca = lt_must_id(lo, "a")
+    let cb = lt_must_id(lo, "b")
+    let cc = lt_must_id(lo, "c")
+    let cd = lt_must_id(lo, "d")
+    let ce = lt_must_id(lo, "e")
+    let cf = lt_must_id(lo, "f")
+    let cg = lt_must_id(lo, "g")
+    let ch = lt_must_id(lo, "h")
+    let ci = lt_must_id(lo, "i")
+
+    // Row 0: A, B, C, D, E must each be 20% of the table width (equal, E does not collapse!)
+    let w20 = tbl.rect.w * 0.2
+    assert lt_approx(ca.rect.w, w20, 1.5)
+    assert lt_approx(cb.rect.w, w20, 1.5)
+    assert lt_approx(cc.rect.w, w20, 1.5)
+    assert lt_approx(cd.rect.w, w20, 1.5)
+    assert lt_approx(ce.rect.w, w20, 1.5)
+    // Row 1: F=30%, G=20%, H=20%, I=30%
+    assert lt_approx(cf.rect.w, tbl.rect.w * 0.3, 1.5)
+    assert lt_approx(cg.rect.w, tbl.rect.w * 0.2, 1.5)
+    assert lt_approx(ch.rect.w, tbl.rect.w * 0.2, 1.5)
+    assert lt_approx(ci.rect.w, tbl.rect.w * 0.3, 1.5)
+}
+
+test "gh33 max-height and min-height on img preserve aspect ratio" {
+    // 100x200 PNG -> intrinsic 75pt x 150pt (aspect ratio 0.5)
+    let uri = lt_make_rgb_png_data_uri(100u32, 200u32)
+    let html = "<html><body style=\"margin:0\"><img id=\"blk1\" style=\"display:block;max-height:100px\" src=\"$uri\"><img id=\"blk2\" style=\"display:block;max-width:100%;max-height:100px\" src=\"$uri\"><div><img id=\"inl\" style=\"max-height:100px\" src=\"$uri\"></div><img id=\"both\" style=\"display:block;max-width:40px;max-height:100px\" src=\"$uri\"><img id=\"minh\" style=\"display:block;min-height:240px\" src=\"$uri\"></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+
+    let blk1 = lt_must_id(lo, "blk1")
+    let blk2 = lt_must_id(lo, "blk2")
+    let inl = lt_must_id(lo, "inl")
+    let both = lt_must_id(lo, "both")
+    let minh = lt_must_id(lo, "minh")
+
+    // max-height: 100px (75pt) scales width to 50px (37.5pt)
+    assert lt_approx(blk1.rect.w, 37.5, 0.5)
+    assert lt_approx(blk1.rect.h, 75.0, 0.5)
+    assert lt_approx(blk2.rect.w, 37.5, 0.5)
+    assert lt_approx(blk2.rect.h, 75.0, 0.5)
+    assert lt_approx(inl.rect.w, 37.5, 0.5)
+    assert lt_approx(inl.rect.h, 75.0, 0.5)
+    // Both max-width: 40px (30pt) and max-height: 100px (75pt) -> 30pt x 60pt
+    assert lt_approx(both.rect.w, 30.0, 0.5)
+    assert lt_approx(both.rect.h, 60.0, 0.5)
+    // min-height: 240px (180pt) scales width to 90pt
+    assert lt_approx(minh.rect.w, 90.0, 0.5)
+    assert lt_approx(minh.rect.h, 180.0, 0.5)
+}
+
+test "gh34 svg data uri img with only height set preserves intrinsic aspect ratio" {
+    let svg_wh = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\"><rect width=\"200\" height=\"100\" fill=\"#06c\"/></svg>"
+    let svg_vb = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><rect width=\"200\" height=\"100\" fill=\"#c60\"/></svg>"
+    let u_wh = "data:image/svg+xml;base64,${lt_base64_encode(std.bytes.of_str(svg_wh).view_of())}"
+    let u_vb = "data:image/svg+xml;base64,${lt_base64_encode(std.bytes.of_str(svg_vb).view_of())}"
+
+    let html = "<html><body style=\"margin:0\"><div><img id=\"inl_wh\" style=\"height:50px\" src=\"$u_wh\"><img id=\"inl_vb\" style=\"height:50px\" src=\"$u_vb\"></div><img id=\"blk_wh\" style=\"display:block;height:50px\" src=\"$u_wh\"><div style=\"display:flex\"><img id=\"flx_row\" style=\"height:50px\" src=\"$u_wh\"><img id=\"flx_vb\" style=\"height:50px\" src=\"$u_vb\"></div><div style=\"display:flex;flex-direction:column;align-items:flex-start\"><img id=\"flx_col\" style=\"height:50px\" src=\"$u_wh\"></div></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+
+    let ids = ["inl_wh", "inl_vb", "blk_wh", "flx_row", "flx_vb", "flx_col"]
+    for i in 0..ids.len() {
+        let b = lt_must_id(lo, ids[i])
+        // 200x100 SVG at height: 50px (37.5pt) -> 100px x 50px (75pt x 37.5pt)
+        assert lt_approx(b.rect.w, 75.0, 0.5)
+        assert lt_approx(b.rect.h, 37.5, 0.5)
+    }
+}
+
+test "gh35 rtl list markers outside inside nested margin-right and negative text-indent" {
+    let html = """
+    <html lang="he" dir="rtl"><body style="margin:0;font-family:Helvetica,sans-serif;font-size:12pt">
+      <section style="direction:rtl">
+        <p>Intro paragraph.</p>
+        <ol id="ol1" style="margin:0;padding:0 18pt">
+          <li id="li1">First item that is long enough to wrap onto a second line for checking alignment in rtl</li>
+          <li id="li2">Second item</li>
+          <li id="li3">Third item<ol id="ol_nested"><li id="li_nested">Nested item</li></ol></li>
+        </ol>
+        <ol id="ol_in" style="margin:0;padding:0;list-style-position:inside">
+          <li id="li_in">Inside ordered item</li>
+        </ol>
+        <ul id="ul_out" style="margin:0;padding:0 18pt">
+          <li id="uli_out">Outside bullet item</li>
+        </ul>
+        <ul id="ul_in" style="margin:0;padding:0;list-style-position:inside">
+          <li id="uli_in">Inside bullet item</li>
+        </ul>
+        <ul id="ul_mr" style="margin:0;padding:0;list-style:none">
+          <li id="li_mr" style="margin-right:24pt">Margin right item</li>
+          <li id="li_hang_rtl" style="margin-right:24pt;text-indent:-24pt">Hanging first line word word word word word word word word word word word</li>
+        </ul>
+      </section>
+      <ul id="ul_ltr" style="direction:ltr;margin:0;padding:0 0 0 24pt;list-style:none">
+        <li id="li_hang_ltr" style="text-indent:-24pt">Hanging ltr first line word word word word word word word word word word word</li>
+      </ul>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+
+    // 1. Outer RTL ordered list markers sit to the RIGHT of each <li> right edge
+    let li1 = lt_must_id(lo, "li1")
+    let li2 = lt_must_id(lo, "li2")
+    let li3 = lt_must_id(lo, "li3")
+    let m1 = lt_runs(li1, lo)
+    let m2 = lt_runs(li2, lo)
+    let m3 = lt_runs(li3, lo)
+    assert m1.len() == 1u64 && m2.len() == 1u64 && m3.len() == 1u64
+    let li1_right = li1.rect.x + li1.rect.w
+    assert m1[0].x > li1_right
+    assert lt_approx(m1[0].x, m2[0].x, 0.5)
+    assert lt_approx(m1[0].x, m3[0].x, 0.5)
+
+    // 2. Nested RTL <ol> uses default UA padding on the RIGHT, insetting nested item & marker from outer
+    let ol_nested = lt_must_id(lo, "ol_nested")
+    let ol_n_pad = box_padding(ol_nested, lo.edge_pool)
+    assert ol_n_pad.right >= 29.0 && ol_n_pad.left <= 0.5
+    let li_nested = lt_must_id(lo, "li_nested")
+    let mn = lt_runs(li_nested, lo)
+    assert mn.len() == 1u64
+    let nested_right = li_nested.rect.x + li_nested.rect.w
+    assert mn[0].x > nested_right
+    assert mn[0].x < m1[0].x - 20.0
+
+    // 3. RTL list-style-position: inside puts ordered marker at inline-start (right) edge & shifts text left
+    let li_in = lt_must_id(lo, "li_in")
+    let m_in = lt_runs(li_in, lo)
+    let t_in = lt_runs(li_in.children[0], lo)
+    assert m_in.len() == 1u64 && !t_in.is_empty()
+    let li_in_right = li_in.rect.x + li_in.rect.w
+    assert m_in[0].x > li_in_right - 30.0 && m_in[0].x + m_in[0].width <= li_in_right + 0.5
+    assert t_in[t_in.len() - 1u64].x + t_in[t_in.len() - 1u64].width <= m_in[0].x + 0.5
+
+    // 4. RTL unordered outside bullet sits at local cx > cr.w; inside bullet sits inside near right edge
+    let uli_out = lt_must_id(lo, "uli_out")
+    assert uli_out.extra_id != BOX_EXTRA_NONE
+    let u_out_cmds = lo.extras[uli_out.extra_id.to_u64()].svg_commands
+    assert !u_out_cmds.is_empty()
+    let out_bullet_x = -1.0
+    if u_out_cmds[0] is DrawCommand.DrawPath { path } {
+        if !path.ops.is_empty() && path.ops[0] is PathOp.MoveTo { x, .. } {
+            out_bullet_x = x
+        }
+    }
+    assert out_bullet_x > uli_out.rect.w
+
+    let uli_in = lt_must_id(lo, "uli_in")
+    assert uli_in.extra_id != BOX_EXTRA_NONE
+    let u_in_cmds = lo.extras[uli_in.extra_id.to_u64()].svg_commands
+    assert !u_in_cmds.is_empty()
+    let in_bullet_x = -1.0
+    if u_in_cmds[0] is DrawCommand.DrawPath { path } {
+        if !path.ops.is_empty() && path.ops[0] is PathOp.MoveTo { x, .. } {
+            in_bullet_x = x
+        }
+    }
+    assert in_bullet_x > uli_in.rect.w - 15.0 && in_bullet_x <= uli_in.rect.w + 0.5
+
+    // 5. margin-right on <li> in RTL insets right edge by 24pt
+    let li_mr = lt_must_id(lo, "li_mr")
+    assert lt_approx(li_mr.rect.x + li_mr.rect.w, 400.0 - 24.0, 0.5)
+
+    // 6. Negative text-indent on <li> hangs first line past second line in both RTL and LTR
+    let li_hr = lt_must_id(lo, "li_hang_rtl")
+    assert li_hr.children.len() >= 2u64
+    let hr0 = lt_runs(li_hr.children[0], lo)
+    let hr1 = lt_runs(li_hr.children[1], lo)
+    let hr0_end = hr0[hr0.len() - 1u64].x + hr0[hr0.len() - 1u64].width
+    let hr1_end = hr1[hr1.len() - 1u64].x + hr1[hr1.len() - 1u64].width
+    assert hr0_end > hr1_end + 15.0
+
+    let li_hl = lt_must_id(lo, "li_hang_ltr")
+    assert li_hl.children.len() >= 2u64
+    let hl0 = lt_runs(li_hl.children[0], lo)
+    let hl1 = lt_runs(li_hl.children[1], lo)
+    assert hl0[0].x < hl1[0].x - 15.0
+}
+
+
 
 
 

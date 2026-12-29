@@ -1053,6 +1053,11 @@ pub struct LinearGradient {
     pub stops: Vec<GradientStop>
     pub repeating: bool = false
     pub corner_dir: u8 = 0u8
+    pub has_coords: bool = false
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub x2: f64 = 1.0
+    pub y2: f64 = 0.0
 }
 
 pub struct RadialGradient {
@@ -1933,14 +1938,25 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
 pub struct StylePool {
     pub styles: Vec<ComputedStyle>
     pub minimal_line_style_id: u32
-    priv buckets: Map<u64, Vec<u32>>
+    priv buckets: Map<u32, u32>
+    priv next: Vec<u32>
+}
+
+pub fn StylePool.empty() -> StylePool {
+    StylePool {
+        styles: []
+        minimal_line_style_id: 0u32
+        buckets: Map.new<u32, u32>()
+        next: []
+    }
 }
 
 pub fn StylePool.new() -> StylePool {
     let pool = StylePool {
         styles: []
         minimal_line_style_id: 1u32
-        buckets: Map.new<u64, Vec<u32>>()
+        buckets: Map.new<u32, u32>()
+        next: []
     }
     let _ = pool.intern(ComputedStyle.default())
     let min_line = ComputedStyle.default()
@@ -1959,24 +1975,20 @@ pub fn StylePool.get(pool: StylePool, id: u32) -> ComputedStyle {
 }
 
 pub fn StylePool.intern(mut pool: StylePool, move s: ComputedStyle) -> u32 {
-    let h = computed_style_hash(s)
-    if pool.buckets.get_view(h) is .Some(bkt) {
-        for i in 0..bkt.len() {
-            let sid = bkt[i]
-            if computed_style_eq(pool.styles[sid.to_u64()], s) {
-                return sid
-            }
+    let h64 = computed_style_hash(s)
+    let h = (h64 ^ (h64 >> 32)).to_u32()
+    let head = pool.buckets.lookup(h) ?? DOM_NONE
+    let cur = head
+    while cur != DOM_NONE {
+        if computed_style_eq(pool.styles[cur.to_u64()], s) {
+            return cur
         }
-        let new_id = pool.styles.len().to_u32()
-        pool.styles.push(move s)
-        let updated = bkt.to_owned()
-        updated.push(new_id)
-        pool.buckets.insert(h, updated)
-        return new_id
+        cur = pool.next[cur.to_u64()]
     }
     let new_id = pool.styles.len().to_u32()
     pool.styles.push(move s)
-    pool.buckets.insert(h, [new_id])
+    pool.next.push(head)
+    pool.buckets.insert(h, new_id)
     new_id
 }
 
@@ -2139,6 +2151,9 @@ pub struct TextRun {
     pub actual_text: bool = false
     pub y_offsets: Vec<f32> = []
     pub pos_marks: bool = false
+    pub stroke_color: Option<Color> = .None
+    pub stroke_width: f64 = 0.0
+    pub stroke_line_join: LineJoin = LineJoin.Miter
 }
 
 // ============================================================================
@@ -2244,6 +2259,8 @@ pub struct VectorPath {
     pub fill_opacity: f64
     pub stroke_opacity: f64
     pub fill_radial_gradient: Option<RadialGradient> = .None
+    pub stroke_gradient: Option<LinearGradient> = .None
+    pub stroke_radial_gradient: Option<RadialGradient> = .None
 }
 
 pub fn VectorPath.empty() -> VectorPath {
@@ -2366,13 +2383,23 @@ priv fn box_edges_hash(e: BoxEdges) -> u64 {
 
 pub struct EdgePool {
     pub edges: Vec<BoxEdges>
-    priv buckets: Map<u64, Vec<u32>>
+    priv buckets: Map<u32, u32>
+    priv next: Vec<u32>
+}
+
+pub fn EdgePool.empty() -> EdgePool {
+    EdgePool {
+        edges: []
+        buckets: Map.new<u32, u32>()
+        next: []
+    }
 }
 
 pub fn EdgePool.new() -> EdgePool {
     let p = EdgePool {
         edges: []
-        buckets: Map.new<u64, Vec<u32>>()
+        buckets: Map.new<u32, u32>()
+        next: []
     }
     let _ = p.intern(BoxEdges.zero())
     p
@@ -2391,24 +2418,20 @@ pub fn EdgePool.intern(mut pool: EdgePool, e: BoxEdges) -> u32 {
     {
         return 0u32
     }
-    let h = box_edges_hash(e)
-    if pool.buckets.get_view(h) is .Some(bkt) {
-        for i in 0..bkt.len() {
-            let eid = bkt[i]
-            if box_edges_eq(pool.edges[eid.to_u64()], e) {
-                return eid
-            }
+    let h64 = box_edges_hash(e)
+    let h = (h64 ^ (h64 >> 32)).to_u32()
+    let head = pool.buckets.lookup(h) ?? DOM_NONE
+    let cur = head
+    while cur != DOM_NONE {
+        if box_edges_eq(pool.edges[cur.to_u64()], e) {
+            return cur
         }
-        let new_id = pool.edges.len().to_u32()
-        pool.edges.push(e.clone())
-        let updated = bkt.to_owned()
-        updated.push(new_id)
-        pool.buckets.insert(h, updated)
-        return new_id
+        cur = pool.next[cur.to_u64()]
     }
     let new_id = pool.edges.len().to_u32()
     pool.edges.push(e.clone())
-    pool.buckets.insert(h, [new_id])
+    pool.next.push(head)
+    pool.buckets.insert(h, new_id)
     new_id
 }
 

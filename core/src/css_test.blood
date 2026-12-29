@@ -1948,3 +1948,141 @@ test "css numbers read as the correctly rounded value and refuse what is not a n
         assert css_parse_f64(s) == .Some(std.num.parse_f64(s)?)
     }
 }
+
+test "issue 31 unsupported pseudo-elements never match elements while comma siblings and ::before/::after still work" {
+    let css = """
+        ::placeholder { display: flex; color: #ff0000; }
+        ::-webkit-datetime-edit { display: inline-flex; }
+        ::-moz-focus-inner { padding: 99pt; }
+        ::file-selector-button { background-color: #00ff00; }
+        input::placeholder { display: none; }
+        div > ::placeholder { color: #0000ff; }
+        ::selection { color: #ffff00; }
+        div::before span { color: #800080; }
+        ::placeholder, .real { color: #123456; }
+        ::-webkit-search-decoration, #target { font-weight: 700; }
+        #badge::before { content: "["; }
+        #badge::after { content: "]"; }
+    """
+    let html = """
+        <div id="wrap">
+            <p id="p1">Paragraph 1</p>
+            <p id="p2" class="real">Paragraph 2</p>
+            <span id="target">Target</span>
+            <input id="inp" type="text">
+            <span id="badge">Hi</span>
+        </div>
+    """
+    let dom = parse_html(html)
+    let sheet = parse_stylesheet(css)
+    let st = compute_styles(dom, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    let sw = st.style_of(css_find_id(dom, "wrap"))
+    let sp1 = st.style_of(css_find_id(dom, "p1"))
+    let sp2 = st.style_of(css_find_id(dom, "p2"))
+    let stg = st.style_of(css_find_id(dom, "target"))
+    let sinp = st.style_of(css_find_id(dom, "inp"))
+    let sbadge_id = css_find_id(dom, "badge")
+
+    // Unsupported pseudo-elements must NOT turn elements into flex/inline-flex/none or apply styles
+    assert sw.display == Display.Block
+    assert sp1.display == Display.Block
+    assert sp1.color == Color.black()
+    assert css_test_approx(sp1.padding_left.resolve(0.0), 0.0)
+    assert sinp.display == Display.InlineBlock
+
+    // Valid selectors in comma-separated lists with unsupported pseudo-elements still match
+    assert sp2.display == Display.Block
+    assert sp2.color == Color.rgb(0x12, 0x34, 0x56)
+    assert stg.font_weight == 700
+    assert stg.color == Color.black()
+
+    // Direct selector matching API
+    let p1_id = css_find_id(dom, "p1")
+    assert !matches_selector(dom, p1_id, "::placeholder")
+    assert !matches_selector(dom, p1_id, "::-webkit-datetime-edit")
+    assert !matches_selector(dom, p1_id, "::file-selector-button")
+    assert !matches_selector(dom, p1_id, "p::placeholder")
+    assert matches_selector(dom, p1_id, "::placeholder, p")
+
+    // Supported ::before and ::after continue working identically
+    assert st.before_style_id(sbadge_id) is .Some(_)
+    assert st.after_style_id(sbadge_id) is .Some(_)
+}
+
+test "issue 35 logical inline properties and UA list indentation resolve with inherited dir rtl" {
+    let css = """
+        #ol_custom { padding-inline-start: 20px; }
+        #ol_zero { padding-inline-start: 0; }
+        #box_rtl {
+            padding-inline: 10pt 20pt;
+            margin-inline-start: 14pt;
+            margin-inline-end: 6pt;
+            border-inline-start: 3pt solid #c8102e;
+            border-inline-end-width: 5pt;
+            border-inline-end-style: dashed;
+            border-inline-end-color: #0044cc;
+        }
+        #box_bdr { border-inline-width: 4pt; border-inline-style: solid; border-inline-color: #112233; }
+    """
+    let html = """
+        <div id="ltr_wrap">
+            <ol id="ol_ltr"><li>One</li></ol>
+            <dd id="dd_ltr">Def</dd>
+        </div>
+        <div id="rtl_wrap" dir="rtl">
+            <ol id="ol_rtl"><li>One</li></ol>
+            <ol id="ol_custom"><li>Two</li></ol>
+            <ol id="ol_zero"><li>Three</li></ol>
+            <dd id="dd_rtl">Def</dd>
+            <div id="box_rtl">Box</div>
+            <div id="box_bdr">Bdr</div>
+        </div>
+    """
+    let dom = parse_html(html)
+    let sheet = parse_stylesheet(css)
+    let st = compute_styles(dom, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    // LTR UA defaults: padding-left = 40px (30pt), padding-right = 0
+    let ol_ltr = st.style_of(css_find_id(dom, "ol_ltr"))
+    assert ol_ltr.direction == Direction.Ltr
+    assert css_test_approx(ol_ltr.padding_left.resolve(0.0), 30.0)
+    assert css_test_approx(ol_ltr.padding_right.resolve(0.0), 0.0)
+    let dd_ltr = st.style_of(css_find_id(dom, "dd_ltr"))
+    assert css_test_approx(dd_ltr.margin_left.resolve(0.0), 30.0)
+    assert css_test_approx(dd_ltr.margin_right.resolve(0.0), 0.0)
+
+    // RTL inherited from ancestor <div dir="rtl">: UA <ol> padding-inline-start -> padding-right = 30pt, padding-left = 0
+    let ol_rtl = st.style_of(css_find_id(dom, "ol_rtl"))
+    assert ol_rtl.direction == Direction.Rtl
+    assert css_test_approx(ol_rtl.padding_right.resolve(0.0), 30.0)
+    assert css_test_approx(ol_rtl.padding_left.resolve(0.0), 0.0)
+
+    // Author padding-inline-start overrides UA cleanly with zero phantom padding-left
+    let ol_cust = st.style_of(css_find_id(dom, "ol_custom"))
+    assert css_test_approx(ol_cust.padding_right.resolve(0.0), 15.0)
+    assert css_test_approx(ol_cust.padding_left.resolve(0.0), 0.0)
+
+    let ol_zero = st.style_of(css_find_id(dom, "ol_zero"))
+    assert css_test_approx(ol_zero.padding_right.resolve(0.0), 0.0)
+    assert css_test_approx(ol_zero.padding_left.resolve(0.0), 0.0)
+
+    // <dd> inherits RTL -> margin-right = 30pt, margin-left = 0
+    let dd_rtl = st.style_of(css_find_id(dom, "dd_rtl"))
+    assert css_test_approx(dd_rtl.margin_right.resolve(0.0), 30.0)
+    assert css_test_approx(dd_rtl.margin_left.resolve(0.0), 0.0)
+
+    // Logical padding-inline, margin-inline-start/end, border-inline-start/end-* in inherited RTL
+    let br = st.style_of(css_find_id(dom, "box_rtl"))
+    assert css_test_approx(br.padding_right.resolve(0.0), 10.0)
+    assert css_test_approx(br.padding_left.resolve(0.0), 20.0)
+    assert css_test_approx(br.margin_right.resolve(0.0), 14.0)
+    assert css_test_approx(br.margin_left.resolve(0.0), 6.0)
+    assert css_test_approx(br.border_right.width, 3.0) && br.border_right.style == BorderStyle.Solid
+    assert css_test_approx(br.border_left.width, 5.0) && br.border_left.style == BorderStyle.Dashed
+    assert br.border_left.color == Color.rgb(0x00, 0x44, 0xcc)
+
+    let bb = st.style_of(css_find_id(dom, "box_bdr"))
+    assert css_test_approx(bb.border_left.width, 4.0) && css_test_approx(bb.border_right.width, 4.0)
+    assert bb.border_left.style == BorderStyle.Solid && bb.border_right.color == Color.rgb(0x11, 0x22, 0x33)
+}

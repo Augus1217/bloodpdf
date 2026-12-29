@@ -1164,8 +1164,40 @@ priv fn font_parse_gsub_liga(
             }
         }
     }
-    entries.sort_by { a, c => a.key.cmp(c.key) }
+    if entries.len() > 1 {
+        let packed: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let d16 = (e.delta.to_i32() & 0xFFFFi32).to_u64()
+            packed.push((e.key.to_u64() << 32) | (e.lig_gid.to_u64() << 16) | d16)
+        }
+        font_sort_u64(mut packed)
+        for i in 0..packed.len() {
+            let v = packed[i]
+            let raw_d = (v & 0xFFFFu64).to_i32()
+            let delta = (if raw_d >= 32768 { raw_d - 65536 } else { raw_d }).to_i16()
+            entries[i] = GsubLigaEntry { key: (v >> 32).to_u32(), lig_gid: ((v >> 16) & 0xFFFFu64).to_u16(), delta }
+        }
+    }
     entries
+}
+
+priv fn font_sort_u64(mut a: Vec<u64>) {
+    let n = a.len()
+    let gap: u64 = 1
+    while gap < n / 3 { gap = gap * 3 + 1 }
+    while gap > 0 {
+        for i in gap..n {
+            let v = a[i]
+            let j = i
+            while j >= gap && a[j - gap] > v {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = v
+        }
+        gap = gap / 3
+    }
 }
 
 priv fn font_lookup_gsub_liga(entries: [GsubLigaEntry], key: u32) -> Option<GsubLigaEntry> {
@@ -1227,7 +1259,17 @@ priv fn font_collect_ot_lookups(b: [u8], fl_off: u64, end: u64, tags: [u32]) -> 
             }
         }
     }
-    out.sort_by { a, c => a.0.cmp(c.0) }
+    if out.len() > 1 {
+        let packed: Vec<u64> = Vec.with_capacity<u64>(out.len())
+        for i in 0..out.len() {
+            packed.push((out[i].0.to_u64() << 32) | (i << 8) | out[i].1.to_u64())
+        }
+        font_sort_u64(mut packed)
+        for i in 0..packed.len() {
+            let v = packed[i]
+            out[i] = ((v >> 32).to_u16(), (v & 0xFFu64).to_u8())
+        }
+    }
     out
 }
 
@@ -2139,19 +2181,22 @@ priv struct FontOutTable {
 
 // Build valid subset cmap table (Format 4 BMP + optional Format 12 non-BMP)
 priv fn font_build_subset_cmap(entries: [GlyphUnicodeEntry]) -> Vec<u8> {
-    let pairs: Vec<GlyphUnicodeEntry> = Vec.with_capacity<GlyphUnicodeEntry>(entries.len())
+    let packed: Vec<u64> = Vec.with_capacity<u64>(entries.len())
     for i in 0..entries.len() {
-        if entries[i].codepoint <= 0x10FFFFu32 { pairs.push(entries[i]) }
+        if entries[i].codepoint <= 0x10FFFFu32 {
+            packed.push((entries[i].codepoint.to_u64() << 32) | i)
+        }
     }
-    pairs.sort_by { a, c => a.codepoint.cmp(c.codepoint) }
+    font_sort_u64(mut packed)
 
     // Deduplicate by codepoint & count BMP prefix
     let unique: Vec<GlyphUnicodeEntry> = []
     let bmp_n: u64 = 0
-    for i in 0..pairs.len() {
-        if unique.is_empty() || unique[unique.len() - 1].codepoint != pairs[i].codepoint {
-            if pairs[i].codepoint <= 0xFFFE { bmp_n += 1 }
-            unique.push(pairs[i])
+    for i in 0..packed.len() {
+        let e = entries[(packed[i] & 0xFFFF_FFFFu64)]
+        if unique.is_empty() || unique[unique.len() - 1].codepoint != e.codepoint {
+            if e.codepoint <= 0xFFFE { bmp_n += 1 }
+            unique.push(e)
         }
     }
     let has_non_bmp = bmp_n < unique.len()
@@ -3586,11 +3631,15 @@ priv fn ot_collect_script_feat_lookups(
         }
     }
     if out.len() > 1 {
-        out.sort_by { a, c => a.cmp(c) }
+        let packed: Vec<u64> = Vec.with_capacity<u64>(out.len())
+        for i in 0..out.len() { packed.push(out[i].to_u64()) }
+        font_sort_u64(mut packed)
+        out[0] = packed[0].to_u16()
         let w: u64 = 1
-        for r in 1..out.len() {
-            if out[r] != out[w - 1] {
-                out[w] = out[r]
+        for r in 1..packed.len() {
+            let v = packed[r].to_u16()
+            if v != out[w - 1] {
+                out[w] = v
                 w += 1
             }
         }

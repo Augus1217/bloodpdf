@@ -2458,6 +2458,165 @@ async function main() {
     }
   });
 
+  await test('GH #17, #22-#24, #30-#35: permanent E2E regression tests for all 10 issues', async () => {
+    const extractTextCoords = (pdfBytes) => {
+      const s = latin1.decode(pdfBytes);
+      const out = [];
+      let x = 0;
+      let y = 0;
+      for (const line of s.split(/\r?\n/)) {
+        const tm = line.match(/^1 0 0 1 (-?[\d.]+) (-?[\d.]+) Tm$/);
+        if (tm) {
+          x = parseFloat(tm[1]);
+          y = parseFloat(tm[2]);
+          continue;
+        }
+        const td = line.match(/^(-?[\d.]+) (-?[\d.]+) Td$/);
+        if (td) {
+          x += parseFloat(td[1]);
+          y += parseFloat(td[2]);
+          continue;
+        }
+        const tj = line.match(/^\((.*)\) Tj$/);
+        if (tj) out.push({ text: tj[1], x, y });
+      }
+      return out;
+    };
+
+    const engine = await createEngine();
+    try {
+      // #31: bare unsupported pseudo-elements must not act as universal selector
+      const r31 = engine.renderDetailed(
+        '<style>::placeholder { display: flex } ::-webkit-datetime-edit { display: inline-flex }</style>' +
+          '<div><p>ParaOne</p><p>ParaTwo</p><p>ParaThree</p></div>',
+        { compress: false }
+      );
+      assertValidPdf(r31.pdf, 'gh31');
+      const c31 = extractTextCoords(r31.pdf).filter((e) => /^Para(?:One|Two|Three)$/.test(e.text));
+      assert.equal(c31.length, 3, 'gh31 expected 3 paragraphs');
+      assert.ok(c31[0].y > c31[1].y + 5 && c31[1].y > c31[2].y + 5, 'gh31 paragraphs must stack vertically');
+
+      // #30: table inside display:table wrapper renders
+      const r30 = engine.renderDetailed(
+        '<h1>Before</h1><figure style="display:table"><table><tr><td>RowOne</td></tr><tr><td>RowTwo</td></tr></table></figure><h1>After</h1>',
+        { compress: false }
+      );
+      assertValidPdf(r30.pdf, 'gh30');
+      const t30 = latin1.decode(r30.pdf);
+      assert.ok(t30.includes('RowOne') && t30.includes('RowTwo'), 'gh30 inner table rows must render');
+
+      // #17: spanning cell fixed widths must not override percentage widths and collapse column E
+      const r17 = engine.renderDetailed(
+        '<table width="600" style="width:100%;border-collapse:collapse">' +
+          '<tr><td colspan="2" style="width:20%;border:1px solid #000">A</td>' +
+          '<td colspan="2" style="width:20%;border:1px solid #000">B</td>' +
+          '<td colspan="2" style="width:20%;border:1px solid #000">C</td>' +
+          '<td colspan="2" style="width:20%;border:1px solid #000">D</td>' +
+          '<td style="width:20%;border:1px solid #000">E</td></tr>' +
+          '<tr><td colspan="3" style="width:150pt;border:1px solid #000">F</td>' +
+          '<td colspan="2" style="width:110pt;border:1px solid #000">G</td>' +
+          '<td colspan="2" style="width:115pt;border:1px solid #000">H</td>' +
+          '<td colspan="2" style="width:170pt;border:1px solid #000">I</td></tr></table>',
+        { compress: false }
+      );
+      assertValidPdf(r17.pdf, 'gh17');
+      const c17 = Object.fromEntries(extractTextCoords(r17.pdf).map((e) => [e.text, e.x]));
+      for (const lbl of ['A', 'B', 'C', 'D', 'E']) {
+        assert.ok(Number.isFinite(c17[lbl]), `gh17 expected cell ${lbl}`);
+      }
+      const stepAB = c17.B - c17.A;
+      const stepDE = c17.E - c17.D;
+      assert.ok(Math.abs(stepAB - stepDE) < 5, `gh17 cells A-E should be evenly spaced (${stepAB} vs ${stepDE})`);
+
+      // #33: max-height on img preserves aspect ratio (100x200 PNG with max-height:100px -> 37.5pt x 75pt)
+      const png100x200 =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGQAAADICAAAAAA7VxsdAAAASklEQVR42u3NMQ0AAAgDsPnXg0As7OIgrYFmDkQikUgkEolEIpFIJBKJRCKRSCQSiUQikUgkEolEIpFIJJIHCQAAAAAAAAAAAFBZvz541kR8CpwAAAAASUVORK5CYII=';
+      const r33 = engine.renderDetailed(
+        `<img style="display:block;max-height:100px" src="${png100x200}">`,
+        { compress: false }
+      );
+      assertValidPdf(r33.pdf, 'gh33');
+      const t33 = latin1.decode(r33.pdf);
+      const cm33 = t33.match(/([\d.]+) 0 0 ([\d.]+) [\d.]+ [\d.]+ cm\n\/Im\d+ Do/);
+      assert.ok(cm33, 'gh33 expected image cm');
+      assert.ok(Math.abs(parseFloat(cm33[1]) - 37.5) < 0.5 && Math.abs(parseFloat(cm33[2]) - 75.0) < 0.5, `gh33 expected 37.5x75pt got ${cm33[1]}x${cm33[2]}`);
+
+      // #34: SVG <img> with only height set preserves 2:1 aspect ratio (200x100 SVG at height:50px -> 75pt x 37.5pt)
+      const svg200x100 =
+        'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDAiIGhlaWdodD0iMTAwIiB2aWV3Qm94PSIwIDAgMjAwIDEwMCI+PHJlY3Qgd2lkdGg9IjIwMCIgaGVpZ2h0PSIxMDAiIGZpbGw9Im5hdnkiLz48L3N2Zz4=';
+      const r34 = engine.renderDetailed(`<img style="height:50px" src="${svg200x100}">`, { compress: false });
+      assertValidPdf(r34.pdf, 'gh34');
+      const t34 = latin1.decode(r34.pdf);
+      assert.ok(/75(?:\.0+)? 37\.5 re/.test(t34), 'gh34 expected 75pt x 37.5pt SVG rect');
+
+      // #22: SVG gradient stroke emits PDF Pattern shading stroke
+      const r22 = engine.renderDetailed(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60">' +
+          '<defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>' +
+          '<path d="M10 10C100 10 200 50 290 50" fill="none" stroke="url(#g)" stroke-width="16"/></svg>',
+        { compress: false }
+      );
+      assertValidPdf(r22.pdf, 'gh22');
+      const t22 = latin1.decode(r22.pdf);
+      assert.ok(t22.includes('/Pattern CS') && t22.includes('SCN'), 'gh22 expected /Pattern CS + SCN gradient stroke');
+
+      // #23: SVG clipPath with zero-height rect clips completely (red stroke must not appear)
+      const r23 = engine.renderDetailed(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60">' +
+          '<defs><clipPath id="c"><rect x="0" y="60" width="300" height="0"/></clipPath></defs>' +
+          '<path d="M10 30H290" fill="none" stroke="#080" stroke-width="16"/>' +
+          '<path d="M10 30H290" fill="none" stroke="#f00" stroke-width="16" clip-path="url(#c)"/></svg>',
+        { compress: false }
+      );
+      assertValidPdf(r23.pdf, 'gh23');
+      const t23 = latin1.decode(r23.pdf);
+      assert.ok(!t23.includes('1 0 0 RG'), 'gh23 red clipped path must not be drawn');
+
+      // #24: SVG <text fill="none" stroke="#fff" stroke-width="5"> emits 1 Tr stroke-only text
+      const r24 = engine.renderDetailed(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60">' +
+          '<text x="150" y="40" font-size="30" text-anchor="middle" fill="none" stroke="#fff" stroke-width="5">Label</text></svg>',
+        { compress: false }
+      );
+      assertValidPdf(r24.pdf, 'gh24');
+      const t24 = latin1.decode(r24.pdf);
+      assert.ok(t24.includes('1 Tr') && t24.includes('(Label) Tj'), 'gh24 expected stroked SVG text with 1 Tr');
+
+      // #32: list marker preserved when bare-text <li> splits across pages
+      const longClause = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor. '.repeat(20);
+      const r32 = engine.renderDetailed(
+        `<div style="height:225mm"></div><ol start="8"><li>Short item.</li><li>${longClause}</li><li>Last item.</li></ol>`,
+        { compress: false }
+      );
+      assertValidPdf(r32.pdf, 'gh32');
+      assert.ok(r32.pageCount >= 2, 'gh32 expected split across >=2 pages');
+      const t32 = latin1.decode(r32.pdf);
+      assert.ok(
+        t32.includes('(8. ) Tj') && t32.includes('(9. ) Tj') && t32.includes('(10. ) Tj'),
+        'gh32 markers 8., 9., 10. must all render'
+      );
+
+      // #35: RTL ordered list markers render on the right side (x > 400pt on A4), not at left (~52pt)
+      const r35 = engine.renderDetailed(
+        '<!doctype html><html lang="he" dir="rtl"><body><section style="direction:rtl"><p>Intro</p>' +
+          '<ol style="margin:0;padding:0 1.5rem"><li>First item</li><li>Second item</li><li>Third item<ol><li>Nested</li></ol></li></ol>' +
+          '</section></body></html>',
+        { pageSize: 'A4', margin: { top: '40px', bottom: '72px', left: '56px', right: '56px' }, compress: false }
+      );
+      assertValidPdf(r35.pdf, 'gh35');
+      const markerXs = extractTextCoords(r35.pdf)
+        .filter((e) => e.text === '.1' || e.text === '1.')
+        .map((e) => e.x);
+      assert.ok(markerXs.length >= 2, `gh35 expected outer and nested marker 1, got ${markerXs.length}`);
+      for (const x of markerXs) {
+        assert.ok(x > 400, `gh35 RTL marker must sit on right side (>400pt), got x=${x}`);
+      }
+      assert.ok(markerXs[1] < markerXs[0] - 10, `gh35 nested RTL marker (${markerXs[1]}) must inset left from outer (${markerXs[0]})`);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 

@@ -637,16 +637,17 @@ priv struct PageResourceTracker {
     gs_list: Vec<AlphaPair>
     gs_obj_ids: Vec<u32>
     shading_obj_ids: Vec<u32>
+    pattern_obj_ids: Vec<u32>
     form_obj_ids: Vec<u32>
     defer_gs_objects: bool
 }
 
 priv fn tracker_new() -> PageResourceTracker {
-    PageResourceTracker { gs_list: [], gs_obj_ids: [], shading_obj_ids: [], form_obj_ids: [], defer_gs_objects: false }
+    PageResourceTracker { gs_list: [], gs_obj_ids: [], shading_obj_ids: [], pattern_obj_ids: [], form_obj_ids: [], defer_gs_objects: false }
 }
 
 priv fn tracker_new_deferred() -> PageResourceTracker {
-    PageResourceTracker { gs_list: [], gs_obj_ids: [], shading_obj_ids: [], form_obj_ids: [], defer_gs_objects: true }
+    PageResourceTracker { gs_list: [], gs_obj_ids: [], shading_obj_ids: [], pattern_obj_ids: [], form_obj_ids: [], defer_gs_objects: true }
 }
 
 priv fn clamp_alpha_milli(a: f64) -> u16 {
@@ -1014,28 +1015,35 @@ priv fn emit_linear_gradient_shading(
 
     let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
 
-    // CSS Images L3 §3.2.1: corner keywords (`to bottom right`, etc.) are perpendicular to
-    // the neighboring-corner diagonal; angle_deg: 0 = to top, 90 = to right, 180 = to bottom.
-    let dx = 0.0
-    let dy = 0.0
-    if grad.corner_dir >= 1u8 && grad.corner_dir <= 4u8 {
-        let diag = std.f64.sqrt(rect.w * rect.w + rect.h * rect.h)
-        let ux = if diag > 1.0e-9 { rect.h / diag } else { 0.7071067811865475 }
-        let uy = if diag > 1.0e-9 { rect.w / diag } else { 0.7071067811865475 }
-        dx = if grad.corner_dir <= 2u8 { ux } else { -ux }
-        dy = if grad.corner_dir == 1u8 || grad.corner_dir == 4u8 { uy } else { -uy }
-    } else {
-        let rad = grad.angle_deg * (std.f64.PI / 180.0)
-        dx = std.f64.sin(rad)
-        dy = std.f64.cos(rad)
-    }
-    let abs_dx = if dx < 0.0 { -dx } else { dx }
-    let abs_dy = if dy < 0.0 { -dy } else { dy }
-    let half_len = (rect.w * abs_dx + rect.h * abs_dy) * 0.5
     let pdf_bottom = page_h - rect.y - rect.h
-    let cx = rect.x + rect.w * 0.5
-    let cy = pdf_bottom + rect.h * 0.5
-    let coords: [f64; 4] = [cx - dx * half_len, cy - dy * half_len, cx + dx * half_len, cy + dy * half_len]
+    let coords: [f64; 4] = if grad.has_coords {
+        if std.f64.hypot(grad.x2 - grad.x1, grad.y2 - grad.y1) < 1.0e-6 {
+            return .None
+        }
+        [grad.x1, page_h - grad.y1, grad.x2, page_h - grad.y2]
+    } else {
+        // CSS Images L3 §3.2.1: corner keywords (`to bottom right`, etc.) are perpendicular to
+        // the neighboring-corner diagonal; angle_deg: 0 = to top, 90 = to right, 180 = to bottom.
+        let dx = 0.0
+        let dy = 0.0
+        if grad.corner_dir >= 1u8 && grad.corner_dir <= 4u8 {
+            let diag = std.f64.sqrt(rect.w * rect.w + rect.h * rect.h)
+            let ux = if diag > 1.0e-9 { rect.h / diag } else { 0.7071067811865475 }
+            let uy = if diag > 1.0e-9 { rect.w / diag } else { 0.7071067811865475 }
+            dx = if grad.corner_dir <= 2u8 { ux } else { -ux }
+            dy = if grad.corner_dir == 1u8 || grad.corner_dir == 4u8 { uy } else { -uy }
+        } else {
+            let rad = grad.angle_deg * (std.f64.PI / 180.0)
+            dx = std.f64.sin(rad)
+            dy = std.f64.cos(rad)
+        }
+        let abs_dx = if dx < 0.0 { -dx } else { dx }
+        let abs_dy = if dy < 0.0 { -dy } else { dy }
+        let half_len = (rect.w * abs_dx + rect.h * abs_dy) * 0.5
+        let cx = rect.x + rect.w * 0.5
+        let cy = pdf_bottom + rect.h * 0.5
+        [cx - dx * half_len, cy - dy * half_len, cx + dx * half_len, cy + dy * half_len]
+    }
     let sh_obj_id = emit_shading_dict_obj(mut w, 2u8, false, coords, fn_obj_id)
     let sh_idx = tr.shading_obj_ids.len().to_u32()
     tr.shading_obj_ids.push(sh_obj_id)
@@ -1045,6 +1053,32 @@ priv fn emit_linear_gradient_shading(
     )
 
     .Some(ShadingResult { sh_idx, gs_idx })
+}
+
+priv fn emit_shading_pattern(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    sh_obj_id: u32,
+    needs_scale: bool,
+    sy: f64,
+    cy_pdf: f64,
+) -> u32 {
+    let p = std.bytes.Bytes.new()
+    p.push_str("<< /Type /Pattern /PatternType 2 /Shading ")
+    p.push_u64(sh_obj_id.to_u64())
+    p.push_str(" 0 R")
+    if needs_scale {
+        p.push_str(" /Matrix [1 0 0 ")
+        push_num(mut p, sy)
+        p.push_str(" 0 ")
+        push_num(mut p, cy_pdf * (1.0 - sy))
+        p.push_str("]")
+    }
+    p.push_str(" >>")
+    let pat_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move p))
+    let pat_idx = tr.pattern_obj_ids.len().to_u32()
+    tr.pattern_obj_ids.push(pat_obj_id)
+    pat_idx
 }
 
 @derive(Copy)
@@ -1913,20 +1947,33 @@ priv fn emit_text_run(
     fonts: [PdfFontResource],
     tt_end_id: u32,
 ) -> () {
-    if run.color.is_transparent() {
+    let has_fill = !run.color.is_transparent()
+    let has_stroke = match run.stroke_color {
+        .Some(sc) => !sc.is_transparent() && run.stroke_width > 0.0
+        .None => false
+    }
+    if !has_fill && !has_stroke {
         return
     }
     if run.text.is_empty() && run.gids.is_empty() {
         return
     }
-    let has_alpha = run.color.a < 255
+    let fill_a = if has_fill { run.color.alpha_f64() } else { 1.0 }
+    let stroke_a = match run.stroke_color {
+        .Some(sc) => if has_stroke { sc.alpha_f64() } else { 1.0 }
+        .None => 1.0
+    }
+    let has_alpha = (has_fill && run.color.a < 255) || (has_stroke && stroke_a < 0.999)
     let has_actual_text = run.actual_text && !run.text.is_empty()
-    let isolated = has_alpha || has_actual_text
+    let isolated = has_alpha || has_actual_text || has_stroke
+    let need_q = has_alpha || has_stroke
     if isolated {
         end_text_if_open(mut st, mut s)
+        if need_q {
+            s.push_str("q\n")
+        }
         if has_alpha {
-            let gs_idx = get_or_add_gs(mut w, mut tr, run.color.alpha_f64(), run.color.alpha_f64())
-            s.push_str("q ")
+            let gs_idx = get_or_add_gs(mut w, mut tr, fill_a, stroke_a)
             push_gs_op(mut s, gs_idx)
         }
         if has_actual_text {
@@ -1934,12 +1981,31 @@ priv fn emit_text_run(
             push_pdf_utf16be_hex(mut s, run.text)
             s.push_str(" >> BDC\n")
         }
-        push_rgb_triplet(mut s, run.color)
-        s.push_str(" rg\nBT\n/F")
+        if has_fill {
+            push_rgb_triplet(mut s, run.color)
+            s.push_str(" rg\n")
+        }
+        if has_stroke {
+            if run.stroke_color is .Some(sc) {
+                push_rgb_triplet(mut s, sc)
+                s.push_str(" RG\n")
+            }
+            push_num(mut s, run.stroke_width)
+            s.push_str(" w\n")
+            match run.stroke_line_join {
+                LineJoin.Miter => s.push_str("0 j\n")
+                LineJoin.Round => s.push_str("1 j\n")
+                LineJoin.Bevel => s.push_str("2 j\n")
+            }
+        }
+        s.push_str("BT\n/F")
         s.push_u64(run.font_id.to_u64())
         s.push_byte(32u8)
         push_num(mut s, run.font_size)
         s.push_str(" Tf\n")
+        if has_stroke {
+            s.push_str(if has_fill { "2 Tr\n" } else { "1 Tr\n" })
+        }
     } else {
         set_fill_rgb_tracked(mut st, mut s, run.color)
         ensure_text_font(mut st, mut s, run.font_id, run.font_size)
@@ -2092,11 +2158,14 @@ priv fn emit_text_run(
         }
     }
     if isolated {
+        if has_stroke {
+            s.push_str("0 Tr\n")
+        }
         s.push_str("ET\n")
         if has_actual_text {
             s.push_str("EMC\n")
         }
-        if has_alpha {
+        if need_q {
             s.push_str("Q\n")
         } else {
             st.has_fill = true
@@ -2107,6 +2176,57 @@ priv fn emit_text_run(
             st.font_id = run.font_id
             st.font_size = run.font_size
         }
+    }
+}
+
+priv fn push_stroke_style(mut s: std.bytes.Bytes, path: VectorPath) -> () {
+    push_num(mut s, path.stroke_width)
+    s.push_str(" w\n")
+    match path.line_cap {
+        LineCap.Butt => s.push_str("0 J\n")
+        LineCap.Round => s.push_str("1 J\n")
+        LineCap.Square => s.push_str("2 J\n")
+    }
+    match path.line_join {
+        LineJoin.Miter => s.push_str("0 j\n")
+        LineJoin.Round => s.push_str("1 j\n")
+        LineJoin.Bevel => s.push_str("2 j\n")
+    }
+    if !path.dash_array.is_empty() {
+        s.push_byte(91u8) // '['
+        for i in 0..path.dash_array.len() {
+            if i > 0 { s.push_byte(32u8) }
+            push_num(mut s, path.dash_array[i])
+        }
+        s.push_str("] ")
+        push_num(mut s, path.dash_offset)
+        s.push_str(" d\n")
+    }
+}
+
+priv fn push_grad_stroke_alpha_gs(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    stops: [GradientStop],
+    stroke_opacity: f64,
+    smask_gs_idx: Option<u32>,
+) -> () {
+    let alpha_info = summarize_stop_alphas(stops)
+    if alpha_info.all_opaque {
+        if stroke_opacity < 0.999 {
+            push_gs_op(mut s, get_or_add_gs(mut w, mut tr, 1.0, stroke_opacity))
+        }
+    } else if alpha_info.uniform {
+        let eff = (alpha_info.alpha.to_f64() / 255.0) * stroke_opacity
+        if eff < 0.999 {
+            push_gs_op(mut s, get_or_add_gs(mut w, mut tr, 1.0, eff))
+        }
+    } else {
+        if stroke_opacity < 0.999 {
+            push_gs_op(mut s, get_or_add_gs(mut w, mut tr, 1.0, stroke_opacity))
+        }
+        push_gs_opt(mut s, smask_gs_idx)
     }
 }
 
@@ -2125,15 +2245,18 @@ priv fn emit_vector_path(
         .Some(c) => !c.is_transparent() && path.fill_opacity > 0.0
         .None => false
     }
-    let has_stroke = match path.stroke_color {
+    let has_stroke_grad = (path.stroke_gradient.is_some() || path.stroke_radial_gradient.is_some())
+        && path.stroke_width > 0.0 && path.stroke_opacity > 0.0
+    let has_solid_stroke = match path.stroke_color {
         .Some(c) => !c.is_transparent() && path.stroke_width > 0.0 && path.stroke_opacity > 0.0
         .None => false
     }
-    if !has_grad && !has_solid_fill && !has_stroke {
+    if !has_grad && !has_solid_fill && !has_solid_stroke && !has_stroke_grad {
         return
     }
 
-    // Handle linear gradient fill first (clip + sh)
+    let fallback_fill_color: Option<Color> = .None
+    // Handle linear / radial gradient fill first (clip + sh)
     if path.fill_gradient is .Some(grad) {
         let bbox = compute_path_bbox(path.ops.view_of())
         if emit_linear_gradient_shading(mut w, mut tr, bbox, page_h, grad) is .Some(res) {
@@ -2145,6 +2268,8 @@ priv fn emit_vector_path(
             push_path_ops(mut s, path.ops.view_of(), page_h)
             s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
             push_sh_end(mut s, res.sh_idx)
+        } else if !grad.stops.is_empty() {
+            fallback_fill_color = .Some(grad.stops[grad.stops.len() - 1].color)
         }
     } else if path.fill_radial_gradient is .Some(rgrad) {
         let bbox = compute_path_bbox(path.ops.view_of())
@@ -2158,77 +2283,116 @@ priv fn emit_vector_path(
             push_radial_scale_cm(mut s, res)
             push_gs_opt(mut s, res.gs_idx)
             push_sh_end(mut s, res.sh_idx)
+        } else if !rgrad.stops.is_empty() {
+            fallback_fill_color = .Some(rgrad.stops[rgrad.stops.len() - 1].color)
         }
     }
 
-    let do_fill = !has_grad && has_solid_fill
-    if !do_fill && !has_stroke {
-        return
+    let eff_fill_color: Option<Color> = if !has_grad && has_solid_fill { path.fill_color } else { fallback_fill_color }
+    let do_fill = match eff_fill_color {
+        .Some(c) => !c.is_transparent() && path.fill_opacity > 0.0
+        .None => false
     }
+    let do_solid_stroke = !has_stroke_grad && has_solid_stroke
 
-    s.push_str("q\n")
-    let fill_alpha = match path.fill_color {
-        .Some(c) => c.alpha_f64() * path.fill_opacity
-        .None => 1.0
-    }
-    let stroke_alpha = match path.stroke_color {
-        .Some(c) => c.alpha_f64() * path.stroke_opacity
-        .None => 1.0
-    }
-    if (do_fill && fill_alpha < 0.999) || (has_stroke && stroke_alpha < 0.999) {
-        push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill_alpha, stroke_alpha))
-    }
+    if do_fill || do_solid_stroke {
+        s.push_str("q\n")
+        let fill_alpha = match eff_fill_color {
+            .Some(c) => c.alpha_f64() * path.fill_opacity
+            .None => 1.0
+        }
+        let stroke_alpha = match path.stroke_color {
+            .Some(c) => c.alpha_f64() * path.stroke_opacity
+            .None => 1.0
+        }
+        if (do_fill && fill_alpha < 0.999) || (do_solid_stroke && stroke_alpha < 0.999) {
+            push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill_alpha, stroke_alpha))
+        }
 
-    if do_fill {
-        if path.fill_color is .Some(fc) {
-            push_rgb_triplet(mut s, fc)
-            s.push_str(" rg\n")
-        }
-    }
-    if has_stroke {
-        if path.stroke_color is .Some(sc) {
-            push_rgb_triplet(mut s, sc)
-            s.push_str(" RG\n")
-        }
-        push_num(mut s, path.stroke_width)
-        s.push_str(" w\n")
-        match path.line_cap {
-            LineCap.Butt => s.push_str("0 J\n")
-            LineCap.Round => s.push_str("1 J\n")
-            LineCap.Square => s.push_str("2 J\n")
-        }
-        match path.line_join {
-            LineJoin.Miter => s.push_str("0 j\n")
-            LineJoin.Round => s.push_str("1 j\n")
-            LineJoin.Bevel => s.push_str("2 j\n")
-        }
-        if !path.dash_array.is_empty() {
-            s.push_byte(91u8) // '['
-            for i in 0..path.dash_array.len() {
-                if i > 0 { s.push_byte(32u8) }
-                push_num(mut s, path.dash_array[i])
+        if do_fill {
+            if eff_fill_color is .Some(fc) {
+                push_rgb_triplet(mut s, fc)
+                s.push_str(" rg\n")
             }
-            s.push_str("] ")
-            push_num(mut s, path.dash_offset)
-            s.push_str(" d\n")
         }
+        if do_solid_stroke {
+            if path.stroke_color is .Some(sc) {
+                push_rgb_triplet(mut s, sc)
+                s.push_str(" RG\n")
+            }
+            push_stroke_style(mut s, path)
+        }
+
+        push_path_ops(mut s, path.ops.view_of(), page_h)
+        if do_fill && do_solid_stroke {
+            match path.fill_rule {
+                FillRule.EvenOdd => s.push_str("B*\n")
+                FillRule.NonZero => s.push_str("B\n")
+            }
+        } else if do_fill {
+            match path.fill_rule {
+                FillRule.EvenOdd => s.push_str("f*\n")
+                FillRule.NonZero => s.push_str("f\n")
+            }
+        } else {
+            s.push_str("S\n")
+        }
+        s.push_str("Q\n")
     }
 
-    push_path_ops(mut s, path.ops.view_of(), page_h)
-    if do_fill && has_stroke {
-        match path.fill_rule {
-            FillRule.EvenOdd => s.push_str("B*\n")
-            FillRule.NonZero => s.push_str("B\n")
+    // Handle linear / radial gradient stroke via PDF Type 2 Shading Pattern (/Pattern CS /Pn SCN)
+    if has_stroke_grad {
+        let bbox = compute_path_bbox(path.ops.view_of())
+        let pad = path.stroke_width
+        let smask_rect = Rect { x: bbox.x - pad, y: bbox.y - pad, w: bbox.w + 2.0 * pad, h: bbox.h + 2.0 * pad }
+        let fallback_sc: Option<Color> = .None
+        if path.stroke_gradient is .Some(sgrad) {
+            let grad_rect = if sgrad.has_coords { smask_rect } else { bbox }
+            if emit_linear_gradient_shading(mut w, mut tr, grad_rect, page_h, sgrad) is .Some(res) {
+                let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
+                let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, false, 1.0, 0.0)
+                s.push_str("q\n")
+                push_grad_stroke_alpha_gs(mut w, mut tr, mut s, sgrad.stops.view_of(), path.stroke_opacity, res.gs_idx)
+                s.push_str("/Pattern CS\n/P")
+                s.push_u64(pat_idx.to_u64())
+                s.push_str(" SCN\n")
+                push_stroke_style(mut s, path)
+                push_path_ops(mut s, path.ops.view_of(), page_h)
+                s.push_str("S\nQ\n")
+            } else if !sgrad.stops.is_empty() {
+                fallback_sc = .Some(sgrad.stops[sgrad.stops.len() - 1].color)
+            }
+        } else if path.stroke_radial_gradient is .Some(srgrad) {
+            if emit_radial_gradient_shading(mut w, mut tr, bbox, page_h, srgrad) is .Some(res) {
+                let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
+                let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, res.needs_scale, res.sy, res.cy_pdf)
+                s.push_str("q\n")
+                push_grad_stroke_alpha_gs(mut w, mut tr, mut s, srgrad.stops.view_of(), path.stroke_opacity, res.gs_idx)
+                s.push_str("/Pattern CS\n/P")
+                s.push_u64(pat_idx.to_u64())
+                s.push_str(" SCN\n")
+                push_stroke_style(mut s, path)
+                push_path_ops(mut s, path.ops.view_of(), page_h)
+                s.push_str("S\nQ\n")
+            } else if !srgrad.stops.is_empty() {
+                fallback_sc = .Some(srgrad.stops[srgrad.stops.len() - 1].color)
+            }
         }
-    } else if do_fill {
-        match path.fill_rule {
-            FillRule.EvenOdd => s.push_str("f*\n")
-            FillRule.NonZero => s.push_str("f\n")
+        if fallback_sc is .Some(sc) {
+            let eff_a = sc.alpha_f64() * path.stroke_opacity
+            if !sc.is_transparent() && eff_a > 0.0 {
+                s.push_str("q\n")
+                if eff_a < 0.999 {
+                    push_gs_op(mut s, get_or_add_gs(mut w, mut tr, 1.0, eff_a))
+                }
+                push_rgb_triplet(mut s, sc)
+                s.push_str(" RG\n")
+                push_stroke_style(mut s, path)
+                push_path_ops(mut s, path.ops.view_of(), page_h)
+                s.push_str("S\nQ\n")
+            }
         }
-    } else {
-        s.push_str("S\n")
     }
-    s.push_str("Q\n")
 }
 
 priv fn push_res_ref(mut b: std.bytes.Bytes, prefix: str, key_num: u64, obj_id: u32) -> () {
@@ -2276,6 +2440,13 @@ priv fn push_resources_dict(
         b.push_str(" /Shading <<")
         for si in 0..tr.shading_obj_ids.len() {
             push_res_ref(mut b, " /SH", si, tr.shading_obj_ids[si])
+        }
+        b.push_str(" >>")
+    }
+    if !tr.pattern_obj_ids.is_empty() {
+        b.push_str(" /Pattern <<")
+        for pi in 0..tr.pattern_obj_ids.len() {
+            push_res_ref(mut b, " /P", pi, tr.pattern_obj_ids[pi])
         }
         b.push_str(" >>")
     }
@@ -2592,6 +2763,7 @@ pub fn PageStreamEncoder.begin_page(mut enc: PageStreamEncoder, fonts_reg: FontR
     enc.tr.gs_list.truncate(0u64)
     enc.tr.gs_obj_ids.truncate(0u64)
     enc.tr.shading_obj_ids.truncate(0u64)
+    enc.tr.pattern_obj_ids.truncate(0u64)
     enc.tr.form_obj_ids.truncate(0u64)
     enc.tr.defer_gs_objects = true
     enc.stream_state = PdfStreamState.unknown()
@@ -2928,7 +3100,11 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
             | DrawCommand.FillLinearGradient { .. }
             | DrawCommand.FillRadialGradient { .. } => return true
             DrawCommand.DrawPath { path } => {
-                if path.fill_gradient.is_some() || path.fill_radial_gradient.is_some() {
+                if path.fill_gradient.is_some()
+                    || path.fill_radial_gradient.is_some()
+                    || path.stroke_gradient.is_some()
+                    || path.stroke_radial_gradient.is_some()
+                {
                     return true
                 }
             }

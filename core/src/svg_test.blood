@@ -811,3 +811,225 @@ test "svg line never fills even without fill none attribute" {
         _ => assert false
     }
 }
+
+test "issue 22 svg gradient stroke linear and radial objectBoundingBox and userSpaceOnUse" {
+    let markup = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60" overflow="visible">
+      <defs>
+        <linearGradient id="g">
+          <stop offset="0" stop-color="#f00"/>
+          <stop offset="1" stop-color="#00f"/>
+        </linearGradient>
+        <linearGradient id="gu" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="300" y2="0">
+          <stop offset="0" stop-color="#0f0"/>
+          <stop offset="1" stop-color="#ff0"/>
+        </linearGradient>
+        <radialGradient id="rg" cx="50%" cy="50%" r="50%">
+          <stop offset="0" stop-color="#fff"/>
+          <stop offset="1" stop-color="#000"/>
+        </radialGradient>
+        <radialGradient id="rgu" gradientUnits="userSpaceOnUse" cx="150" cy="30" r="100">
+          <stop offset="0" stop-color="#f0f"/>
+          <stop offset="1" stop-color="#0ff"/>
+        </radialGradient>
+      </defs>
+      <path d="M10 10C100 10 200 50 290 50" fill="none" stroke="url(#g)" stroke-width="16"/>
+      <line x1="20" y1="30" x2="280" y2="30" stroke="url(#gu)" stroke-width="8" stroke-linecap="round" stroke-linejoin="bevel" stroke-dasharray="10 4" stroke-opacity="0.7"/>
+      <rect x="10" y="10" width="80" height="40" fill="none" stroke="url(#rg)" stroke-width="4"/>
+      <circle cx="150" cy="30" r="20" fill="none" stroke="url(#rgu)" stroke-width="6"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 300.0, h: 60.0 }, mut reg, Color.black())
+    assert cmds.len() == 4
+
+    // 1. Exact Issue #22 repro: objectBoundingBox linearGradient stroke
+    match cmds[0] {
+        DrawCommand.DrawPath { path } => {
+            assert path.fill_color.is_none() && path.fill_gradient.is_none()
+            assert path.stroke_color.is_none()
+            let .Some(sg) = path.stroke_gradient else { assert false; return }
+            assert sg.has_coords
+            assert svg_test_near(sg.x1, 10.0) && svg_test_near(sg.x2, 290.0)
+            assert sg.stops.len() == 2
+            assert sg.stops[0].color == Color.rgb(255, 0, 0)
+            assert sg.stops[1].color == Color.rgb(0, 0, 255)
+            assert svg_test_near(path.stroke_width, 16.0)
+        }
+        _ => assert false
+    }
+
+    // 2. userSpaceOnUse linearGradient stroke with cap, join, dash, opacity
+    match cmds[1] {
+        DrawCommand.DrawPath { path } => {
+            let .Some(sg) = path.stroke_gradient else { assert false; return }
+            assert sg.has_coords
+            assert svg_test_near(sg.x1, 0.0) && svg_test_near(sg.x2, 300.0)
+            assert path.line_cap == LineCap.Round && path.line_join == LineJoin.Bevel
+            assert path.dash_array.len() == 2 && svg_test_near(path.dash_array[0], 10.0)
+            assert svg_test_near(path.stroke_opacity, 0.7)
+        }
+        _ => assert false
+    }
+
+    // 3. objectBoundingBox radialGradient stroke
+    match cmds[2] {
+        DrawCommand.DrawPath { path } => {
+            let .Some(srg) = path.stroke_radial_gradient else { assert false; return }
+            assert srg.is_pct && srg.stops.len() == 2
+        }
+        _ => assert false
+    }
+
+    // 4. userSpaceOnUse radialGradient stroke
+    match cmds[3] {
+        DrawCommand.DrawPath { path } => {
+            let .Some(srg) = path.stroke_radial_gradient else { assert false; return }
+            assert !srg.is_pct && svg_test_near(srg.rx, 100.0)
+        }
+        _ => assert false
+    }
+
+    // End-to-end PDF output emits PatternType 2 shading patterns and /Pattern CS /P0 SCN
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList { width: 300.0, height: 60.0, commands: move cmds, links: [] }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let pdf_str = std.text.from_utf8_lossy(pdf.view_of())
+    assert pdf_str.contains("/PatternType 2 /Shading ")
+    assert pdf_str.contains("/Pattern << /P0 ")
+    assert pdf_str.contains("/Pattern CS\n/P0 SCN\n")
+}
+
+test "issue 23 svg zero-area or empty clipPath clips everything while unresolved clipPath is ignored" {
+    let markup = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60" overflow="visible">
+      <defs>
+        <clipPath id="c_zero_h"><rect x="0" y="60" width="300" height="0"/></clipPath>
+        <clipPath id="c_zero_w"><rect x="0" y="0" width="0" height="60"/></clipPath>
+        <clipPath id="c_empty"></clipPath>
+        <clipPath id="c_zero_r"><circle cx="50" cy="30" r="0"/></clipPath>
+        <clipPath id="c_zero_ell"><ellipse cx="50" cy="30" rx="20" ry="0"/></clipPath>
+        <clipPath id="c_empty_path"><path d=""/></clipPath>
+        <clipPath id="c_disp_none"><rect x="0" y="0" width="100" height="60" display="none"/></clipPath>
+        <clipPath id="c_mixed"><rect x="0" y="0" width="100" height="0"/><rect x="10" y="10" width="40" height="40"/></clipPath>
+      </defs>
+      <path d="M10 30H290" fill="none" stroke="#080" stroke-width="16"/>
+      <path d="M10 30H290" fill="none" stroke="#f00" stroke-width="16" clip-path="url(#c_zero_h)"/>
+      <rect x="0" y="0" width="50" height="50" fill="#f00" clip-path="url(#c_zero_w)"/>
+      <rect x="0" y="0" width="50" height="50" fill="#f00" clip-path="url(#c_empty)"/>
+      <circle cx="50" cy="30" r="20" fill="#f00" clip-path="url(#c_zero_r)"/>
+      <ellipse cx="50" cy="30" rx="20" ry="10" fill="#f00" clip-path="url(#c_zero_ell)"/>
+      <rect x="0" y="0" width="50" height="50" fill="#f00" clip-path="url(#c_empty_path)"/>
+      <rect x="0" y="0" width="50" height="50" fill="#f00" clip-path="url(#c_disp_none)"/>
+      <g clip-path="url(#c_zero_h)"><rect x="0" y="0" width="50" height="50" fill="#f00"/></g>
+      <path d="M10 10H100" fill="none" stroke="#00f" stroke-width="4" clip-path="url(#missing_id)"/>
+      <rect x="0" y="0" width="100" height="60" fill="#0ff" clip-path="url(#c_mixed)"/>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 300.0, h: 60.0 }, mut reg, Color.black())
+    // Expected commands:
+    // 0: unclipped #080 path
+    // 1: #00f path with missing clip-path id (ignored per SVG spec)
+    // 2..5: SaveState, ClipPath (from c_mixed valid rect), #0ff rect, RestoreState
+    assert cmds.len() == 6
+    match cmds[0] {
+        DrawCommand.DrawPath { path } => assert path.stroke_color == .Some(Color.rgb(0, 136, 0))
+        _ => assert false
+    }
+    match cmds[1] {
+        DrawCommand.DrawPath { path } => assert path.stroke_color == .Some(Color.rgb(0, 0, 255))
+        _ => assert false
+    }
+    assert cmds[2] is DrawCommand.SaveState
+    assert cmds[3] is DrawCommand.ClipPath { .. }
+    match cmds[4] {
+        DrawCommand.DrawPath { path } => assert path.fill_color == .Some(Color.rgb(0, 255, 255))
+        _ => assert false
+    }
+    assert cmds[5] is DrawCommand.RestoreState
+}
+
+test "issue 24 svg text and tspan stroke stroke-width stroke-opacity and stroke-linejoin" {
+    let markup = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="300" height="60" viewBox="0 0 300 60" overflow="visible">
+      <rect width="300" height="60" fill="#256d79"/>
+      <text x="150" y="40" font-size="30" font-weight="bold" text-anchor="middle" fill="none" stroke="#fff" stroke-width="5" stroke-linejoin="round">Label</text>
+      <text x="150" y="40" font-size="30" font-weight="bold" text-anchor="middle" fill="#123">Label</text>
+      <text x="10" y="50" font-size="20" fill="#00ff00" stroke="#ff0000" stroke-width="2" stroke-opacity="0.5" stroke-linejoin="bevel">Dual<tspan stroke="#0000ff" stroke-width="4" fill="none">Span</tspan></text>
+    </svg>
+    """
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 300.0, h: 60.0 }, mut reg, Color.black())
+    // rect + stroke-only text + fill-only text + dual text + stroke-only tspan = 5 commands
+    assert cmds.len() == 5
+
+    // 1. Stroke-only <text fill="none" stroke="#fff" stroke-width="5" stroke-linejoin="round">
+    match cmds[1] {
+        DrawCommand.DrawText { run } => {
+            assert run.text == "Label"
+            assert run.color.is_transparent()
+            assert run.stroke_color == .Some(Color.rgb(255, 255, 255))
+            assert svg_test_near(run.stroke_width, 5.0)
+            assert run.stroke_line_join == LineJoin.Round
+        }
+        _ => assert false
+    }
+
+    // 2. Fill-only <text fill="#123">
+    match cmds[2] {
+        DrawCommand.DrawText { run } => {
+            assert run.text == "Label"
+            assert run.color == Color.rgb(0x11, 0x22, 0x33)
+            assert run.stroke_color.is_none()
+        }
+        _ => assert false
+    }
+
+    // 3. Fill + stroke with stroke-opacity=0.5 and bevel join
+    match cmds[3] {
+        DrawCommand.DrawText { run } => {
+            assert run.text == "Dual"
+            assert run.color == Color.rgb(0, 255, 0)
+            let .Some(sc) = run.stroke_color else { assert false; return }
+            assert sc.r == 255 && sc.g == 0 && sc.b == 0 && sc.a == 128
+            assert svg_test_near(run.stroke_width, 2.0)
+            assert run.stroke_line_join == LineJoin.Bevel
+        }
+        _ => assert false
+    }
+
+    // 4. <tspan fill="none" stroke="#0000ff" stroke-width="4">
+    match cmds[4] {
+        DrawCommand.DrawText { run } => {
+            assert run.text == "Span"
+            assert run.color.is_transparent()
+            let .Some(sc) = run.stroke_color else { assert false; return }
+            assert sc.r == 0 && sc.g == 0 && sc.b == 255 && sc.a == 128
+            assert svg_test_near(run.stroke_width, 4.0)
+        }
+        _ => assert false
+    }
+
+    // End-to-end PDF check: 1 Tr (stroke only), 2 Tr (fill+stroke), 0 Tr restore, 1 j / 2 j, RG, w
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList { width: 300.0, height: 60.0, commands: move cmds, links: [] }]
+        fonts: reg.finalize_resources()
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let pdf_str = std.text.from_utf8_lossy(pdf.view_of())
+    assert pdf_str.contains("1 1 1 RG\n5 w\n1 j\n")
+    assert pdf_str.contains("1 Tr\n")
+    assert pdf_str.contains("2 Tr\n")
+    assert pdf_str.contains("0 Tr\n")
+}
