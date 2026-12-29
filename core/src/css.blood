@@ -2072,7 +2072,6 @@ priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Col
             layers.push(move layer)
         }
     } else {
-        if layers.is_empty() { layers.push(MarginBackground { image: BackgroundImage.none() }) }
         for i in 0..layers.len() {
             let part = parts[i % parts.len()]
             if prop == "background-position" { layers[i].image.position = css_margin_position(part, ctx) }
@@ -2093,23 +2092,34 @@ priv fn css_margin_repeat(val: str) -> BackgroundRepeat {
 
 priv fn css_apply_page_decls(mut s: ComputedStyle, parent: ComputedStyle, decls: [CssDeclaration], ctx: CssEvalCtx, mut layers: Vec<MarginBackground>) {
     // Resolve the font and currentColor before interpreting em lengths and backgrounds.
+    let lists: Vec<str> = []
     for pass in 0u8..2u8 {
         for tier in 0u8..2u8 {
             for d in decls {
                 if d.important != (tier == 1u8) { continue }
                 let p = d.property
-                let early = packed_str_has(";font;font-size;font-weight;font-style;font-family;line-height;color;direction;", p)
-                if early != (pass == 0u8) { continue }
+                let early = packed_str_has(";font-size;color;direction;", p)
+                if p != "font" && early != (pass == 0u8) { continue }
                 let c = ctx
-                if pass != 0u8 || p == "line-height" { c.em_pt = s.font_size; c.ch_pt = c.em_pt * 0.5 }
-                if packed_str_has(";background;background-image;background-size;background-position;background-repeat;", p) {
+                if pass != 0u8 { c.em_pt = s.font_size; c.ch_pt = c.em_pt * 0.5 }
+                if css_defer_background_list(mut lists, p, d.value) { continue }
+                if p == "background" || p == "background-image" {
                     css_margin_backgrounds(mut layers, mut s.background_color, p, d.value, c, s.color)
                 } else {
                     if p == "font" { s.font_weight = 400; s.font_style = FontStyle.Normal }
                     css_apply_declaration(mut s, parent, p, d.value, c)
+                    if pass != 0u8 && p == "font" { s.font_size = c.em_pt }
                 }
             }
         }
+    }
+    let c = ctx
+    c.em_pt = s.font_size
+    c.ch_pt = c.em_pt * 0.5
+    let i: u64 = 0
+    while i + 1 < lists.len() {
+        css_margin_backgrounds(mut layers, mut s.background_color, lists[i], lists[i + 1], c, s.color)
+        i += 2
     }
 }
 
@@ -2146,7 +2156,11 @@ priv fn css_compute_margin_box(kind: MarginBoxKind, move decls: Vec<CssDeclarati
         white_space: s.white_space
         text_transform: s.text_transform
         color: s.color
-        text_align: s.text_align
+        text_align: match s.text_align {
+            TextAlign.Start => if s.direction == Direction.Rtl { TextAlign.Right } else { TextAlign.Left }
+            TextAlign.End => if s.direction == Direction.Rtl { TextAlign.Left } else { TextAlign.Right }
+            _ => s.text_align
+        }
         vertical_align: s.vertical_align
         border_top: s.border_top
         border_bottom: s.border_bottom
@@ -4308,7 +4322,7 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
         if css_parse_font_size(slash_parts[0], ctx) is .Some(fs) {
             style.font_size = fs
             if slash_parts.len() >= 2 {
-                css_apply_line_height(mut style, slash_parts[1], fs, ctx)
+                css_apply_line_height(mut style, slash_parts[1], ctx.em_pt, ctx)
             } else {
                 style.line_height = 1.3
                 style.line_height_is_mult = true
@@ -5756,6 +5770,18 @@ priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule)
     }
 }
 
+// Longhand lists repeat independently. Pair them only after the cascade has
+// selected the images, including when a later rule changes the layer count.
+priv fn css_defer_background_list(mut lists: Vec<str>, prop: str, val: str) -> bool {
+    if prop == "background" {
+        lists = []
+    } else if packed_str_has(";background-position;background-size;background-repeat;", prop) {
+        css_kv_set(mut lists, prop.clone(), val.clone())
+        return true
+    }
+    false
+}
+
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -6955,11 +6981,13 @@ priv fn css_apply_page_cascade(
     is_first: bool,
 ) {
     let parity_sel = if is_right_page { PageSelector.Right } else { PageSelector.Left }
-    for step in 0u8..4u8 {
-        if (step == 2u8 && !is_blank) || (step == 3u8 && !is_first) { continue }
-        let want = if step == 0u8 { PageSelector.All } else if step == 1u8 { parity_sel } else if step == 2u8 { PageSelector.Blank } else { PageSelector.First }
+    // :first and :blank have the same specificity, so share a source-order pass.
+    for step in 0u8..3u8 {
         for pr in page_rules {
-            if pr.name == target_name && pr.selector == want {
+            let applies = if step == 0u8 { pr.selector == PageSelector.All }
+                else if step == 1u8 { pr.selector == parity_sel }
+                else { (is_first && pr.selector == PageSelector.First) || (is_blank && pr.selector == PageSelector.Blank) }
+            if pr.name == target_name && applies {
                 css_apply_page_rule(mut res, mut is_landscape, pr)
             }
         }
