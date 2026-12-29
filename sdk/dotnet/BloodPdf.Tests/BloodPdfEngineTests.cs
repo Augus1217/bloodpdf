@@ -302,6 +302,27 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void TaggingIsPerRenderAndMatchesNativeCli()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html = "<h1>Report</h1><p>Summary</p>";
+        var plain = engine.Render(html);
+        var tagged = engine.RenderDetailed(html, new RenderOptions { Tagged = true, Landscape = true }).Pdf;
+
+        AssertValidPdf17(tagged);
+        var plainText = Encoding.Latin1.GetString(plain);
+        var taggedText = Encoding.Latin1.GetString(tagged);
+        foreach (var marker in new[] { "/StructTreeRoot", "/MarkInfo" })
+        {
+            Assert.DoesNotContain(marker, plainText);
+            Assert.Contains(marker, taggedText);
+        }
+        Assert.Equal(plain, engine.Render(html));
+        Assert.Equal(plain, RenderViaNativeCli(html));
+        Assert.Equal(tagged, RenderViaNativeCli(html, "--tagged", "--landscape"));
+    }
+
+    [Fact]
     public void HeaderAndFooterTemplatesPrintForOneRenderOnly()
     {
         using var engine = new BloodPdfEngine();

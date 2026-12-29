@@ -326,7 +326,8 @@ public sealed class BloodPdfEngine : IDisposable
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
         var margin = options?.Margin ?? PageMargin.Default;
-        var landscape = options?.Landscape == true ? 1 : 0;
+        // bloodpdf_render uses bit 1 to disable compression.
+        var renderFlags = (options?.Landscape == true ? 1 : 0) | (options?.Tagged == true ? 4 : 0);
 
         lock (_gate)
         {
@@ -359,7 +360,7 @@ public sealed class BloodPdfEngine : IDisposable
                     margin.RightPt,
                     margin.BottomPt,
                     margin.LeftPt,
-                    landscape));
+                    renderFlags));
 
                 if (rc < 0)
                 {
