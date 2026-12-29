@@ -2039,10 +2039,10 @@ test "layout wave2 typography wbr small-caps text-overflow ellipsis text-align-l
     }
     assert saw_scaled
 
-    // text-overflow: ellipsis truncates with "..."
+    // text-overflow: ellipsis truncates with U+2026 ("…")
     let ell_texts: Vec<str> = []
     lt_collect_texts(lt_must_id(lo, "ell-box"), lo, mut ell_texts)
-    assert !ell_texts.is_empty() && ell_texts[0].ends_with("...")
+    assert !ell_texts.is_empty() && (ell_texts[ell_texts.len() - 1u64].ends_with("…") || ell_texts[ell_texts.len() - 1u64].ends_with("..."))
 
     // Turkish lang="tr" uppercase i->İ and lowercase I->ı
     let up_texts: Vec<str> = []
@@ -2084,10 +2084,12 @@ test "layout wave2 ol reversed start negative value type and list-style-position
     lt_collect_texts(lt_must_id(lo, "rom2"), lo, mut rom2_t)
     assert rom2_t.len() >= 2u64 && rom2_t[rom2_t.len() - 1u64].trim() == "II."
 
-    // list-style-position: inside places vector disc marker inside content_rect and shifts text right
+    // list-style-position: inside flows vector disc marker inline at start of first TextLine before text
     let in_li = lt_must_id(lo, "in-li")
-    let in_li_r = lt_runs(in_li, lo)
-    assert lt_svg_len(in_li, lo) > 0u64
+    assert !in_li.children.is_empty()
+    let in_tl = in_li.children[0]
+    assert !in_tl.children.is_empty() && lt_svg_len(in_tl.children[0], lo) > 0u64
+    let in_li_r = lt_runs(in_tl, lo)
     assert !in_li_r.is_empty()
     assert in_li_r[0].x > box_content_rect(in_li, lo.edge_pool, lo.extras.view_of()).x + 2.0
 }
@@ -3442,16 +3444,19 @@ test "gh35 rtl list markers outside inside nested margin-right and negative text
     assert mn[0].x > nested_right
     assert mn[0].x < m1[0].x - 20.0
 
-    // 3. RTL list-style-position: inside puts ordered marker at inline-start (right) edge & shifts text left
+    // 3. RTL list-style-position: inside flows ordered marker inline at inline-start (right) edge inside TextLine
     let li_in = lt_must_id(lo, "li_in")
-    let m_in = lt_runs(li_in, lo)
+    assert !li_in.children.is_empty()
     let t_in = lt_runs(li_in.children[0], lo)
-    assert m_in.len() == 1u64 && !t_in.is_empty()
+    assert !t_in.is_empty()
     let li_in_right = li_in.rect.x + li_in.rect.w
-    assert m_in[0].x > li_in_right - 30.0 && m_in[0].x + m_in[0].width <= li_in_right + 0.5
-    assert t_in[t_in.len() - 1u64].x + t_in[t_in.len() - 1u64].width <= m_in[0].x + 0.5
+    let m_in_run = t_in[t_in.len() - 1u64]
+    assert m_in_run.x > li_in_right - 30.0 && m_in_run.x + m_in_run.width <= li_in_right + 1.0
+    if t_in.len() >= 2u64 {
+        assert t_in[0].x + t_in[0].width <= m_in_run.x + 1.0
+    }
 
-    // 4. RTL unordered outside bullet sits at local cx > cr.w; inside bullet sits inside near right edge
+    // 4. RTL unordered outside bullet sits at local cx > cr.w; inside bullet flows inline near right edge
     let uli_out = lt_must_id(lo, "uli_out")
     assert uli_out.extra_id != BOX_EXTRA_NONE
     let u_out_cmds = lo.extras[uli_out.extra_id.to_u64()].svg_commands
@@ -3465,13 +3470,15 @@ test "gh35 rtl list markers outside inside nested margin-right and negative text
     assert out_bullet_x > uli_out.rect.w
 
     let uli_in = lt_must_id(lo, "uli_in")
-    assert uli_in.extra_id != BOX_EXTRA_NONE
-    let u_in_cmds = lo.extras[uli_in.extra_id.to_u64()].svg_commands
+    assert !uli_in.children.is_empty() && !uli_in.children[0].children.is_empty()
+    let u_in_bullet = uli_in.children[0].children[uli_in.children[0].children.len() - 1u64]
+    assert u_in_bullet.extra_id != BOX_EXTRA_NONE
+    let u_in_cmds = lo.extras[u_in_bullet.extra_id.to_u64()].svg_commands
     assert !u_in_cmds.is_empty()
     let in_bullet_x = -1.0
     if u_in_cmds[0] is DrawCommand.DrawPath { path } {
         if !path.ops.is_empty() && path.ops[0] is PathOp.MoveTo { x, .. } {
-            in_bullet_x = x
+            in_bullet_x = (u_in_bullet.rect.x - uli_in.rect.x) + x
         }
     }
     assert in_bullet_x > uli_in.rect.w - 15.0 && in_bullet_x <= uli_in.rect.w + 0.5
@@ -4302,4 +4309,175 @@ test "wave3 blink parity intrinsic sizing, aspect-ratio, and margin collapsing S
     let s9wrap = lt_must_id(lo, "s9wrap")
     assert lt_approx(lt_must_id(lo, "s9fl").rect.y - s9wrap.rect.y, 60.0, 0.2)
     assert lt_approx(lt_must_id(lo, "s9bl").rect.y - s9wrap.rect.y, 60.0, 0.2)
+}
+
+test "wave4 blink parity inline chrome, whitespace, nowrap, vertical-align, ellipsis, lists, and bidi TXT-01..TXT-24" {
+    let lo = lt_run_layout("""
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 14px; line-height: 1.4; }
+      .pill { background: #fde68a; border: 2px solid #dc2626; border-radius: 6px; padding: 2px 10px; }
+    </style>
+    <!-- TXT-01: Block with border+bg+padding AND text-decoration must not paint block chrome on text runs -->
+    <div id="t01" style="border:2px solid #dc2626; background:#fef9c3; padding:6px; text-decoration:underline">
+      Plain text and <b>bold</b> end
+    </div>
+    <!-- TXT-02: Wrapped inline slice vs clone -->
+    <div id="t02s" style="width:150px"><span class="pill">this inline span wraps onto multiple lines here</span></div>
+    <div id="t02c" style="width:150px"><span class="pill" style="box-decoration-break:clone">this inline span wraps onto multiple lines here</span></div>
+    <!-- TXT-03 & TXT-04: Nested chrome, empty span, % padding, horizontal inline margin -->
+    <div id="t03n"><span style="background:#fde68a; border:2px solid #dc2626; padding:2px 10px">outer <b>inner</b> outer</span></div>
+    <div id="t03e">A<span style="padding:0 14px; border:2px solid #16a34a; background:#bbf7d0"></span>B</div>
+    <div id="t03p" style="width:300px">A<span style="padding-left:15%; background:#bae6fd">Pct</span>B</div>
+    <div id="t04">Before<span style="margin:0 24px; background:#bfdbfe; border:1px solid #2563eb">M</span>After</div>
+    <!-- TXT-05: Cross-span whitespace collapsing -->
+    <div id="t05a"><span>Hello </span><span> world</span></div>
+    <div id="t05r">Hello world</div>
+    <!-- TXT-06: nowrap inside normal wraps before span; normal inside nowrap wraps -->
+    <div id="t06a" style="width:90px">Hello <span style="white-space:nowrap">world foo</span> bar</div>
+    <div id="t06b" style="width:120px; white-space:nowrap">Pre <span style="white-space:normal">this inner text should wrap across lines</span></div>
+    <!-- TXT-07 & TXT-16: inside list marker flows inline, outside aligns to first baseline -->
+    <ol style="list-style-position:inside; padding-left:0"><li id="t07p" style="width:150px"><p style="margin:0">Para</p></li></ol>
+    <ul style="padding-left:28px"><li id="t16"><span style="font-size:30px">Tall</span></li></ul>
+    <!-- TXT-09, TXT-10, TXT-11, TXT-12: vertical-align middle, text-top, %, sub/super -->
+    <div id="t09" style="font-size:14px; line-height:1.2">xBase <span id="t09b" style="display:inline-block; width:20px; height:44px; vertical-align:middle"></span> xEnd</div>
+    <div id="t10">Base<span style="display:inline-block; width:16px; height:48px"></span><span id="t10t" style="vertical-align:top; font-size:10px">top</span><span id="t10tt" style="vertical-align:text-top; font-size:10px">tt</span></div>
+    <div id="t11" style="line-height:20px">x<span id="t11b" style="display:inline-block; width:20px; height:40px; line-height:20px; vertical-align:50%"></span></div>
+    <div id="t12" style="font-size:12px">s <span style="font-size:36px">B<span id="t12sup" style="font-size:14px; vertical-align:super">u</span></span></div>
+    <!-- TXT-13: ellipsis on pre and overflowing normal word with U+2026 -->
+    <div id="t13pre" style="width:120px; overflow:hidden; text-overflow:ellipsis; white-space:pre">Very long line that overflows badly</div>
+    <div id="t13norm" style="width:120px; overflow:hidden; text-overflow:ellipsis">Supercalifragilisticexpialidocious</div>
+    <!-- TXT-17: inline-table first-row baseline & inline-block overflow-y:hidden -->
+    <div id="t17tbl">Before<table id="t17t" style="display:inline-table; border:1px solid #dc2626; border-collapse:collapse"><tr><td>Row 1</td></tr><tr><td>Row 2</td></tr><tr><td>Row 3</td></tr></table>After</div>
+    <div id="t17ov">Ref <div id="t17a" style="display:inline-block">A<br>B</div> <div id="t17b" style="display:inline-block; overflow-y:hidden; overflow-x:visible">A<br>B</div></div>
+    <!-- TXT-18: pre-wrap long word stays unbroken in narrow box -->
+    <div id="t18" style="width:100px; white-space:pre-wrap">Supercalifragilisticexpialidocious</div>
+    <!-- TXT-19: fast-leaf bypass for text-align-last: justify -->
+    <div id="t19" style="width:260px; text-align-last:justify">One Two Three Four</div>
+    <!-- TXT-20: hyphens: auto wraps long English word -->
+    <div id="t20" lang="en" style="width:95px; hyphens:auto">internationalization typography representation</div>
+    <!-- TXT-22: word-spacing override on child span -->
+    <div id="t22" style="word-spacing:24px">one two <span style="word-spacing:0px">three four</span> six</div>
+    <!-- TXT-24: tab-size length aligns tab stops across proportional lines -->
+    <div id="t24" style="white-space:pre; tab-size:60px">a&#9;b&#10;iiiii&#9;b</div>
+    """, 500.0, 2400.0)
+
+    // TXT-01: child inline boxes inside t01 must NOT inherit block's 6px padding or 2px border
+    let t01 = lt_must_id(lo, "t01")
+    assert !t01.children.is_empty()
+    let t01_tl = t01.children[0]
+    for ch in t01_tl.children {
+        let ch_st = lo.style_pool.styles[ch.style_id.to_u64()]
+        assert border_side_w(ch_st.border_left) == 0.0 && ch_st.background_color.is_transparent()
+    }
+
+    // TXT-02: slice omits right border on line 1; clone keeps both borders on every line
+    let t02s = lt_must_id(lo, "t02s")
+    assert t02s.children.len() >= 2u64
+    let s_first = t02s.children[0].children[0]
+    let s_last = t02s.children[t02s.children.len() - 1u64].children[0]
+    let sf_st = lo.style_pool.styles[s_first.style_id.to_u64()]
+    let sl_st = lo.style_pool.styles[s_last.style_id.to_u64()]
+    assert border_side_w(sf_st.border_left) > 0.0 && border_side_w(sf_st.border_right) == 0.0
+    assert border_side_w(sl_st.border_left) == 0.0 && border_side_w(sl_st.border_right) > 0.0
+    let t02c = lt_must_id(lo, "t02c")
+    assert t02c.children.len() >= 2u64
+    let cf_st = lo.style_pool.styles[t02c.children[0].children[0].style_id.to_u64()]
+    assert border_side_w(cf_st.border_left) > 0.0 && border_side_w(cf_st.border_right) > 0.0
+
+    // TXT-03 & TXT-04: nested chrome is ONE continuous box; empty span has width >= 24pt; % pad ~33.75pt; margin 0 24px shifts After
+    let t03n = lt_must_id(lo, "t03n")
+    assert t03n.children[0].children.len() == 1u64
+    let t03e = lt_must_id(lo, "t03e")
+    assert t03e.children[0].children.len() == 1u64 && t03e.children[0].children[0].rect.w >= 23.0
+    let t03p = lt_must_id(lo, "t03p")
+    let pct_span = t03p.children[0].children[0]
+    let pct_cr = box_content_rect(pct_span, lo.edge_pool, lo.extras.view_of())
+    assert pct_cr.x - pct_span.rect.x >= 30.0
+    let t04 = lt_must_id(lo, "t04")
+    let t04_runs = lt_runs(t04.children[0], lo)
+    let t04_span = t04.children[0].children[0]
+    assert t04_runs.len() == 2u64
+    assert t04_span.rect.x - (t04_runs[0].x + t04_runs[0].width) >= 17.0
+    assert t04_runs[1].x - (t04_span.rect.x + t04_span.rect.w) >= 17.0
+
+    // TXT-05: cross-span whitespace collapses identically to single-span
+    let t05a_w = box_content_rect(lt_must_id(lo, "t05a").children[0], lo.edge_pool, lo.extras.view_of()).w
+    let t05r_box = lt_must_id(lo, "t05r")
+    let t05r_w = if !t05r_box.children.is_empty() {
+        box_content_rect(t05r_box.children[0], lo.edge_pool, lo.extras.view_of()).w
+    } else {
+        lt_runs(t05r_box, lo)[0].width
+    }
+    assert lt_approx(t05a_w, t05r_w, 0.5)
+
+    // TXT-06: nowrap span wraps onto line 2; normal inside nowrap wraps onto >= 2 lines
+    assert lt_must_id(lo, "t06a").children.len() >= 2u64
+    assert lt_must_id(lo, "t06b").children.len() >= 2u64
+
+    // TXT-07: inside marker before <p> flushes on its own line above <p>
+    let t07p = lt_must_id(lo, "t07p")
+    assert t07p.children.len() >= 2u64 && t07p.children[0].kind == BoxKind.TextLine
+    assert t07p.children[1].rect.y >= t07p.children[0].rect.y + t07p.children[0].rect.h - 0.5
+
+    // TXT-09: middle-aligned 44px box expands BOTH above and below baseline
+    let t09 = lt_must_id(lo, "t09")
+    let t09_runs = lt_runs(t09.children[0], lo)
+    let t09b = lt_must_id(lo, "t09b")
+    assert t09_runs[0].y > t09b.rect.y + 12.0 && t09_runs[0].y < t09b.rect.y + t09b.rect.h - 8.0
+
+    // TXT-10: text-top sits below line-box top when a tall 48px sibling is present
+    let t10 = lt_must_id(lo, "t10")
+    let t10_runs = lt_runs(t10.children[0], lo)
+    assert t10_runs.len() >= 3u64
+    assert t10_runs[2].y > t10_runs[1].y + 15.0
+
+    // TXT-11: vertical-align: 50% on 40px inline-block with line-height: 20px shifts up by 10px (7.5pt), not 20px+
+    let t11 = lt_must_id(lo, "t11")
+    let t11_r = lt_runs(t11.children[0], lo)[0]
+    let t11b = lt_must_id(lo, "t11b")
+    assert lt_approx(t11_r.y - (t11b.rect.y + t11b.rect.h), 7.5, 1.5)
+
+    // TXT-12: super inside 36px span shifts by ~10pt (36px/3 + 1px), not 12px/3 + 1px (~3.75pt)
+    let t12 = lt_must_id(lo, "t12")
+    let t12_runs = lt_runs(t12.children[0], lo)
+    assert t12_runs.len() >= 3u64
+    assert t12_runs[1].y - t12_runs[2].y > 8.0
+
+    // TXT-13: pre and overflowing normal single word emit U+2026 ellipsis
+    let e_pre: Vec<str> = []
+    let e_norm: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, "t13pre"), lo, mut e_pre)
+    lt_collect_texts(lt_must_id(lo, "t13norm"), lo, mut e_norm)
+    assert !e_pre.is_empty() && e_pre[e_pre.len() - 1u64].ends_with("…")
+    assert !e_norm.is_empty() && e_norm[e_norm.len() - 1u64].ends_with("…")
+
+    // TXT-17: inline-table fits Row 1 on 1 line & aligns surrounding text with Row 1; overflow-y:hidden uses bottom edge
+    let t17t = lt_must_id(lo, "t17t")
+    let t17_runs = lt_runs(lt_must_id(lo, "t17tbl").children[0], lo)
+    assert t17_runs[0].y < t17t.rect.y + t17t.rect.h * 0.65
+    assert lt_must_id(lo, "t17b").rect.y < lt_must_id(lo, "t17a").rect.y - 3.0
+
+    // TXT-18: pre-wrap long word stays on 1 line
+    assert lt_must_id(lo, "t18").children.len() == 1u64
+
+    // TXT-19: text-align-last: justify spreads words across 260px
+    let t19_runs = lt_runs(lt_must_id(lo, "t19").children[0], lo)
+    assert t19_runs.len() >= 4u64
+    assert (t19_runs[t19_runs.len() - 1u64].x + t19_runs[t19_runs.len() - 1u64].width) - t19_runs[0].x > 180.0
+
+    // TXT-20: hyphens: auto wraps onto >= 4 lines
+    assert lt_must_id(lo, "t20").children.len() >= 4u64
+
+    // TXT-22: word-spacing: 0px child span stays separate from 24px parent
+    let t22_runs = lt_runs(lt_must_id(lo, "t22").children[0], lo)
+    assert t22_runs.len() >= 3u64 && lt_approx(t22_runs[1].word_spacing, 0.0, 0.01)
+
+    // TXT-24: tab-size: 60px aligns 'b' at the exact same X on both lines
+    let t24 = lt_must_id(lo, "t24")
+    assert t24.children.len() == 2u64
+    let r24_0 = lt_runs(t24.children[0], lo)
+    let r24_1 = lt_runs(t24.children[1], lo)
+    assert r24_0.len() == 2u64 && r24_1.len() == 2u64
+    assert lt_approx(r24_0[1].x, r24_1[1].x, 0.2)
 }

@@ -5178,6 +5178,7 @@ priv enum PaintTask {
         pushed_clip_path: bool
         pushed_transform: bool
         pushed_opacity: bool
+        pushed_line_baseline: bool = false
         is_collapsed_cell: bool
         is_table_box: bool
         border_top: BorderSide
@@ -5521,6 +5522,7 @@ priv fn run_paint_stack(
     images: [DecodedImage],
 ) -> () {
     let deferred_collapsed: Vec<(Rect, BorderSide, BorderSide, BorderSide, BorderSide)> = []
+    let line_baseline_stack: Vec<f64> = []
     while !stack.is_empty() {
         let task_opt: Option<PaintTask> = try {
             .Some(stack.pop()?)
@@ -5574,6 +5576,14 @@ priv fn run_paint_stack(
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
                 let has_extra = b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
+                let pushed_line_baseline = false
+                if b.kind == BoxKind.TextLine && has_extra {
+                    let lbl = extras[b.extra_id.to_u64()].line_baseline_y
+                    if lbl >= 0.0 {
+                        line_baseline_stack.push(lbl)
+                        pushed_line_baseline = true
+                    }
+                }
 
                 if visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     if !style_pool.styles[sid].box_shadows.is_empty() {
@@ -5661,6 +5671,9 @@ priv fn run_paint_stack(
                             || style_pool.styles[sid].object_fit == ObjectFit.None)))
                     && paint_r.w > 0.0
                     && paint_r.h > 0.0
+                if pushed_line_baseline {
+                    let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
+                }
                 if clip_overflow {
                     let border = edge_pool.edges[b.edges_id.to_u64()].border
                     let clip_rect = inset_background_rect(paint_r, border)
@@ -5751,9 +5764,27 @@ priv fn run_paint_stack(
                                 let rfid = run.font_id
                                 cmds.push(DrawCommand.DrawText { run: move run })
                                 for i in 0..decorations.len() {
-                                    let dec = style_pool.styles[decorations[decorations.len() - 1 - i].to_u64()]
+                                    let dec_sid = decorations[decorations.len() - 1 - i]
+                                    let dec = style_pool.styles[dec_sid.to_u64()]
+                                    let is_propagated = dec_sid != b.style_id
+                                    let dec_fid = if is_propagated {
+                                        fonts.resolve(dec.font_family, dec.font_weight, dec.font_style)
+                                    } else {
+                                        rfid
+                                    }
+                                    let dec_fs = if is_propagated { dec.font_size } else { rfs }
+                                    let dec_y = if is_propagated && !line_baseline_stack.is_empty() {
+                                        let lb = line_baseline_stack[line_baseline_stack.len() - 1u64]
+                                        if !pushed_transform && fonts.is_truetype(dec_fid) {
+                                            blink_snap_px_pt(lb)
+                                        } else {
+                                            lb
+                                        }
+                                    } else {
+                                        ry
+                                    }
                                     let dec_cmds = build_text_decoration_commands_geom(
-                                        rx, ry, rw, rfs, dec.color, dec, fonts.metrics(rfid),
+                                        rx, dec_y, rw, dec_fs, dec.color, dec, fonts.metrics(dec_fid),
                                     )
                                     for dc in move dec_cmds {
                                         cmds.push(move dc)
@@ -5803,6 +5834,7 @@ priv fn run_paint_stack(
                     pushed_clip_path
                     pushed_transform
                     pushed_opacity
+                    pushed_line_baseline
                     is_collapsed_cell
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
@@ -5834,6 +5866,7 @@ priv fn run_paint_stack(
                 pushed_clip_path,
                 pushed_transform,
                 pushed_opacity,
+                pushed_line_baseline,
                 is_collapsed_cell,
                 is_table_box,
                 border_top,
@@ -5843,6 +5876,9 @@ priv fn run_paint_stack(
                 outline,
                 outline_offset,
             } => {
+                if pushed_line_baseline {
+                    let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
+                }
                 if clip_overflow {
                     cmds.push(DrawCommand.RestoreState)
                 }
