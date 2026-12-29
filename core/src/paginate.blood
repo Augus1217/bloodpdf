@@ -590,9 +590,7 @@ priv fn is_plain_table_row_fast(b: LayoutBox, style_pool: StylePool) -> bool {
         let cs = style_pool.styles[c.style_id.to_u64()]
         if !is_plain_table_style(cs)
             || cs.border_collapse != BorderCollapse.Collapse
-            || cs.text_underline
-            || cs.text_line_through
-            || cs.text_overline
+            || cs.has_decoration()
             || !is_plain_solid_or_none_border(cs.border_top)
             || !is_plain_solid_or_none_border(cs.border_right)
             || !is_plain_solid_or_none_border(cs.border_bottom)
@@ -699,9 +697,7 @@ priv fn is_plain_text_block_fast(b: LayoutBox, style_pool: StylePool, extras: [L
         || st.border_right.width > 0.0
         || st.border_bottom.width > 0.0
         || st.border_left.width > 0.0
-        || st.text_underline
-        || st.text_line_through
-        || st.text_overline
+        || st.has_decoration()
     {
         return false
     }
@@ -4631,9 +4627,14 @@ priv fn run_paint_stack(
                     }
 
                     if b.run_len > 0u16 {
-                        let has_deco = style_pool.styles[sid].text_underline
-                            || style_pool.styles[sid].text_line_through
-                            || style_pool.styles[sid].text_overline
+                        // Keep each decorating box's own color, line style and thickness.
+                        let decorations: Vec<u32> = []
+                        let source = b.style_id
+                        while source != STYLE_NONE {
+                            let st = style_pool.styles[source.to_u64()]
+                            if st.has_own_decoration() { decorations.push(source) }
+                            source = st.decoration_parent
+                        }
                         let box_e = edge_pool.edges[b.edges_id.to_u64()]
                         let rs = b.run_start.to_u64()
                         let rl = b.run_len.to_u64()
@@ -4654,21 +4655,21 @@ priv fn run_paint_stack(
                                     run.y = blink_snap_px_pt(run.y)
                                 }
                             }
-                            if has_deco {
+                            if !decorations.is_empty() {
                                 let rx = run.x
                                 let ry = run.y
                                 let rw = run.width
                                 let rfs = run.font_size
-                                let rcol = run.color
                                 let rfid = run.font_id
                                 cmds.push(DrawCommand.DrawText { run: move run })
-                                let dec_cmds = build_text_decoration_commands_geom(
-                                    rx, ry, rw, rfs, rcol,
-                                    style_pool.styles[sid],
-                                    fonts.metrics(rfid),
-                                )
-                                for dc in move dec_cmds {
-                                    cmds.push(move dc)
+                                for i in 0..decorations.len() {
+                                    let dec = style_pool.styles[decorations[decorations.len() - 1 - i].to_u64()]
+                                    let dec_cmds = build_text_decoration_commands_geom(
+                                        rx, ry, rw, rfs, dec.color, dec, fonts.metrics(rfid),
+                                    )
+                                    for dc in move dec_cmds {
+                                        cmds.push(move dc)
+                                    }
                                 }
                             } else {
                                 cmds.push(DrawCommand.DrawText { run: move run })
@@ -5601,6 +5602,27 @@ pub fn StreamingPaginatorSession.begin(
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> Option<StreamingPaginatorSession> {
+    let ext_images = ImageCache.new()
+    StreamingPaginatorSession.begin_with_registries(
+        move root_box, move fixed_boxes, move style_pool, move edge_pool, move run_pool,
+        move extras, move lazy_ctx, sheet, options, mut fonts, mut images, mut ext_images,
+    )
+}
+
+pub fn StreamingPaginatorSession.begin_with_registries(
+    move root_box: LayoutBox,
+    move fixed_boxes: Vec<LayoutBox>,
+    move style_pool: StylePool,
+    move edge_pool: EdgePool,
+    move run_pool: TextRunPool,
+    move extras: Vec<LayoutExtra>,
+    move lazy_ctx: LazyTableContext,
+    sheet: Stylesheet,
+    options: RenderOptions,
+    mut fonts: FontRegistry,
+    mut images: Vec<DecodedImage>,
+    mut ext_images: ImageCache,
+) -> Option<StreamingPaginatorSession> {
     if box_tree_needs_writer_objects(fixed_boxes.view_of(), style_pool, extras.view_of(), 0u32)
         || box_tree_needs_writer_objects(root_box.children.view_of(), style_pool, extras.view_of(), 0u32)
     {
@@ -5750,6 +5772,7 @@ pub fn StreamingPaginatorSession.begin(
     let table_run_mark = p.run_pool.mark()
     let table_extras_mark = p.extras.len()
 
+    swap_registered_images(mut p, mut ext_images)
     let first_row_opt = p.layout_lazy_row(sec_idx, 0u64, mut fonts, mut images)
     let first_keep_h = if first_row_opt is .Some(r0) { r0.rect.h + spacing_v } else { 0.0 }
     if !p.page_is_empty
@@ -5813,6 +5836,7 @@ pub fn StreamingPaginatorSession.begin(
         running_strings: []
     }
     sess.stream_loaded_rows_opt_first(move first_row_opt, mut fonts, mut images)
+    swap_registered_images(mut sess.p, mut ext_images)
     .Some(move sess)
 }
 
@@ -6077,6 +6101,25 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
 pub fn StreamingPaginatorSession.protect_eof_tail(mut sess: StreamingPaginatorSession) -> () {
     sess.table_run_mark = sess.p.run_pool.mark()
     sess.table_extras_mark = sess.p.extras.len()
+}
+
+// Lend registered images to the row layout for one batch without copying their bytes.
+priv fn swap_registered_images(mut p: Paginator, mut ext_images: ImageCache) {
+    if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
+        if std.mem.take(mut lazy.scratch) is .Some(sp) {
+            ext_images.named = std.mem.replace(mut sp.ext_images.named, std.mem.take(mut ext_images.named))
+            lazy.scratch = .Some(move sp)
+        }
+        p.lazy_ctx = .Some(move lazy)
+    }
+}
+
+priv fn swap_streamed_images(mut sess: StreamingPaginatorSession, mut ext_images: ImageCache) {
+    swap_registered_images(mut sess.p, mut ext_images)
+}
+
+priv fn report_streamed_image_warnings(sess: StreamingPaginatorSession, mut warnings: Vec<str>) {
+    if sess.p.lazy_ctx is .Some(lazy) { report_unresolved_images(lazy.unresolved, mut warnings) }
 }
 
 pub fn StreamingPaginatorSession.close_table_and_body(
