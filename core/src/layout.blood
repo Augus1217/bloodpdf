@@ -1277,6 +1277,26 @@ priv fn measure_text_with_fallback(
     total
 }
 
+// Use the same boundaries for minimum widths and actual line fitting.
+// Keep pairs of em dashes together and honor word joiners on either side.
+priv fn break_before_em_dash(text: str, i: u64, start: u64) -> bool {
+    if i == start { return false }
+    if i >= 3u64 && text.byte(i - 3u64) == 0xE2u8 {
+        let prev = layout_utf8_next(text, i - 3u64).0
+        if prev == 0x2014u32 || prev == 0x2060u32 { return false }
+    }
+    i + 3u64 >= text.len() || layout_utf8_next(text, i + 3u64).0 != 0x2060u32
+}
+
+priv fn break_after_punctuation(text: str, i: u64) -> bool {
+    if i >= text.len() { return false }
+    let next = layout_utf8_next(text, i).0
+    next > 32u32 && next != 0xA0u32 && next != 0x2060u32 && next != 0x2014u32
+        && next != 46u32 && next != 44u32 && next != 59u32 && next != 58u32
+        && next != 33u32 && next != 63u32 && next != 41u32 && next != 93u32
+        && !text_is_kinsoku_no_start(next) && !text_is_combining_mark(next)
+}
+
 priv fn measure_text_intrinsic(
     fonts: FontRegistry,
     text_raw: str,
@@ -1319,11 +1339,18 @@ priv fn measure_text_intrinsic(
             let seg_s: u64 = 0
             while seg_s < wn {
                 let seg_e = seg_s
-                while seg_e < wn && !(!s.hyphens_none && seg_e + 1u64 < wn && word.byte(seg_e) == 0xC2u8 && word.byte(seg_e + 1u64) == 0xADu8) {
-                    seg_e = seg_e + 1u64
+                let shy = false
+                while seg_e < wn {
+                    let (cp, step) = layout_utf8_next(word, seg_e)
+                    shy = cp == 0xADu32 && !s.hyphens_none
+                    if shy { break }
+                    if cp == 0x2014u32 && break_before_em_dash(word, seg_e, seg_s) { break }
+                    seg_e += step
+                    if (cp == 63u32 || cp == 0x2013u32 || cp == 0x2014u32)
+                        && break_after_punctuation(word, seg_e) { break }
                 }
                 if seg_e > seg_s {
-                    let add_h = if seg_e < wn {
+                    let add_h = if shy {
                         if hyph_w < 0.0 {
                             hyph_w = fonts.measure_text(font_id, "-", s.font_size, s.letter_spacing)
                         }
@@ -1331,7 +1358,7 @@ priv fn measure_text_intrinsic(
                     } else { 0.0 }
                     max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h)
                 }
-                seg_s = seg_e + 2u64
+                seg_s = seg_e + (if shy { 2u64 } else { 0u64 })
             }
         }
     }
@@ -2710,7 +2737,7 @@ priv fn push_text_atoms_impl(
             continue
         }
         let start = i
-        let emit_cjk_soft_break = false
+        let emit_soft_break = false
         let emit_soft_hyphen = false
         let emit_zwsp_break = false
         let prev_was_wj = false
@@ -2728,6 +2755,11 @@ priv fn push_text_atoms_impl(
                         break
                     }
                 }
+            }
+            if cb == 63u8 && break_after_punctuation(text, i + 1u64) {
+                i += 1u64
+                emit_soft_break = true
+                break
             }
             if cb >= 0x80u8 {
                 let (cp, step) = layout_utf8_next(text, i)
@@ -2749,21 +2781,18 @@ priv fn push_text_atoms_impl(
                     i = i + step
                     continue
                 }
-                if cp == 0x2014u32 {
-                    i = i + step
+                // An em dash permits a break on either side. An en dash
+                // stays with the preceding text, including in numeric ranges.
+                if cp == 0x2014u32 && break_before_em_dash(text, i, start) {
+                    emit_soft_break = true
+                    break
+                }
+                if cp == 0x2013u32 || cp == 0x2014u32 {
+                    i += step
                     prev_was_wj = false
-                    if i < n {
-                        let nb = text.byte(i)
-                        if nb != 32u8 && nb != 9u8 && nb != 10u8
-                            && nb != 46u8 && nb != 44u8 && nb != 59u8 && nb != 58u8
-                            && nb != 33u8 && nb != 63u8 && nb != 41u8 && nb != 93u8
-                        {
-                            let (ncp, _) = layout_utf8_next(text, i)
-                            if ncp != 0x2060u32 && ncp != 0x2014u32 && !text_is_kinsoku_no_start(ncp) {
-                                emit_cjk_soft_break = true
-                                break
-                            }
-                        }
+                    if break_after_punctuation(text, i) {
+                        emit_soft_break = true
+                        break
                     }
                     continue
                 }
@@ -2772,7 +2801,7 @@ priv fn push_text_atoms_impl(
                 {
                     if i > start && !prev_was_wj && !text_is_kinsoku_no_start(cp) {
                         // Break before this CJK character (unless previous was WJ or kinsoku-no-end)
-                        emit_cjk_soft_break = true
+                        emit_soft_break = true
                         break
                     }
                     i = i + step
@@ -2782,7 +2811,7 @@ priv fn push_text_atoms_impl(
                         if nb != 32u8 && nb != 9u8 && nb != 10u8 {
                             let (ncp, _) = layout_utf8_next(text, i)
                             if ncp != 0x2060u32 && !text_is_kinsoku_no_start(ncp) {
-                                emit_cjk_soft_break = true
+                                emit_soft_break = true
                                 break
                             }
                         }
@@ -2817,7 +2846,7 @@ priv fn push_text_atoms_impl(
                 pad_b,
             )
         }
-        if emit_soft_hyphen || emit_cjk_soft_break || emit_zwsp_break {
+        if emit_soft_hyphen || emit_soft_break || emit_zwsp_break {
             let hw = 0.0
             let sb_fid = font_id
             if emit_soft_hyphen {
