@@ -1035,6 +1035,13 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
                     saw_inset_fill = true
                 }
             }
+            DrawCommand.DrawPath { path } => {
+                if path.fill_color is .Some(fc) {
+                    if fc.r == 0u8 && fc.g == 0u8 && fc.b == 0u8 && fc.a > 0u8 {
+                        saw_inset_fill = true
+                    }
+                }
+            }
             _ => ()
         }
     }
@@ -1608,6 +1615,13 @@ test "goldmine wrapped flex container preserves outer border and item break-befo
                 DrawCommand.DrawLine { color, width, .. } => {
                     if color.r == 0u8 && color.g == 0u8 && color.b == 0u8 && width >= 17.0 {
                         saw_black_border = true
+                    }
+                }
+                DrawCommand.DrawPath { path } => {
+                    if path.fill_color is .Some(fc) {
+                        if fc.r == 0u8 && fc.g == 0u8 && fc.b == 0u8 && fc.a > 0u8 {
+                            saw_black_border = true
+                        }
                     }
                 }
                 _ => ()
@@ -3079,4 +3093,126 @@ test "paginate blink table parity paint order separate borders joints clip and m
             }
         }
     }
+}
+
+test "paginate blink wave6a stacking contexts overflow clip borders shadows conic clip-text (STK-01..03 PNT-03/05/06/07/08/12/14)" {
+    // 1. STK-01 & STK-03: opacity<1 / isolation:isolate stacking contexts paint AFTER normal-flow blocks
+    let html_stk = """
+    <style>
+      @page { size: 300px 220px; margin: 0; }
+      body { margin: 0; }
+      .iso { isolation: isolate; width: 100px; height: 60px; background: #ef4444; }
+      .norm { width: 100px; height: 60px; margin-top: -30px; background: #2563eb; }
+    </style>
+    <div class="iso"></div><div class="norm"></div>
+    """
+    let out_stk = pt_run_paginate(html_stk, RenderOptions.default())
+    let red_idx: i32 = -1
+    let blue_idx: i32 = -1
+    for ci in 0..out_stk.pages[0].commands.len() {
+        if out_stk.pages[0].commands[ci] is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(239u8, 68u8, 68u8) { red_idx = ci.to_i32() }
+            if color == Color.rgb(37u8, 99u8, 235u8) { blue_idx = ci.to_i32() }
+        }
+    }
+    assert blue_idx >= 0 && red_idx > blue_idx
+
+    // 2. STK-02: overflow:hidden does NOT trap z-index:10 below sibling z-index:5, AND still clips z-index:10!
+    let html_s02 = """
+    <style>
+      @page { size: 300px 220px; margin: 0; }
+      html, body { margin: 0; padding: 0; background: white; }
+      .ovf { overflow: hidden; width: 200px; height: 140px; margin: 20px; background: #e2e8f0; }
+      .high { position: relative; z-index: 10; width: 120px; height: 80px; background: #ef4444; margin: 20px; }
+      .mid { position: relative; z-index: 5; top: -110px; left: 70px; width: 120px; height: 80px; background: #2563eb; }
+    </style>
+    <div class="ovf"><div class="high"></div></div><div class="mid"></div>
+    """
+    let out_s02 = pt_run_paginate(html_s02, RenderOptions.default())
+    let s02_red: i32 = -1
+    let s02_blue: i32 = -1
+    let s02_clip_before_red = false
+    let cdepth: i32 = 0
+    for ci in 0..out_s02.pages[0].commands.len() {
+        match out_s02.pages[0].commands[ci] {
+            DrawCommand.SaveState => { cdepth += 1 }
+            DrawCommand.RestoreState => { if cdepth > 0 { cdepth -= 1 } }
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(37u8, 99u8, 235u8) { s02_blue = ci.to_i32() }
+                if color == Color.rgb(239u8, 68u8, 68u8) {
+                    s02_red = ci.to_i32()
+                    if cdepth > 0 { s02_clip_before_red = true }
+                }
+            }
+            _ => ()
+        }
+    }
+    assert s02_blue >= 0 && s02_red > s02_blue && s02_clip_before_red
+
+    // 3. PNT-03 (mitered triangle path), PNT-05 (sharp spread shadow keeps radii 0), PNT-06 (inset even-odd ring),
+    //    PNT-07 (overflow: auto clips), PNT-12 (conic-gradient + background-clip: text), PNT-14 (outline sharp 0-corner)
+    let html_pnt = """
+    <style>
+      @page { size: 400px 400px; margin: 0; }
+      body { margin: 0; }
+      .tri { width: 0; height: 0; border-left: 20px solid transparent; border-right: 20px solid transparent; border-bottom: 30px solid #16a34a; }
+      .shd { width: 60px; height: 40px; box-shadow: 0 0 0 8px #ef4444; }
+      .ins { width: 60px; height: 40px; box-shadow: inset 4px 4px 0 0 rgba(0,0,0,0.5); }
+      .ovf_a { width: 60px; height: 30px; overflow: auto; }
+      .con { width: 60px; height: 60px; background: conic-gradient(red, blue); }
+      .txt { font-size: 20px; background: linear-gradient(red, blue); background-clip: text; color: transparent; }
+      .outl { width: 60px; height: 40px; border-radius: 16px 0 0 0; outline: 4px solid #7c3aed; outline-offset: 4px; }
+    </style>
+    <div class="tri"></div>
+    <div class="shd"></div>
+    <div class="ins"></div>
+    <div class="ovf_a"><div style="width:120px;height:60px;background:#0ea5e9;"></div></div>
+    <div class="con"></div>
+    <div class="txt">CLIP</div>
+    <div class="outl"></div>
+    """
+    let out_pnt = pt_run_paginate(html_pnt, RenderOptions.default())
+    let saw_tri_path = false
+    let saw_sharp_spread = false
+    let saw_inset_evenodd = false
+    let saw_auto_clip = false
+    let saw_conic = false
+    let saw_clip_text = false
+    let saw_outline_sharp_corner = false
+    let ovf_depth: i32 = 0
+    for cmd in out_pnt.pages[0].commands {
+        match cmd {
+            DrawCommand.SaveState => { ovf_depth += 1 }
+            DrawCommand.RestoreState => { if ovf_depth > 0 { ovf_depth -= 1 } }
+            DrawCommand.DrawPath { path } => {
+                if path.fill_color is .Some(fc) {
+                    if fc == Color.rgb(22u8, 163u8, 74u8) { saw_tri_path = true }
+                    if path.fill_rule == FillRule.EvenOdd && fc.r == 0u8 && fc.a > 0u8 { saw_inset_evenodd = true }
+                }
+            }
+            DrawCommand.FillRect { color, radii, .. } => {
+                if color == Color.rgb(239u8, 68u8, 68u8) && radii.tl == 0.0 && radii.tr == 0.0 && radii.br == 0.0 && radii.bl == 0.0 {
+                    saw_sharp_spread = true
+                }
+                if color == Color.rgb(14u8, 165u8, 233u8) && ovf_depth > 0 {
+                    saw_auto_clip = true
+                }
+            }
+            DrawCommand.FillConicGradient { .. } => { saw_conic = true }
+            DrawCommand.ClipText { runs } => { if !runs.is_empty() { saw_clip_text = true } }
+            DrawCommand.StrokeRect { color, radii, .. } => {
+                if color == Color.rgb(124u8, 58u8, 237u8) && radii.tl > 0.0 && radii.tr == 0.0 && radii.br == 0.0 && radii.bl == 0.0 {
+                    saw_outline_sharp_corner = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw_tri_path
+    assert saw_sharp_spread
+    assert saw_inset_evenodd
+    assert saw_auto_clip
+    assert saw_conic
+    assert saw_clip_text
+    assert saw_outline_sharp_corner
 }

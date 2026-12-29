@@ -20,6 +20,8 @@ namespace bloodpdf
 pub const BOX_FLAG_LAZY_TABLE: u8 = 1u8
 pub const BOX_FLAG_SVG_TEXT: u8 = 2u8
 pub const BOX_FLAG_EMPTY_CELL_HIDDEN: u8 = 4u8
+pub const BOX_FLAG_SVG_IMG: u8 = 8u8
+pub const BOX_FLAG_ICB_ABS: u8 = 16u8
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
@@ -125,6 +127,40 @@ priv struct PendingAbs {
     is_pseudo: bool
     ps_sid: u32
     ps_text: str
+    static_x: f64 = 0.0
+    static_y: f64 = 0.0
+    has_static: bool = false
+    align_bias_x: f64 = 0.0
+    align_bias_y: f64 = 0.0
+    inline_cb_span_id: u32 = 0u32
+}
+
+priv fn is_fixed_cb_style(s: ComputedStyle) -> bool {
+    !s.transforms.is_empty()
+}
+
+priv fn is_abs_cb_style(s: ComputedStyle) -> bool {
+    s.position != Position.Static || is_fixed_cb_style(s)
+}
+
+priv fn style_has_any_background(s: ComputedStyle) -> bool {
+    if !s.background_color.is_transparent()
+        || s.background_gradient.is_some()
+        || s.background_radial_gradient.is_some()
+        || s.background_conic_gradient.is_some()
+        || !s.background_image_url.is_empty()
+    {
+        return true
+    }
+    for i in 0..s.additional_backgrounds.len() {
+        let ab = s.additional_backgrounds[i]
+        if !ab.url.is_empty() || ab.linear_gradient.is_some()
+            || ab.radial_gradient.is_some() || ab.conic_gradient.is_some()
+        {
+            return true
+        }
+    }
+    false
 }
 
 priv struct CounterEntry {
@@ -158,6 +194,9 @@ priv struct LayoutState {
     ext_images: ImageCache
     fixed_boxes: Vec<LayoutBox>
     pending_abs: Vec<PendingAbs>
+    pending_fixed: Vec<PendingAbs>
+    inline_cb_stack: Vec<u32>
+    inline_cb_rects: Vec<(u32, Rect, bool, bool)>
     counters: Vec<CounterEntry>
     counter_depth: u32
     layout_depth: u32
@@ -1313,26 +1352,61 @@ priv fn raster_background_tile(
     .None
 }
 
-priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox) -> () {
-    let st = state.styled.pool.styles[b.style_id.to_u64()]
-    if st.background_image_url.is_empty() { return }
+priv fn bg_origin_area_wh(origin: BackgroundOrigin, box_w: f64, box_h: f64, edges: BoxEdges) -> (f64, f64) {
+    match origin {
+        BackgroundOrigin.BorderBox => (std.f64.max(0.0, box_w), std.f64.max(0.0, box_h))
+        BackgroundOrigin.PaddingBox => (
+            std.f64.max(0.0, box_w - edges.border.left - edges.border.right),
+            std.f64.max(0.0, box_h - edges.border.top - edges.border.bottom),
+        )
+        BackgroundOrigin.ContentBox => (
+            std.f64.max(0.0, box_w - edges.border.left - edges.border.right - edges.padding.left - edges.padding.right),
+            std.f64.max(0.0, box_h - edges.border.top - edges.border.bottom - edges.padding.top - edges.padding.bottom),
+        )
+    }
+}
+
+priv fn decode_bg_tiles_for_style(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    sid: u32,
+    box_w: f64,
+    box_h: f64,
+    edges: BoxEdges,
+) -> (Vec<BackgroundTile>, Vec<u32>) {
+    let st = state.styled.pool.styles[sid.to_u64()]
+    let any_url = !st.background_image_url.is_empty()
+    if !any_url {
+        for i in 0..st.additional_backgrounds.len() {
+            if !st.additional_backgrounds[i].url.is_empty() { any_url = true; break }
+        }
+    }
+    if !any_url { return ([], []) }
     let first = BackgroundImage {
-        url: st.background_image_url.clone(), size: st.background_size,
-        position: st.background_position, repeat: st.background_repeat
+        url: st.background_image_url.clone()
+        size: st.background_size
+        position: st.background_position
+        repeat: st.background_repeat
+        origin: st.background_origin
+        clip: st.background_clip
     }
     let rest = st.additional_backgrounds.clone()
-    let edges = state.edges.edges[b.edges_id.to_u64()]
-    let area_w = b.rect.w - edges.border.left - edges.border.right
-    let area_h = b.rect.h - edges.border.top - edges.border.bottom
     let tiles: Vec<BackgroundTile> = []
     let ids: Vec<u32> = []
     for i in 0..(1u64 + rest.len()) {
         let layer = if i == 0 { first } else { rest[i - 1] }
+        if layer.url.is_empty() {
+            ids.push(BOX_EXTRA_NONE)
+            continue
+        }
+        let (area_w, area_h) = bg_origin_area_wh(layer.origin, box_w, box_h, edges)
         let prev = if i <= 1 { first } else { rest[i - 2] }
-        if i > 0 && layer.url == prev.url && layer.size.kind == prev.size.kind
-            && len_eq(layer.size.width, prev.size.width) && len_eq(layer.size.height, prev.size.height) {
-            let id = ids[i - 1]
-            ids.push(id)
+        if i > 0 && !prev.url.is_empty() && layer.url == prev.url && layer.origin == prev.origin
+            && layer.size.kind == prev.size.kind
+            && len_eq(layer.size.width, prev.size.width) && len_eq(layer.size.height, prev.size.height)
+            && ids[i - 1] != BOX_EXTRA_NONE
+        {
+            ids.push(ids[i - 1])
         } else if decode_background_tile(mut state, mut fonts, layer.url, layer.size, area_w, area_h) is .Some(tile) {
             ids.push(tiles.len().to_u32())
             tiles.push(move tile)
@@ -1340,6 +1414,12 @@ priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: 
             ids.push(BOX_EXTRA_NONE)
         }
     }
+    (move tiles, move ids)
+}
+
+priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox) -> () {
+    let edges = state.edges.edges[b.edges_id.to_u64()]
+    let (tiles, ids) = decode_bg_tiles_for_style(mut state, mut fonts, b.style_id, b.rect.w, b.rect.h, edges)
     if !tiles.is_empty() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].background_tiles = move tiles
@@ -1348,10 +1428,7 @@ priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: 
 }
 
 priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
-    !ps.background_color.is_transparent()
-        || ps.background_gradient.is_some()
-        || ps.background_radial_gradient.is_some()
-        || !ps.background_image_url.is_empty()
+    style_has_any_background(ps)
         || border_side_w(ps.border_top) > 0.0
         || border_side_w(ps.border_right) > 0.0
         || border_side_w(ps.border_bottom) > 0.0
@@ -2836,54 +2913,48 @@ priv fn layout_img_element(
     let img_w = cw
     let img_h = ch
     let nat_ar = if nat_h > 0.001 { nat_w / nat_h } else { 1.0 }
-    if cw > 0.0 && ch > 0.0 && s.object_fit != ObjectFit.Fill {
-        let box_ar = cw / ch
-        match s.object_fit {
-            ObjectFit.Contain => {
-                if nat_ar > box_ar {
-                    img_w = cw
-                    img_h = cw / nat_ar
-                } else {
-                    img_h = ch
-                    img_w = ch * nat_ar
+    if cw > 0.0 && ch > 0.0 {
+        if s.object_fit != ObjectFit.Fill {
+            let box_ar = cw / ch
+            match s.object_fit {
+                ObjectFit.Contain => {
+                    if nat_ar > box_ar {
+                        img_w = cw
+                        img_h = cw / nat_ar
+                    } else {
+                        img_h = ch
+                        img_w = ch * nat_ar
+                    }
                 }
-            }
-            ObjectFit.Cover => {
-                if nat_ar > box_ar {
-                    img_h = ch
-                    img_w = ch * nat_ar
-                } else {
-                    img_w = cw
-                    img_h = cw / nat_ar
+                ObjectFit.Cover => {
+                    if nat_ar > box_ar {
+                        img_h = ch
+                        img_w = ch * nat_ar
+                    } else {
+                        img_w = cw
+                        img_h = cw / nat_ar
+                    }
                 }
-            }
-            ObjectFit.None => {
-                img_w = nat_w
-                img_h = nat_h
-            }
-            ObjectFit.ScaleDown => {
-                let fit_w = if nat_ar > box_ar { cw } else { ch * nat_ar }
-                let fit_h = if nat_ar > box_ar { cw / nat_ar } else { ch }
-                if nat_w <= fit_w && nat_h <= fit_h {
+                ObjectFit.None => {
                     img_w = nat_w
                     img_h = nat_h
-                } else {
-                    img_w = fit_w
-                    img_h = fit_h
                 }
+                ObjectFit.ScaleDown => {
+                    let fit_w = if nat_ar > box_ar { cw } else { ch * nat_ar }
+                    let fit_h = if nat_ar > box_ar { cw / nat_ar } else { ch }
+                    if nat_w <= fit_w && nat_h <= fit_h {
+                        img_w = nat_w
+                        img_h = nat_h
+                    } else {
+                        img_w = fit_w
+                        img_h = fit_h
+                    }
+                }
+                ObjectFit.Fill => ()
             }
-            ObjectFit.Fill => ()
         }
-        let off_x = if s.object_position.x.kind == LengthKind.Percent {
-            (s.object_position.x.pct / 100.0) * (cw - img_w)
-        } else {
-            s.object_position.x.resolve(cw)
-        }
-        let off_y = if s.object_position.y.kind == LengthKind.Percent {
-            (s.object_position.y.pct / 100.0) * (ch - img_h)
-        } else {
-            s.object_position.y.resolve(ch)
-        }
+        let off_x = s.object_position.x.resolve_signed(cw - img_w)
+        let off_y = s.object_position.y.resolve_signed(ch - img_h)
         img_x = img_x + off_x
         img_y = img_y + off_y
     }
@@ -2901,6 +2972,9 @@ priv fn layout_img_element(
 
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, [])
+    if kind == BoxKind.Svg {
+        b.flags = b.flags | BOX_FLAG_SVG_IMG
+    }
     box_set_content_rect(mut b, Rect { x: img_x, y: img_y, w: img_w, h: img_h }, state.edges, mut state.extras)
     if img_id_opt.is_some() || !svg_cmds.is_empty() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
@@ -3978,16 +4052,38 @@ priv fn push_text_atoms_impl(
     }
 }
 
-priv fn push_fixed_box(mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, inherited_href: str) -> () {
+priv fn push_fixed_box_from_pending(mut state: LayoutState, mut fonts: FontRegistry, pa: PendingAbs, cb_is_rtl: bool) -> () {
     let fb = position_absolute_box(
         mut state,
         mut fonts,
-        node_id,
+        pa.node_id,
         state.initial_cb,
-        inherited_href,
+        pa.href,
         [],
+        cb_is_rtl,
+        pa.has_static,
+        pa.static_x,
+        pa.static_y,
+        pa.align_bias_x,
+        pa.align_bias_y,
     )
     state.fixed_boxes.push(move fb)
+}
+
+priv fn shift_pending_abs_static(mut state: LayoutState, abs_mark: u64, fixed_mark: u64, dx: f64, dy: f64) -> () {
+    if dx == 0.0 && dy == 0.0 { return }
+    for i in abs_mark..state.pending_abs.len() {
+        if state.pending_abs[i].has_static && state.pending_abs[i].inline_cb_span_id == 0u32 {
+            state.pending_abs[i].static_x = state.pending_abs[i].static_x + dx
+            state.pending_abs[i].static_y = state.pending_abs[i].static_y + dy
+        }
+    }
+    for i in fixed_mark..state.pending_fixed.len() {
+        if state.pending_fixed[i].has_static && state.pending_fixed[i].inline_cb_span_id == 0u32 {
+            state.pending_fixed[i].static_x = state.pending_fixed[i].static_x + dx
+            state.pending_fixed[i].static_y = state.pending_fixed[i].static_y + dy
+        }
+    }
 }
 
 priv fn bidi_ctrl_pair(ub: UnicodeBidi, dir: Direction, d_auto: bool) -> (str, str) {
@@ -4475,6 +4571,34 @@ priv fn collect_inline_atoms_from_node(
     state.layout_depth = state.layout_depth - 1u32
 }
 
+priv fn inline_has_oof_descendant(state: LayoutState, node_id: u32, depth: u32) -> bool {
+    if depth > 32u32 { return false }
+    if state.styled.before_style_id(node_id) is .Some(bsid) {
+        let bp = state.styled.pool.styles[bsid.to_u64()].position
+        if bp == Position.Absolute || bp == Position.Fixed { return true }
+    }
+    if state.styled.after_style_id(node_id) is .Some(asid) {
+        let ap = state.styled.pool.styles[asid.to_u64()].position
+        if ap == Position.Absolute || ap == Position.Fixed { return true }
+    }
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        let cn = state.dom.nodes[cid.to_u64()]
+        if cn.kind == NodeKind.Element {
+            let csid = state.styled.node_style_id(cid)
+            let cpos = state.styled.pool.styles[csid.to_u64()].position
+            if cpos == Position.Absolute || cpos == Position.Fixed {
+                return true
+            }
+            if inline_has_oof_descendant(state, cid, depth + 1u32) {
+                return true
+            }
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
 priv fn collect_inline_atoms_inner(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -4511,11 +4635,19 @@ priv fn collect_inline_atoms_inner(
         return
     }
     if pos == Position.Fixed {
-        push_fixed_box(mut state, mut fonts, node_id, inherited_href)
+        let icb_id = if !state.inline_cb_stack.is_empty() { state.inline_cb_stack[state.inline_cb_stack.len() - 1u64] } else { 0u32 }
+        state.pending_fixed.push(PendingAbs {
+            node_id, href: inherited_href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "",
+            inline_cb_span_id: icb_id,
+        })
         return
     }
     if pos == Position.Absolute {
-        state.pending_abs.push(PendingAbs { node_id, href: inherited_href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+        let icb_id = if !state.inline_cb_stack.is_empty() { state.inline_cb_stack[state.inline_cb_stack.len() - 1u64] } else { 0u32 }
+        state.pending_abs.push(PendingAbs {
+            node_id, href: inherited_href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "",
+            inline_cb_span_id: icb_id,
+        })
         return
     }
 
@@ -4545,11 +4677,18 @@ priv fn collect_inline_atoms_inner(
 
     let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
     let rel_start_idx = atoms.len()
-    let has_chrome = inline_has_chrome_w(state.styled.pool.styles[sid.to_u64()], avail_w)
+    let is_inline_cb = is_abs_cb_style(state.styled.pool.styles[sid.to_u64()])
+        && inline_has_oof_descendant(state, node_id, 0u32)
+    let has_chrome = inline_has_chrome_w(state.styled.pool.styles[sid.to_u64()], avail_w) || is_inline_cb
     let open_rec_opt: Option<OpenInlineRec> = if has_chrome {
         .Some(push_open_inline_chrome(mut state, fonts, mut atoms, sid, parent_sid, avail_w, href))
     } else {
         .None
+    }
+    if is_inline_cb {
+        if open_rec_opt is .Some(rec) {
+            state.inline_cb_stack.push(rec.span_id)
+        }
     }
     let ub = state.styled.pool.styles[sid.to_u64()].unicode_bidi
     let bidi_close = ""
@@ -4588,6 +4727,9 @@ priv fn collect_inline_atoms_inner(
     }
     if open_rec_opt is .Some(rec) {
         push_close_inline_chrome(mut atoms, rec)
+        if is_inline_cb {
+            let _ = try { state.inline_cb_stack.pop()? } catch { std.NotFound { .. } => 0u32 }
+        }
     }
     apply_relative_offset_atoms(mut atoms, rel_start_idx, state.styled.pool.styles[sid.to_u64()], avail_w, rel_cb_h, cb_is_rtl)
     counters_exit_node(mut state, prev_cdepth)
@@ -4902,6 +5044,33 @@ priv fn make_chrome_span_box(
     if !rec.href.is_empty() {
         let eidx = box_extra_ensure(mut span_box, mut state.extras)
         state.extras[eidx].link_href = rec.href.clone()
+    }
+    let orig_st = state.styled.pool.styles[rec.style_id.to_u64()]
+    if is_abs_cb_style(orig_st) {
+        let pr = Rect {
+            x: span_box.rect.x + sp_bdr.left
+            y: span_box.rect.y + sp_bdr.top
+            w: std.f64.max(0.0, span_box.rect.w - sp_bdr.left - sp_bdr.right)
+            h: std.f64.max(0.0, span_box.rect.h - sp_bdr.top - sp_bdr.bottom)
+        }
+        let is_fix_cb = is_fixed_cb_style(orig_st)
+        let is_r = orig_st.direction == Direction.Rtl
+        let merged = for ri in 0..state.inline_cb_rects.len() {
+            if state.inline_cb_rects[ri].0 == rec.span_id {
+                let old = state.inline_cb_rects[ri].1
+                let nx0 = std.f64.min(old.x, pr.x)
+                let ny0 = std.f64.min(old.y, pr.y)
+                let nx1 = std.f64.max(old.x + old.w, pr.x + pr.w)
+                let ny1 = std.f64.max(old.y + old.h, pr.y + pr.h)
+                state.inline_cb_rects[ri] = (rec.span_id, Rect { x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 }, is_r, is_fix_cb)
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            state.inline_cb_rects.push((rec.span_id, pr, is_r, is_fix_cb))
+        }
     }
     span_box
 }
@@ -6286,6 +6455,58 @@ priv fn layout_inline_atoms_with_floats(
         cur_y = cur_y + line_h
     }
 
+    // POS-04: Drain any pending abspos/fixed descendants contained by positioned/transformed inline spans on these lines!
+    if !state.inline_cb_rects.is_empty() && (!state.pending_abs.is_empty() || !state.pending_fixed.is_empty()) {
+        let icb_rects = std.mem.take(mut state.inline_cb_rects)
+        let kept_abs: Vec<PendingAbs> = []
+        let cur_abs = std.mem.take(mut state.pending_abs)
+        for pa in move cur_abs {
+            let matched_rect: Option<(Rect, bool)> = .None
+            if pa.inline_cb_span_id != 0u32 {
+                for ri in 0..icb_rects.len() {
+                    if icb_rects[ri].0 == pa.inline_cb_span_id {
+                        matched_rect = .Some((icb_rects[ri].1, icb_rects[ri].2))
+                        break
+                    }
+                }
+            }
+            if matched_rect is .Some((pr, is_r)) {
+                let ab = if pa.is_pseudo {
+                    position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id, pa.ps_text, pr, pa.href, is_r, pa.has_static, pa.static_x, pa.static_y, pa.align_bias_x, pa.align_bias_y)
+                } else {
+                    position_absolute_box(mut state, mut fonts, pa.node_id, pr, pa.href, line_boxes.view_of(), is_r, pa.has_static, pa.static_x, pa.static_y, pa.align_bias_x, pa.align_bias_y)
+                }
+                line_boxes.push(move ab)
+            } else {
+                kept_abs.push(move pa)
+            }
+        }
+        for ka in move kept_abs { state.pending_abs.push(move ka) }
+
+        let kept_fix: Vec<PendingAbs> = []
+        let cur_fix = std.mem.take(mut state.pending_fixed)
+        for pf in move cur_fix {
+            let matched_rect: Option<(Rect, bool)> = .None
+            if pf.inline_cb_span_id != 0u32 {
+                for ri in 0..icb_rects.len() {
+                    if icb_rects[ri].0 == pf.inline_cb_span_id && icb_rects[ri].3 {
+                        matched_rect = .Some((icb_rects[ri].1, icb_rects[ri].2))
+                        break
+                    }
+                }
+            }
+            if matched_rect is .Some((pr, is_r)) {
+                let fb = position_absolute_box(mut state, mut fonts, pf.node_id, pr, pf.href, line_boxes.view_of(), is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                line_boxes.push(move fb)
+            } else {
+                kept_fix.push(move pf)
+            }
+        }
+        for kf in move kept_fix { state.pending_fixed.push(move kf) }
+    } else if !state.inline_cb_rects.is_empty() {
+        state.inline_cb_rects.truncate(0u64)
+    }
+
     (move line_boxes, cur_y - start_y)
 }
 
@@ -7138,6 +7359,9 @@ priv fn resolve_abs_x(
     cb_w: f64,
     box_w: f64,
     is_rtl: bool,
+    has_static: bool,
+    static_x: f64,
+    align_bias_x: f64,
 ) -> f64 {
     if !left_len.is_auto() && !right_len.is_auto() {
         let l = left_len.resolve(cb_w)
@@ -7164,6 +7388,8 @@ priv fn resolve_abs_x(
         cb_x + left_len.resolve(cb_w) + ml
     } else if !right_len.is_auto() {
         cb_x + cb_w - right_len.resolve(cb_w) - mr - box_w
+    } else if has_static {
+        static_x - align_bias_x * (box_w + ml + mr) + ml
     } else {
         cb_x + ml
     }
@@ -7179,6 +7405,9 @@ priv fn resolve_abs_y(
     cb_y: f64,
     cb_h: f64,
     box_h: f64,
+    has_static: bool,
+    static_y: f64,
+    align_bias_y: f64,
 ) -> f64 {
     if !top_len.is_auto() && !bottom_len.is_auto() {
         let t = top_len.resolve(cb_h)
@@ -7195,6 +7424,8 @@ priv fn resolve_abs_y(
         cb_y + top_len.resolve(cb_h) + mt
     } else if !bottom_len.is_auto() {
         cb_y + cb_h - bottom_len.resolve(cb_h) - mb - box_h
+    } else if has_static {
+        static_y - align_bias_y * (box_h + mt + mb) + mt
     } else {
         cb_y + mt
     }
@@ -7334,6 +7565,12 @@ priv fn position_absolute_box(
     cb_rect: Rect,
     inherited_href: str,
     siblings: [LayoutBox],
+    cb_is_rtl: bool,
+    has_static: bool,
+    static_x: f64,
+    static_y: f64,
+    align_bias_x: f64,
+    align_bias_y: f64,
 ) -> LayoutBox {
     if state.layout_depth >= MAX_LAYOUT_DEPTH {
         return empty_box_sid(BoxKind.Block, 0u32)
@@ -7362,7 +7599,6 @@ priv fn position_absolute_box(
 
     let tag = state.dom.node_tag(node_id)
     let is_replaced = is_replaced_elem(tag, state.dom.nodes[node_id.to_u64()].is_svg)
-    let is_rtl = s.direction == Direction.Rtl
 
     let room = cb_rect.w - left_len.resolve(cb_rect.w) - right_len.resolve(cb_rect.w) - ml - mr
     let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
@@ -7401,8 +7637,8 @@ priv fn position_absolute_box(
     let b = layout_element_sized(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w, forced_outer_h)
     state.styled.node_style[node_id.to_u64()] = original_sid
     if forced_outer_h.is_some() { b.style_id = sid }
-    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, is_rtl)
-    let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h)
+    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, cb_is_rtl, has_static, static_x, align_bias_x)
+    let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h, has_static, static_y, align_bias_y)
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
     if anchor is .Some((id, y)) && id != BOX_EXTRA_NONE {
         let eidx = box_extra_ensure(mut b, mut state.extras)
@@ -7479,6 +7715,12 @@ priv fn position_absolute_pseudo_box(
     txt: str,
     cb_rect: Rect,
     href: str,
+    cb_is_rtl: bool,
+    has_static: bool,
+    static_x: f64,
+    static_y: f64,
+    align_bias_x: f64,
+    align_bias_y: f64,
 ) -> LayoutBox {
     let s = state.styled.pool.styles[ps_id.to_u64()]
     let pad = resolve_padding(s, cb_rect.w)
@@ -7518,10 +7760,9 @@ priv fn position_absolute_pseudo_box(
         .None
     }
 
-    let ps_is_rtl = s.direction == Direction.Rtl
     let b = build_text_pseudo_box(mut state, mut fonts, ps_id, tag_id, txt, cb_rect.w, cb_rect.h, href, forced_outer_w, forced_outer_h)
-    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, ps_is_rtl)
-    let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h)
+    let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, cb_is_rtl, has_static, static_x, align_bias_x)
+    let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h, has_static, static_y, align_bias_y)
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
     b
 }
@@ -7567,11 +7808,46 @@ priv fn outside_position_clip(b: LayoutBox, clip: Rect, state: LayoutState, font
     true
 }
 
+priv fn drain_pending_list(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    move local_abs: Vec<PendingAbs>,
+    pad_rect: Rect,
+    cb_is_rtl: bool,
+    clip: bool,
+    flag_mask: u8,
+    mut children_boxes: Vec<LayoutBox>,
+) -> () {
+    let n_abs = local_abs.len()
+    for ai in 0..n_abs {
+        let pa = local_abs[n_abs - 1u64 - ai]
+        let ab = if pa.is_pseudo {
+            position_absolute_pseudo_box(
+                mut state, mut fonts, pa.ps_sid, state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id,
+                pa.ps_text, pad_rect, pa.href, cb_is_rtl, pa.has_static, pa.static_x, pa.static_y,
+                pa.align_bias_x, pa.align_bias_y,
+            )
+        } else {
+            position_absolute_box(
+                mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of(),
+                cb_is_rtl, pa.has_static, pa.static_x, pa.static_y, pa.align_bias_x, pa.align_bias_y,
+            )
+        }
+        if flag_mask != 0u8 {
+            ab.flags = ab.flags | flag_mask
+        }
+        if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
+            children_boxes.push(move ab)
+        }
+    }
+}
+
 priv fn drain_pending_abs(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     abs_mark: u64,
     pad_rect: Rect,
+    cb_is_rtl: bool,
     clip: bool,
     mut children_boxes: Vec<LayoutBox>,
 ) -> () {
@@ -7589,18 +7865,33 @@ priv fn drain_pending_abs(
             local_abs.push(move pa)
         }
     }
-    let n_abs = local_abs.len()
-    for ai in 0..n_abs {
-        let pa = local_abs[n_abs - 1u64 - ai]
-        let ab = if pa.is_pseudo {
-            position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id, pa.ps_text, pad_rect, pa.href)
-        } else {
-            position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of())
+    drain_pending_list(mut state, mut fonts, move local_abs, pad_rect, cb_is_rtl, clip, 0u8, mut children_boxes)
+}
+
+priv fn drain_pending_fixed(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    fixed_mark: u64,
+    pad_rect: Rect,
+    cb_is_rtl: bool,
+    clip: bool,
+    mut children_boxes: Vec<LayoutBox>,
+) -> () {
+    if state.pending_fixed.len() <= fixed_mark {
+        return
+    }
+    let local_fix: Vec<PendingAbs> = []
+    while state.pending_fixed.len() > fixed_mark {
+        let opt: Option<PendingAbs> = try {
+            .Some(state.pending_fixed.pop()?)
+        } catch {
+            std.NotFound { .. } => .None
         }
-        if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
-            children_boxes.push(move ab)
+        if opt is .Some(pf) {
+            local_fix.push(move pf)
         }
     }
+    drain_pending_list(mut state, mut fonts, move local_fix, pad_rect, cb_is_rtl, clip, 0u8, mut children_boxes)
 }
 
 priv fn length_has_pct(l: Length) -> bool {
@@ -7884,6 +8175,8 @@ priv fn layout_block_float_child(
     content_x: f64,
     flow_w: f64,
     child_avail_h: f64,
+    rel_cb_h: f64,
+    cb_is_rtl: bool,
     cursor_y: f64,
     href: str,
     mut active_floats: Vec<FloatExclusion>,
@@ -7934,7 +8227,8 @@ priv fn layout_block_float_child(
         guard = guard + 1u32
     }
     shift_box_tree(mut state, mut fl_box, placed_x - fl_box.rect.x, (fl_y + flm.top) - fl_box.rect.y)
-    apply_relative_offset(mut state, mut fl_box, flow_w, child_avail_h, state.styled.pool.styles[fl_box.style_id.to_u64()].direction == Direction.Rtl)
+    // POS-07: Float exclusion uses the unshifted normal-flow float box (CSS 2.1 §9.4.3),
+    // and relative % vertical offsets resolve to 0 when CB height is auto (`rel_cb_h < 0.0`).
     active_floats.push(FloatExclusion {
         side: cs_float
         rect: Rect {
@@ -7944,6 +8238,7 @@ priv fn layout_block_float_child(
             h: fl_outer_h
         }
     })
+    apply_relative_offset(mut state, mut fl_box, flow_w, rel_cb_h, cb_is_rtl)
     children_boxes.push(move fl_box)
 }
 
@@ -8389,7 +8684,7 @@ priv fn compute_block_setup(
         mc_cols
         mc_col_w
         mc_gap
-        is_abs_cb: s.position != Position.Static || tag == "body" || tag == "html" || node_id == state.dom.root
+        is_abs_cb: is_abs_cb_style(s)
         establishes_bfc
         has_top_collapse_barrier: pad.top > 0.0
             || border.top > 0.0
@@ -8813,6 +9108,7 @@ priv fn layout_block_finalize_push(
     avail_h: f64,
     cursor_y_in: f64,
     abs_mark: u64,
+    fixed_mark: u64,
     href: str,
     move children_boxes: Vec<LayoutBox>,
     mut out: Vec<LayoutBox>,
@@ -8846,7 +9142,7 @@ priv fn layout_block_finalize_push(
     let box_h = final_ch + setup.v_chrome
     let b = build_final_container_box(
         mut state, mut fonts, BoxKind.Block, node_id, sid, setup.pad, setup.border, margin,
-        setup.box_w, box_h, setup.is_abs_cb, abs_mark, href, move children_boxes,
+        setup.box_w, box_h, setup.is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
     if !col_rule_xs.is_empty() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
@@ -8870,6 +9166,9 @@ priv struct BlockFrame {
     owned_float_start: u64
     active_floats: Vec<FloatExclusion>
     abs_mark: u64
+    fixed_mark: u64
+    pending_child_abs_mark: u64 = 0u64
+    pending_child_fixed_mark: u64 = 0u64
     cursor_y: f64
     has_inflow_content: bool
     has_prev_block: bool
@@ -8985,6 +9284,7 @@ priv fn finish_block_child(
         }
         let dy = f.cursor_y + gap - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
+        shift_pending_abs_static(mut state, f.pending_child_abs_mark, f.pending_child_fixed_mark, dx, dy)
         let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
         let rel_rtl = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].direction == Direction.Rtl
         apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, rel_rtl)
@@ -9023,6 +9323,7 @@ priv fn finish_block_child(
         let dx = child_x - f.children_boxes[last_idx].rect.x
         let dy = f.cursor_y - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
+        shift_pending_abs_static(mut state, f.pending_child_abs_mark, f.pending_child_fixed_mark, dx, dy)
         let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
         let rel_rtl = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].direction == Direction.Rtl
         apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, rel_rtl)
@@ -9095,6 +9396,7 @@ priv fn push_block_frame_or_leaf(
     let owned_float_start = parent_floats.len()
     let active_floats: Vec<FloatExclusion> = move parent_floats
     let abs_mark = state.pending_abs.len()
+    let fixed_mark = state.pending_fixed.len()
     let cursor_y = setup.content_y
 
     let is_ol = state.dom.node_tag_is(node_id, "ol")
@@ -9190,6 +9492,7 @@ priv fn push_block_frame_or_leaf(
         owned_float_start
         active_floats: move active_floats
         abs_mark
+        fixed_mark
         cursor_y
         has_inflow_content: has_inflow_init
         has_prev_block: false
@@ -9502,19 +9805,29 @@ priv fn layout_block_handle_oof_or_float(
     href: str,
 ) -> bool {
     if cs_pos == Position.Fixed {
-        push_fixed_box(mut state, mut fonts, cid, href)
+        let sy = frame.cursor_y + (if frame.has_prev_block { frame.prev_margin_strut.sum() } else { 0.0 })
+        state.pending_fixed.push(PendingAbs {
+            node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "",
+            static_x: frame.setup.content_x, static_y: sy, has_static: true,
+        })
         return true
     }
     if cs_pos == Position.Absolute {
-        state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+        let sy = frame.cursor_y + (if frame.has_prev_block { frame.prev_margin_strut.sum() } else { 0.0 })
+        state.pending_abs.push(PendingAbs {
+            node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "",
+            static_x: frame.setup.content_x, static_y: sy, has_static: true,
+        })
         return true
     }
     if cs_float != FloatKind.None {
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, false)
         let cy_now = frame.cursor_y
+        let rel_h_fl = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+        let cb_rtl_fl = state.styled.pool.styles[block_sid.to_u64()].direction == Direction.Rtl
         layout_block_float_child(
             mut state, mut fonts, cid, cs_float, cs_clear, frame.setup.content_x, frame.setup.flow_w,
-            frame.setup.child_avail_h, cy_now, href, mut frame.active_floats, mut frame.children_boxes,
+            frame.setup.child_avail_h, rel_h_fl, cb_rtl_fl, cy_now, href, mut frame.active_floats, mut frame.children_boxes,
         )
         return true
     }
@@ -9778,8 +10091,12 @@ priv fn layout_block_step_children(
             frame.pending_prevent_top_collapse = prevent_top_collapse
             frame.pending_float_extra_x = float_extra_x
             frame.pending_float_min_y = float_min_y
+            frame.pending_child_abs_mark = state.pending_abs.len()
+            frame.pending_child_fixed_mark = state.pending_fixed.len()
             return .Some((cid, eff_w, eff_h, frame.href.clone(), move child_floats))
         }
+        frame.pending_child_abs_mark = state.pending_abs.len()
+        frame.pending_child_fixed_mark = state.pending_fixed.len()
         let saved_d = state.layout_depth
         state.layout_depth = saved_d + cur_depth
         if state.layout_depth >= MAX_LAYOUT_DEPTH {
@@ -9911,12 +10228,12 @@ priv fn layout_block_push_into(
             frames[p_idx].has_last_child_struts = true
             layout_block_finalize_push(
                 mut state, mut fonts, frame.node_id, frame.avail_w, frame.setup, frame.margin, frame.avail_h,
-                frame.cursor_y, frame.abs_mark, frame.href, move frame.children_boxes, mut frames[p_idx].children_boxes,
+                frame.cursor_y, frame.abs_mark, frame.fixed_mark, frame.href, move frame.children_boxes, mut frames[p_idx].children_boxes,
             )
         } else {
             layout_block_finalize_push(
                 mut state, mut fonts, frame.node_id, frame.avail_w, frame.setup, frame.margin, frame.avail_h,
-                frame.cursor_y, frame.abs_mark, frame.href, move frame.children_boxes, mut out,
+                frame.cursor_y, frame.abs_mark, frame.fixed_mark, frame.href, move frame.children_boxes, mut out,
             )
         }
         state.layout_depth = saved_d
@@ -10153,18 +10470,29 @@ priv fn build_final_container_box(
     box_h: f64,
     is_abs_cb: bool,
     abs_mark: u64,
+    fixed_mark: u64,
     href: str,
     move children_boxes: Vec<LayoutBox>,
 ) -> LayoutBox {
-    if is_abs_cb && state.pending_abs.len() > abs_mark {
+    let st_cb = state.styled.pool.styles[sid.to_u64()]
+    let is_fix_cb = is_fixed_cb_style(st_cb)
+    let cb_is_rtl = st_cb.direction == Direction.Rtl
+    let clip = st_cb.overflow != Overflow.Visible
+    if (is_abs_cb && state.pending_abs.len() > abs_mark)
+        || (is_fix_cb && state.pending_fixed.len() > fixed_mark)
+    {
         let pad_rect = Rect {
             x: border.left
             y: border.top
             w: std.f64.max(0.0, box_w - border.left - border.right)
             h: std.f64.max(0.0, box_h - border.top - border.bottom)
         }
-        let clip = state.styled.pool.styles[sid.to_u64()].overflow == Overflow.Hidden
-        drain_pending_abs(mut state, mut fonts, abs_mark, pad_rect, clip, mut children_boxes)
+        if is_abs_cb && state.pending_abs.len() > abs_mark {
+            drain_pending_abs(mut state, mut fonts, abs_mark, pad_rect, cb_is_rtl, clip, mut children_boxes)
+        }
+        if is_fix_cb && state.pending_fixed.len() > fixed_mark {
+            drain_pending_fixed(mut state, mut fonts, fixed_mark, pad_rect, cb_is_rtl, clip, mut children_boxes)
+        }
     }
 
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
@@ -10190,6 +10518,7 @@ priv fn finalize_container_box(
     v_chrome: f64,
     is_abs_cb: bool,
     abs_mark: u64,
+    fixed_mark: u64,
     href: str,
     move children_boxes: Vec<LayoutBox>,
 ) -> LayoutBox {
@@ -10203,7 +10532,7 @@ priv fn finalize_container_box(
     }
     build_final_container_box(
         mut state, mut fonts, kind, node_id, sid, pad, border, margin,
-        box_w, final_ch + v_chrome, is_abs_cb, abs_mark, href, move children_boxes,
+        box_w, final_ch + v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
 }
 
@@ -10260,6 +10589,7 @@ priv fn measure_column_item(
     let run_mark = state.runs.mark()
     let extras_mark = state.extras.len()
     let abs_mark = state.pending_abs.len()
+    let pending_fixed_mark = state.pending_fixed.len()
     let fixed_mark = state.fixed_boxes.len()
     let sid = state.styled.node_style_id(node_id)
     let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
@@ -10271,6 +10601,7 @@ priv fn measure_column_item(
     state.counters = move saved_counters
     state.counter_depth = saved_cdepth
     state.pending_abs.truncate(abs_mark)
+    state.pending_fixed.truncate(pending_fixed_mark)
     state.fixed_boxes.truncate(fixed_mark)
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
@@ -10324,11 +10655,13 @@ priv fn layout_flex_box_impl(
     let s_align_items = s.align_items
     let s_align_content = s.align_content
     let s_justify_content = s.justify_content
-    let is_abs_cb = s.position != Position.Static || node_id == state.dom.root
-        || state.dom.node_tag_is(node_id, "body") || state.dom.node_tag_is(node_id, "html")
+    let is_abs_cb = is_abs_cb_style(s)
 
     let items: Vec<FlexItemInfo> = []
     let abs_mark = state.pending_abs.len()
+    let fixed_mark = state.pending_fixed.len()
+    let flex_direct_abs: Vec<(u64, u32)> = []
+    let flex_direct_fixed: Vec<(u64, u32)> = []
     let dom_idx: u64 = 0
 
     let cid = state.dom.first_child(node_id)
@@ -10393,12 +10726,16 @@ priv fn layout_flex_box_impl(
             continue
         }
         if cs.position == Position.Fixed {
-            push_fixed_box(mut state, mut fonts, cid, href)
+            let p_idx = state.pending_fixed.len()
+            state.pending_fixed.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+            flex_direct_fixed.push((p_idx, cid))
             cid = state.dom.next_sibling(cid)
             continue
         }
         if cs.position == Position.Absolute {
+            let p_idx = state.pending_abs.len()
             state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+            flex_direct_abs.push((p_idx, cid))
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -11111,9 +11448,66 @@ priv fn layout_flex_box_impl(
         }
         std.f64.max(0.0, max_y - content_y)
     }
+    // POS-01: Compute aligned static positions for direct abspos/fixed children of this flex container (CSS Flexbox §4.1)
+    if !flex_direct_abs.is_empty() || !flex_direct_fixed.is_empty() {
+        let st_fl = state.styled.pool.styles[sid.to_u64()]
+        let est_ch = if definite_ch is .Some(dch) {
+            dch
+        } else if resolve_auto_height(st_fl, auto_ch, avail_h, v_chrome) is .Some(hh) {
+            clamp_content_height(st_fl, to_content_h(st_fl, hh, pad, border), avail_h, pad, border)
+        } else {
+            clamp_content_height(st_fl, auto_ch, avail_h, pad, border)
+        }
+        let main_flip = is_reverse
+        let main_bias = match s_justify_content {
+            JustifyContent.Center | JustifyContent.SpaceAround | JustifyContent.SpaceEvenly => 0.5
+            JustifyContent.FlexEnd => if main_flip { 0.0 } else { 1.0 }
+            JustifyContent.End => if is_row && is_rtl { 0.0 } else { 1.0 }
+            JustifyContent.Start => if is_row && is_rtl { 1.0 } else { 0.0 }
+            _ => if main_flip { 1.0 } else { 0.0 }
+        }
+        for fi in 0..flex_direct_abs.len() {
+            let (p_idx, cid_a) = flex_direct_abs[fi]
+            if p_idx < state.pending_abs.len() {
+                let cs_a = state.styled.pool.styles[state.styled.node_style_id(cid_a).to_u64()]
+                let eff_a = resolve_item_align(s_align_items, cs_a.align_self)
+                let cross_bias = match eff_a {
+                    AlignItems.Center => 0.5
+                    AlignItems.FlexEnd => if is_wrap_rev { 0.0 } else { 1.0 }
+                    _ => if is_wrap_rev { 1.0 } else { 0.0 }
+                }
+                let bx = if is_row { main_bias } else { cross_bias }
+                let by = if is_row { cross_bias } else { main_bias }
+                state.pending_abs[p_idx].static_x = content_x + bx * cw
+                state.pending_abs[p_idx].static_y = content_y + by * est_ch
+                state.pending_abs[p_idx].align_bias_x = bx
+                state.pending_abs[p_idx].align_bias_y = by
+                state.pending_abs[p_idx].has_static = true
+            }
+        }
+        for fi in 0..flex_direct_fixed.len() {
+            let (p_idx, cid_f) = flex_direct_fixed[fi]
+            if p_idx < state.pending_fixed.len() {
+                let cs_f = state.styled.pool.styles[state.styled.node_style_id(cid_f).to_u64()]
+                let eff_a = resolve_item_align(s_align_items, cs_f.align_self)
+                let cross_bias = match eff_a {
+                    AlignItems.Center => 0.5
+                    AlignItems.FlexEnd => if is_wrap_rev { 0.0 } else { 1.0 }
+                    _ => if is_wrap_rev { 1.0 } else { 0.0 }
+                }
+                let bx = if is_row { main_bias } else { cross_bias }
+                let by = if is_row { cross_bias } else { main_bias }
+                state.pending_fixed[p_idx].static_x = content_x + bx * cw
+                state.pending_fixed[p_idx].static_y = content_y + by * est_ch
+                state.pending_fixed[p_idx].align_bias_x = bx
+                state.pending_fixed[p_idx].align_bias_y = by
+                state.pending_fixed[p_idx].has_static = true
+            }
+        }
+    }
     finalize_container_box(
         mut state, mut fonts, BoxKind.Flex, node_id, sid, pad, border, margin,
-        box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, href, move children_boxes,
+        box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
 }
 
@@ -11394,8 +11788,7 @@ priv fn layout_grid_box_impl(
     let s_align_content = s.align_content
     let s_auto_flow = s.grid_auto_flow
     let s_is_rtl = s.direction == Direction.Rtl
-    let is_abs_cb = s.position != Position.Static || node_id == state.dom.root
-        || state.dom.node_tag_is(node_id, "body") || state.dom.node_tag_is(node_id, "html")
+    let is_abs_cb = is_abs_cb_style(s)
 
     // GRD-10: Subtract non-auto-repeated track sizes and gutters before calculating repeat(auto-fill/auto-fit) count.
     let raw_col_tracks = s.grid_template_columns.clone()
@@ -11494,6 +11887,9 @@ priv fn layout_grid_box_impl(
     // GRD-11: Collect direct non-whitespace text children as anonymous grid items and stably sort by `order`.
     let item_sources: Vec<GridItemSource> = []
     let abs_mark = state.pending_abs.len()
+    let fixed_mark = state.pending_fixed.len()
+    let grid_direct_abs: Vec<(u64, u32)> = []
+    let grid_direct_fixed: Vec<(u64, u32)> = []
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
         let cn = state.dom.nodes[cid.to_u64()]
@@ -11520,12 +11916,16 @@ priv fn layout_grid_box_impl(
             continue
         }
         if cs.position == Position.Fixed {
-            push_fixed_box(mut state, mut fonts, cid, href)
+            let p_idx = state.pending_fixed.len()
+            state.pending_fixed.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+            grid_direct_fixed.push((p_idx, cid))
             cid = state.dom.next_sibling(cid)
             continue
         }
         if cs.position == Position.Absolute {
+            let p_idx = state.pending_abs.len()
             state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
+            grid_direct_abs.push((p_idx, cid))
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -12212,9 +12612,68 @@ priv fn layout_grid_box_impl(
         children_boxes.push(move b)
     }
 
+    // POS-01: Compute aligned static positions for direct abspos/fixed children of this grid container
+    if !grid_direct_abs.is_empty() || !grid_direct_fixed.is_empty() {
+        let st_gr = state.styled.pool.styles[sid.to_u64()]
+        let est_ch = if definite_ch is .Some(dch) {
+            dch
+        } else if resolve_auto_height(st_gr, auto_ch, avail_h, v_chrome) is .Some(hh) {
+            clamp_content_height(st_gr, to_content_h(st_gr, hh, pad, border), avail_h, pad, border)
+        } else {
+            clamp_content_height(st_gr, auto_ch, avail_h, pad, border)
+        }
+        let g_cx = border.left + pad.left
+        let g_cy = border.top + pad.top
+        for gi in 0..grid_direct_abs.len() {
+            let (p_idx, cid_a) = grid_direct_abs[gi]
+            if p_idx < state.pending_abs.len() {
+                let cs_a = state.styled.pool.styles[state.styled.node_style_id(cid_a).to_u64()]
+                let eff_j = if cs_a.justify_self != JustifyItems.Auto { cs_a.justify_self } else { s_justify_items }
+                let bx = match eff_j {
+                    JustifyItems.Center => 0.5
+                    JustifyItems.End => if s_is_rtl { 0.0 } else { 1.0 }
+                    _ => if s_is_rtl { 1.0 } else { 0.0 }
+                }
+                let eff_a = resolve_item_align(s_align_items, cs_a.align_self)
+                let by = match eff_a {
+                    AlignItems.Center => 0.5
+                    AlignItems.FlexEnd => 1.0
+                    _ => 0.0
+                }
+                state.pending_abs[p_idx].static_x = g_cx + bx * cw
+                state.pending_abs[p_idx].static_y = g_cy + by * est_ch
+                state.pending_abs[p_idx].align_bias_x = bx
+                state.pending_abs[p_idx].align_bias_y = by
+                state.pending_abs[p_idx].has_static = true
+            }
+        }
+        for gi in 0..grid_direct_fixed.len() {
+            let (p_idx, cid_f) = grid_direct_fixed[gi]
+            if p_idx < state.pending_fixed.len() {
+                let cs_f = state.styled.pool.styles[state.styled.node_style_id(cid_f).to_u64()]
+                let eff_j = if cs_f.justify_self != JustifyItems.Auto { cs_f.justify_self } else { s_justify_items }
+                let bx = match eff_j {
+                    JustifyItems.Center => 0.5
+                    JustifyItems.End => if s_is_rtl { 0.0 } else { 1.0 }
+                    _ => if s_is_rtl { 1.0 } else { 0.0 }
+                }
+                let eff_a = resolve_item_align(s_align_items, cs_f.align_self)
+                let by = match eff_a {
+                    AlignItems.Center => 0.5
+                    AlignItems.FlexEnd => 1.0
+                    _ => 0.0
+                }
+                state.pending_fixed[p_idx].static_x = g_cx + bx * cw
+                state.pending_fixed[p_idx].static_y = g_cy + by * est_ch
+                state.pending_fixed[p_idx].align_bias_x = bx
+                state.pending_fixed[p_idx].align_bias_y = by
+                state.pending_fixed[p_idx].has_static = true
+            }
+        }
+    }
     finalize_container_box(
         mut state, mut fonts, BoxKind.Grid, node_id, sid, pad, border, margin,
-        box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, href, move children_boxes,
+        box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
 }
 
@@ -14858,6 +15317,9 @@ priv fn lazy_ctx_into_layout_state(
         ext_images: move sp.ext_images
         fixed_boxes: []
         pending_abs: []
+        pending_fixed: []
+        inline_cb_stack: []
+        inline_cb_rects: []
         counters: []
         counter_depth: 0u32
         layout_depth
@@ -15900,6 +16362,9 @@ priv fn new_layout_state(
         ext_images
         fixed_boxes: []
         pending_abs: []
+        pending_fixed: []
+        inline_cb_stack: []
+        inline_cb_rects: []
         counters: []
         counter_depth: 0u32
         layout_depth: 0u32
@@ -16037,17 +16502,95 @@ priv fn layout_document_impl(
             }
         }
     }
-    // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
-    if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
-        if state.dom.node_parent(body_id) is .Some(hid) {
-            if state.dom.node_tag_is(hid, "html") {
-                let hbg = state.styled.pool.styles[state.styled.node_style_id(hid).to_u64()].background_color
-                if !hbg.is_transparent() {
-                    let rs = state.styled.pool.get(root_box.style_id)
-                    rs.background_color = hbg
-                    root_box.style_id = state.styled.pool.intern(move rs)
+    // POS-02 & POS-03: Drain remaining root-level pending_fixed into state.fixed_boxes
+    // and root-level pending_abs against the Initial Containing Block (page content viewport).
+    let html_id_opt: Option<u32> = if state.dom.node_parent(body_id) is .Some(hid) {
+        if state.dom.node_tag_is(hid, "html") { .Some(hid) } else { .None }
+    } else {
+        .None
+    }
+    let root_cb_is_rtl = if html_id_opt is .Some(hid) {
+        state.styled.pool.styles[state.styled.node_style_id(hid).to_u64()].direction == Direction.Rtl
+    } else {
+        state.styled.pool.styles[root_box.style_id.to_u64()].direction == Direction.Rtl
+    }
+    let body_margin = box_margin(root_box, state.edges)
+    if !state.pending_abs.is_empty() {
+        let root_abs: Vec<PendingAbs> = []
+        while !state.pending_abs.is_empty() {
+            let opt: Option<PendingAbs> = try { .Some(state.pending_abs.pop()?) } catch { std.NotFound { .. } => .None }
+            if opt is .Some(pa) {
+                if pa.has_static {
+                    pa.static_x = pa.static_x + body_margin.left
+                    pa.static_y = pa.static_y + body_margin.top
                 }
+                root_abs.push(move pa)
             }
+        }
+        let icb_rect = state.initial_cb
+        drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, root_cb_is_rtl, false, BOX_FLAG_ICB_ABS, mut root_box.children)
+    }
+    if !state.pending_fixed.is_empty() {
+        let root_fix = std.mem.take(mut state.pending_fixed)
+        for pf in move root_fix {
+            if pf.has_static {
+                pf.static_x = pf.static_x + body_margin.left
+                pf.static_y = pf.static_y + body_margin.top
+            }
+            push_fixed_box_from_pending(mut state, mut fonts, pf, root_cb_is_rtl)
+        }
+    }
+
+    // PNT-01: CSS Backgrounds 3 §2.11.2 root canvas background propagation:
+    // If <html> has ANY background (color, gradient, or image), propagate <html>'s full background
+    // to the page canvas and keep <body>'s own background on root_box.
+    // ONLY if <html> has NO background at all does <body>'s full background propagate to the canvas!
+    let html_has_bg = false
+    if html_id_opt is .Some(hid) {
+        let h_sid = state.styled.node_style_id(hid)
+        if style_has_any_background(state.styled.pool.styles[h_sid.to_u64()]) {
+            html_has_bg = true
+            let canvas_eidx = box_extra_ensure(mut root_box, mut state.extras)
+            state.extras[canvas_eidx].canvas_bg_style_id = h_sid
+            let (ctiles, cids) = decode_bg_tiles_for_style(
+                mut state, mut fonts, h_sid, state.initial_cb.w, state.initial_cb.h, BoxEdges.zero(),
+            )
+            if !ctiles.is_empty() {
+                let bg_ex = LayoutExtra.empty()
+                bg_ex.background_tiles = move ctiles
+                bg_ex.background_tile_ids = move cids
+                let bg_eid = state.extras.len().to_u32()
+                state.extras.push(move bg_ex)
+                state.extras[canvas_eidx].canvas_bg_extra_id = bg_eid
+            }
+        }
+    }
+    if !html_has_bg {
+        let b_sid = root_box.style_id
+        if style_has_any_background(state.styled.pool.styles[b_sid.to_u64()]) {
+            let canvas_eidx = box_extra_ensure(mut root_box, mut state.extras)
+            state.extras[canvas_eidx].canvas_bg_style_id = b_sid
+            let (ctiles, cids) = decode_bg_tiles_for_style(
+                mut state, mut fonts, b_sid, state.initial_cb.w, state.initial_cb.h, BoxEdges.zero(),
+            )
+            if !ctiles.is_empty() {
+                let bg_ex = LayoutExtra.empty()
+                bg_ex.background_tiles = move ctiles
+                bg_ex.background_tile_ids = move cids
+                let bg_eid = state.extras.len().to_u32()
+                state.extras.push(move bg_ex)
+                state.extras[canvas_eidx].canvas_bg_extra_id = bg_eid
+            }
+            let cleared = state.styled.pool.get(b_sid)
+            cleared.background_color = Color.transparent()
+            cleared.background_gradient = .None
+            cleared.background_radial_gradient = .None
+            cleared.background_conic_gradient = .None
+            cleared.background_image_url = ""
+            cleared.additional_backgrounds = []
+            root_box.style_id = state.styled.pool.intern(move cleared)
+            state.extras[canvas_eidx].background_tiles = []
+            state.extras[canvas_eidx].background_tile_ids = []
         }
     }
     ext_images = move state.ext_images

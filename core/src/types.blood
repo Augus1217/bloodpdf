@@ -607,6 +607,21 @@ pub fn Length.resolve(l: Length, base: f64) -> f64 {
     }
 }
 
+pub fn Length.resolve_signed(l: Length, base: f64) -> f64 {
+    match l.kind {
+        LengthKind.Pt => l.value
+        LengthKind.Percent => (l.pct / 100.0) * base
+        LengthKind.Calc => l.value + (l.pct / 100.0) * base
+        LengthKind.Auto => 0.0
+        LengthKind.None => 0.0
+        LengthKind.MinContent => 0.0
+        LengthKind.MaxContent => 0.0
+        LengthKind.FitContent => 0.0
+        LengthKind.FitContentBound => 0.0
+        LengthKind.Content => 0.0
+    }
+}
+
 pub fn Length.resolve_opt(l: Length, base: f64) -> Option<f64> {
     match l.kind {
         LengthKind.Pt => .Some(l.value)
@@ -656,6 +671,7 @@ pub enum Position {
     Relative
     Absolute
     Fixed
+    Sticky
 }
 
 @derive(Copy, Eq, Show)
@@ -670,6 +686,7 @@ pub enum Overflow {
     Hidden
     Scroll
     Auto
+    Clip
 }
 
 @derive(Copy, Eq, Show)
@@ -876,6 +893,14 @@ pub enum BackgroundClip {
     BorderBox
     PaddingBox
     ContentBox
+    Text
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackgroundOrigin {
+    BorderBox
+    PaddingBox
+    ContentBox
 }
 
 @derive(Copy, Eq, Show)
@@ -917,9 +942,14 @@ pub fn BackgroundPosition.zero() -> BackgroundPosition {
 
 pub struct BackgroundImage {
     pub url: str
+    pub linear_gradient: Option<LinearGradient> = .None
+    pub radial_gradient: Option<RadialGradient> = .None
+    pub conic_gradient: Option<ConicGradient> = .None
     pub size: BackgroundSize
     pub position: BackgroundPosition
     pub repeat: BackgroundRepeat
+    pub origin: BackgroundOrigin = BackgroundOrigin.PaddingBox
+    pub clip: BackgroundClip = BackgroundClip.BorderBox
 }
 
 pub fn BackgroundImage.none() -> BackgroundImage {
@@ -988,6 +1018,8 @@ pub struct OutlineSide {
     pub width: f64
     pub style: BorderStyle
     pub color: Color
+    pub width_set: bool = false
+    pub color_set: bool = false
 }
 
 pub fn OutlineSide.none() -> OutlineSide {
@@ -1145,6 +1177,8 @@ pub struct BorderSide {
     pub width: f64
     pub style: BorderStyle
     pub color: Color
+    pub width_set: bool = false
+    pub color_set: bool = false
 }
 
 pub fn BorderSide.none() -> BorderSide {
@@ -1158,14 +1192,24 @@ pub struct GradientStop {
     // Keep length and percentage terms separate until the gradient line is known.
     pub offset_pt: f64 = 0.0
     pub auto_offset: bool = false
+    pub has_hint: bool = false
+    pub hint_offset: f64 = 0.0
+    pub hint_pt: f64 = 0.0
 }
 
-// CSS Images 3 color stop fixup. Resolve explicit positions in order,
-// then evenly space any intervening unpositioned stops.
+priv fn grad_lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t
+    std.f64.floor(std.f64.clamp(v + 0.5, 0.0, 255.0)).to_u8()
+}
+
+// CSS Images 3/4 color stop fixup. Resolve explicit positions in order,
+// evenly space any intervening unpositioned stops, and expand color hints.
 pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) -> () {
     let span = std.f64.max(0.000001, line_length)
     let prev: u64 = 0
+    let any_hint = false
     for i in 0..stops.len() {
+        if stops[i].has_hint { any_hint = true }
         if stops[i].auto_offset { continue }
         let pos = stops[i].offset + stops[i].offset_pt / span
         stops[i].offset_pt = 0.0
@@ -1178,6 +1222,45 @@ pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) ->
             }
         }
         prev = i
+    }
+    if any_hint && stops.len() >= 2 {
+        let expanded: Vec<GradientStop> = Vec.with_capacity<GradientStop>(stops.len() * 4u64)
+        expanded.push(GradientStop { offset: stops[0].offset, color: stops[0].color })
+        let ts: [f64; 13] = [0.015, 0.04, 0.08, 0.14, 0.22, 0.32, 0.42, 0.52, 0.64, 0.75, 0.85, 0.92, 0.97]
+        for i in 1..stops.len() {
+            let cur = stops[i]
+            if cur.has_hint {
+                let p0 = stops[i - 1].offset
+                let p1 = cur.offset
+                let c0 = stops[i - 1].color
+                let c1 = cur.color
+                let hint_pos = cur.hint_offset + cur.hint_pt / span
+                let seg = p1 - p0
+                if seg > 1.0e-6 {
+                    let h = (hint_pos - p0) / seg
+                    if h <= 0.0001 {
+                        expanded.push(GradientStop { offset: p0 + seg * 0.0001, color: c1 })
+                    } else if h >= 0.9999 {
+                        expanded.push(GradientStop { offset: p1 - seg * 0.0001, color: c0 })
+                    } else if std.f64.abs(h - 0.5) > 0.001 {
+                        let exp = -1.0 / std.f64.log2(h)
+                        for k in 0..13u64 {
+                            let t = ts[k]
+                            let w = std.f64.clamp(std.f64.exp2(exp * std.f64.log2(t)), 0.0, 1.0)
+                            let col = Color.rgba(
+                                grad_lerp_u8(c0.r, c1.r, w),
+                                grad_lerp_u8(c0.g, c1.g, w),
+                                grad_lerp_u8(c0.b, c1.b, w),
+                                grad_lerp_u8(c0.a, c1.a, w),
+                            )
+                            expanded.push(GradientStop { offset: p0 + t * seg, color: col })
+                        }
+                    }
+                }
+            }
+            expanded.push(GradientStop { offset: cur.offset, color: cur.color })
+        }
+        stops = move expanded
     }
 }
 
@@ -1193,6 +1276,21 @@ pub struct LinearGradient {
     pub y2: f64 = 0.0
 }
 
+@derive(Copy, Eq, Show)
+pub enum RadialShape {
+    Ellipse
+    Circle
+}
+
+@derive(Copy, Eq, Show)
+pub enum RadialExtent {
+    ClosestSide
+    FarthestSide
+    ClosestCorner
+    FarthestCorner
+    Explicit
+}
+
 pub struct RadialGradient {
     pub cx: f64 = 0.5
     pub cy: f64 = 0.5
@@ -1202,9 +1300,25 @@ pub struct RadialGradient {
     pub fy: f64 = 0.5
     pub r0: f64 = 0.0
     pub is_pct: bool = true
+    pub cx_is_pct: bool = true
+    pub cy_is_pct: bool = true
+    pub rx_is_pct: bool = true
+    pub ry_is_pct: bool = true
+    pub shape: RadialShape = RadialShape.Ellipse
+    pub extent: RadialExtent = RadialExtent.Explicit
     pub repeating: bool = false
     pub stops: Vec<GradientStop>
     pub grad_matrix: Option<Matrix2D> = .None
+}
+
+pub struct ConicGradient {
+    pub from_deg: f64 = 0.0
+    pub cx: f64 = 0.5
+    pub cy: f64 = 0.5
+    pub cx_is_pct: bool = true
+    pub cy_is_pct: bool = true
+    pub repeating: bool = false
+    pub stops: Vec<GradientStop>
 }
 
 @derive(Copy)
@@ -1552,12 +1666,15 @@ pub struct ComputedStyle {
     pub counter_reset: Vec<CounterOp>
     pub counter_increment: Vec<CounterOp>
     pub background_radial_gradient: Option<RadialGradient>
+    pub background_conic_gradient: Option<ConicGradient> = .None
     pub background_image_url: str
     pub background_clip: BackgroundClip = BackgroundClip.BorderBox
+    pub background_origin: BackgroundOrigin = BackgroundOrigin.PaddingBox
     pub additional_backgrounds: Vec<BackgroundImage> = []
     pub background_size: BackgroundSize
     pub background_position: BackgroundPosition
     pub background_repeat: BackgroundRepeat
+    pub isolation_isolate: bool = false
     pub vertical_align_offset: Length
     pub text_indent_pct: f64
 }
@@ -1786,10 +1903,12 @@ priv fn len_eq(a: Length, b: Length) -> bool {
 
 priv fn border_side_eq(a: BorderSide, b: BorderSide) -> bool {
     a.width == b.width && a.style == b.style && a.color == b.color
+        && a.width_set == b.width_set && a.color_set == b.color_set
 }
 
 priv fn outline_side_eq(a: OutlineSide, b: OutlineSide) -> bool {
     a.width == b.width && a.style == b.style && a.color == b.color
+        && a.width_set == b.width_set && a.color_set == b.color_set
 }
 
 priv fn corner_radii_eq(a: CornerRadii, b: CornerRadii) -> bool {
@@ -1803,6 +1922,8 @@ priv fn stops_eq(a: [GradientStop], b: [GradientStop]) -> bool {
     for i in 0..a.len() {
         if a[i].offset != b[i].offset || a[i].color != b[i].color
             || a[i].offset_pt != b[i].offset_pt || a[i].auto_offset != b[i].auto_offset
+            || a[i].has_hint != b[i].has_hint || a[i].hint_offset != b[i].hint_offset
+            || a[i].hint_pt != b[i].hint_pt
         {
             return false
         }
@@ -1830,7 +1951,23 @@ priv fn opt_rad_grad_eq(a: Option<RadialGradient>, b: Option<RadialGradient>) ->
             .None => false
             .Some(gb) => ga.cx == gb.cx && ga.cy == gb.cy && ga.rx == gb.rx && ga.ry == gb.ry
                 && ga.fx == gb.fx && ga.fy == gb.fy && ga.r0 == gb.r0
-                && ga.is_pct == gb.is_pct && ga.repeating == gb.repeating
+                && ga.is_pct == gb.is_pct && ga.cx_is_pct == gb.cx_is_pct && ga.cy_is_pct == gb.cy_is_pct
+                && ga.rx_is_pct == gb.rx_is_pct && ga.ry_is_pct == gb.ry_is_pct
+                && ga.shape == gb.shape && ga.extent == gb.extent
+                && ga.repeating == gb.repeating
+                && stops_eq(ga.stops.view_of(), gb.stops.view_of())
+        }
+    }
+}
+
+priv fn opt_conic_grad_eq(a: Option<ConicGradient>, b: Option<ConicGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b {
+            .None => false
+            .Some(gb) => ga.from_deg == gb.from_deg && ga.cx == gb.cx && ga.cy == gb.cy
+                && ga.cx_is_pct == gb.cx_is_pct && ga.cy_is_pct == gb.cy_is_pct
+                && ga.repeating == gb.repeating
                 && stops_eq(ga.stops.view_of(), gb.stops.view_of())
         }
     }
@@ -2127,21 +2264,28 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     {
         return false
     }
-    if a.background_clip != b.background_clip || a.additional_backgrounds.len() != b.additional_backgrounds.len() {
+    if a.background_clip != b.background_clip || a.background_origin != b.background_origin
+        || a.isolation_isolate != b.isolation_isolate
+        || a.additional_backgrounds.len() != b.additional_backgrounds.len() {
         return false
     }
     for i in 0..a.additional_backgrounds.len() {
         let x = a.additional_backgrounds[i]
         let y = b.additional_backgrounds[i]
-        if x.url != y.url || x.repeat != y.repeat || x.size.kind != y.size.kind
+        if x.url != y.url || x.repeat != y.repeat || x.origin != y.origin || x.clip != y.clip
+            || x.size.kind != y.size.kind
             || !len_eq(x.size.width, y.size.width) || !len_eq(x.size.height, y.size.height)
-            || !len_eq(x.position.x, y.position.x) || !len_eq(x.position.y, y.position.y) {
+            || !len_eq(x.position.x, y.position.x) || !len_eq(x.position.y, y.position.y)
+            || !opt_lin_grad_eq(x.linear_gradient, y.linear_gradient)
+            || !opt_rad_grad_eq(x.radial_gradient, y.radial_gradient)
+            || !opt_conic_grad_eq(x.conic_gradient, y.conic_gradient) {
             return false
         }
     }
     str_vec_eq(a.font_family.view_of(), b.font_family.view_of())
         && opt_lin_grad_eq(a.background_gradient, b.background_gradient)
         && opt_rad_grad_eq(a.background_radial_gradient, b.background_radial_gradient)
+        && opt_conic_grad_eq(a.background_conic_gradient, b.background_conic_gradient)
         && shadows_eq(a.box_shadows.view_of(), b.box_shadows.view_of())
         && transforms_eq(a.transforms.view_of(), b.transforms.view_of())
         && grid_tracks_eq(a.grid_template_columns.view_of(), b.grid_template_columns.view_of())
@@ -2592,10 +2736,12 @@ pub enum DrawCommand {
     Transform { matrix: Matrix2D }
     ClipRect { rect: Rect, radii: CornerRadii }
     ClipPath { ops: Vec<PathOp>, fill_rule: FillRule }
+    ClipText { runs: Vec<TextRun> }
     FillRect { rect: Rect, radii: CornerRadii, color: Color }
     StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
     FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
     FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
+    FillConicGradient { rect: Rect, radii: CornerRadii, gradient: ConicGradient }
     DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: BorderStyle }
     DrawTextDecoration { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: TextDecorationStyle }
     DrawPath { path: VectorPath }
@@ -3281,6 +3427,8 @@ pub struct LayoutExtra {
     pub table_part_bgs: Vec<TablePartBgLayer> = []
     pub cell_col_start: u32 = 0u32
     pub cell_col_end: u32 = 0u32
+    pub canvas_bg_style_id: u32 = STYLE_NONE
+    pub canvas_bg_extra_id: u32 = BOX_EXTRA_NONE
 }
 
 pub fn LayoutExtra.empty() -> LayoutExtra {

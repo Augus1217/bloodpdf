@@ -1117,12 +1117,52 @@ priv fn emit_radial_gradient_shading(
             cm: pdf_cm
         })
     }
-    let cx_td = rect.x + (if grad.is_pct { grad.cx * rect.w } else { grad.cx })
-    let cy_td = rect.y + (if grad.is_pct { grad.cy * rect.h } else { grad.cy })
+    let cx_rel = if grad.cx_is_pct { grad.cx * rect.w } else { grad.cx }
+    let cy_rel = if grad.cy_is_pct { grad.cy * rect.h } else { grad.cy }
+    let cx_td = rect.x + cx_rel
+    let cy_td = rect.y + cy_rel
     let fx_td = rect.x + (if grad.is_pct { grad.fx * rect.w } else { grad.fx })
     let fy_td = rect.y + (if grad.is_pct { grad.fy * rect.h } else { grad.fy })
-    let rx = if grad.is_pct { grad.rx * rect.w } else { grad.rx }
-    let ry = if grad.is_pct { grad.ry * rect.h } else { grad.ry }
+    let rx = 0.0
+    let ry = 0.0
+    if grad.extent == RadialExtent.Explicit {
+        rx = if grad.rx_is_pct { grad.rx * rect.w } else { grad.rx }
+        ry = if grad.ry_is_pct { grad.ry * rect.h } else { grad.ry }
+        if grad.shape == RadialShape.Circle && grad.rx_is_pct && grad.ry_is_pct {
+            // Explicit single % radius on circle doesn't exist in CSS, preserve SVG behavior
+            rx = grad.rx * rect.w
+            ry = grad.ry * rect.h
+        }
+    } else {
+        // CSS Images 3 §3.2.1 exact radial-gradient ending shape sizing
+        let dx_near = std.f64.min(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+        let dx_far = std.f64.max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+        let dy_near = std.f64.min(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+        let dy_far = std.f64.max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+        let sqrt2 = 1.4142135623730951
+        match grad.shape {
+            RadialShape.Circle => {
+                let r = match grad.extent {
+                    RadialExtent.ClosestSide => std.f64.min(dx_near, dy_near)
+                    RadialExtent.FarthestSide => std.f64.max(dx_far, dy_far)
+                    RadialExtent.ClosestCorner => std.f64.hypot(dx_near, dy_near)
+                    RadialExtent.FarthestCorner | RadialExtent.Explicit => std.f64.hypot(dx_far, dy_far)
+                }
+                rx = r
+                ry = r
+            }
+            RadialShape.Ellipse => {
+                match grad.extent {
+                    RadialExtent.ClosestSide => { rx = dx_near; ry = dy_near }
+                    RadialExtent.FarthestSide => { rx = dx_far; ry = dy_far }
+                    RadialExtent.ClosestCorner => { rx = dx_near * sqrt2; ry = dy_near * sqrt2 }
+                    RadialExtent.FarthestCorner | RadialExtent.Explicit => { rx = dx_far * sqrt2; ry = dy_far * sqrt2 }
+                }
+            }
+        }
+        fx_td = cx_td
+        fy_td = cy_td
+    }
     let r0 = if grad.is_pct { grad.r0 * std.f64.max(rect.w, rect.h) } else { grad.r0 }
 
     if rx <= 0.0001 || ry <= 0.0001 {
@@ -1152,6 +1192,149 @@ priv fn emit_radial_gradient_shading(
     )
 
     .Some(RadialShadingResult { sh_idx, gs_idx, needs_scale, sy, cy_pdf })
+}
+
+priv fn push_be_u16(mut buf: Vec<u8>, v: u16) -> () {
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+    buf.push((v & 0xFFu16).to_u8())
+}
+
+priv fn encode_coord16(v: f64, vmin: f64, vmax: f64) -> u16 {
+    let span = std.f64.max(1.0e-6, vmax - vmin)
+    let norm = std.f64.clamp((v - vmin) / span, 0.0, 1.0)
+    std.f64.floor(norm * 65535.0 + 0.5).to_u16()
+}
+
+priv fn build_conic_type6_shading(
+    mut w: PdfWriter,
+    stops: [GradientStop],
+    from_deg: f64,
+    cx_pdf: f64,
+    cy_pdf: f64,
+    radius: f64,
+    is_gray: bool,
+) -> u32 {
+    let xmin = cx_pdf - radius
+    let xmax = cx_pdf + radius
+    let ymin = cy_pdf - radius
+    let ymax = cy_pdf + radius
+    let stream: Vec<u8> = []
+    let cx16 = encode_coord16(cx_pdf, xmin, xmax)
+    let cy16 = encode_coord16(cy_pdf, ymin, ymax)
+
+    let n = stops.len()
+    let i: u64 = 0
+    while i + 1u64 < n {
+        let t0 = stops[i].offset
+        let t1 = stops[i + 1u64].offset
+        let c0 = stops[i].color
+        let c1 = stops[i + 1u64].color
+        let dt = t1 - t0
+        if dt <= 1.0e-6 {
+            i += 1u64
+            continue
+        }
+        // Subdivide into <= 5 deg sectors so straight outer chords approximate arcs smoothly
+        let deg_span = dt * 360.0
+        let sub_n = std.num.max(1u64, std.f64.ceil(deg_span / 5.0).to_u64())
+        for si in 0..sub_n {
+            let f0 = si.to_f64() / sub_n.to_f64()
+            let f1 = (si + 1u64).to_f64() / sub_n.to_f64()
+            let a0 = (from_deg + (t0 + dt * f0) * 360.0) * (std.f64.PI / 180.0)
+            let a1 = (from_deg + (t0 + dt * f1) * 360.0) * (std.f64.PI / 180.0)
+            let sc0 = lerp_color(c0, c1, f0)
+            let sc1 = lerp_color(c0, c1, f1)
+            let p0x = cx_pdf + radius * std.f64.sin(a0)
+            let p0y = cy_pdf + radius * std.f64.cos(a0)
+            let p1x = cx_pdf + radius * std.f64.sin(a1)
+            let p1y = cy_pdf + radius * std.f64.cos(a1)
+
+            // Type 6 Coons patch: flag 0, 12 control points, 4 corner colors
+            // Corner 0 (p0)=C (sc0), Corner 1 (p3)=C (sc1), Corner 2 (p6)=P1 (sc1), Corner 3 (p9)=P0 (sc0)
+            stream.push(0u8)
+            // p0, p1, p2, p3 = C
+            for _ in 0..4u64 {
+                push_be_u16(mut stream, cx16)
+                push_be_u16(mut stream, cy16)
+            }
+            // p4 = lerp(C, P1, 1/3), p5 = lerp(C, P1, 2/3), p6 = P1
+            push_be_u16(mut stream, encode_coord16(cx_pdf + (p1x - cx_pdf) / 3.0, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(cy_pdf + (p1y - cy_pdf) / 3.0, ymin, ymax))
+            push_be_u16(mut stream, encode_coord16(cx_pdf + (p1x - cx_pdf) * 2.0 / 3.0, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(cy_pdf + (p1y - cy_pdf) * 2.0 / 3.0, ymin, ymax))
+            push_be_u16(mut stream, encode_coord16(p1x, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(p1y, ymin, ymax))
+            // p7 = lerp(P1, P0, 1/3), p8 = lerp(P1, P0, 2/3), p9 = P0
+            push_be_u16(mut stream, encode_coord16(p1x + (p0x - p1x) / 3.0, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(p1y + (p0y - p1y) / 3.0, ymin, ymax))
+            push_be_u16(mut stream, encode_coord16(p1x + (p0x - p1x) * 2.0 / 3.0, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(p1y + (p0y - p1y) * 2.0 / 3.0, ymin, ymax))
+            push_be_u16(mut stream, encode_coord16(p0x, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(p0y, ymin, ymax))
+            // p10 = lerp(P0, C, 1/3), p11 = lerp(P0, C, 2/3)
+            push_be_u16(mut stream, encode_coord16(p0x + (cx_pdf - p0x) / 3.0, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(p0y + (cy_pdf - p0y) / 3.0, ymin, ymax))
+            push_be_u16(mut stream, encode_coord16(p0x + (cx_pdf - p0x) * 2.0 / 3.0, xmin, xmax))
+            push_be_u16(mut stream, encode_coord16(p0y + (cy_pdf - p0y) * 2.0 / 3.0, ymin, ymax))
+            // 4 corner colors: c0=sc0, c1=sc1, c2=sc1, c3=sc0
+            if is_gray {
+                stream.push(sc0.a); stream.push(sc1.a); stream.push(sc1.a); stream.push(sc0.a)
+            } else {
+                stream.push(sc0.r); stream.push(sc0.g); stream.push(sc0.b)
+                stream.push(sc1.r); stream.push(sc1.g); stream.push(sc1.b)
+                stream.push(sc1.r); stream.push(sc1.g); stream.push(sc1.b)
+                stream.push(sc0.r); stream.push(sc0.g); stream.push(sc0.b)
+            }
+        }
+        i += 1u64
+    }
+
+    let dict = std.bytes.Bytes.new()
+    dict.push_str("/ShadingType 6 /ColorSpace ")
+    dict.push_str(if is_gray { "/DeviceGray" } else { "/DeviceRGB" })
+    dict.push_str(" /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [")
+    push_num(mut dict, xmin); dict.push_byte(32u8)
+    push_num(mut dict, xmax); dict.push_byte(32u8)
+    push_num(mut dict, ymin); dict.push_byte(32u8)
+    push_num(mut dict, ymax)
+    dict.push_str(if is_gray { " 0 1]" } else { " 0 1 0 1 0 1]" })
+    pdf_add_stream_object(mut w, dict.view_of(), stream.view_of(), true)
+}
+
+priv fn emit_conic_gradient_shading(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    rect: Rect,
+    page_h: f64,
+    grad: ConicGradient,
+) -> Option<ShadingResult> {
+    if grad.stops.len() < 2 { return .None }
+    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, 1.0)
+    if stops.len() < 2 { return .None }
+    let cx_rel = if grad.cx_is_pct { grad.cx * rect.w } else { grad.cx }
+    let cy_rel = if grad.cy_is_pct { grad.cy * rect.h } else { grad.cy }
+    let cx_pdf = rect.x + cx_rel
+    let cy_pdf = page_h - (rect.y + cy_rel)
+    let dx_max = std.f64.max(std.f64.abs(cx_rel), std.f64.abs(rect.w - cx_rel))
+    let dy_max = std.f64.max(std.f64.abs(cy_rel), std.f64.abs(rect.h - cy_rel))
+    let radius = std.f64.hypot(dx_max, dy_max) + 2.0
+    if radius <= 0.1 { return .None }
+
+    let sh_obj_id = build_conic_type6_shading(mut w, stops.view_of(), grad.from_deg, cx_pdf, cy_pdf, radius, false)
+    let sh_idx = tr.shading_obj_ids.len().to_u32()
+    tr.shading_obj_ids.push(sh_obj_id)
+
+    let alpha_info = summarize_stop_alphas(stops.view_of())
+    let gs_idx: Option<u32> = if alpha_info.all_opaque {
+        .None
+    } else if alpha_info.uniform {
+        .Some(get_or_add_gs(mut w, mut tr, alpha_info.alpha.to_f64() / 255.0, 1.0))
+    } else {
+        let gsh_id = build_conic_type6_shading(mut w, stops.view_of(), grad.from_deg, cx_pdf, cy_pdf, radius, true)
+        let pdf_bottom = page_h - rect.y - rect.h
+        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, rect.x, pdf_bottom, rect.x + rect.w, pdf_bottom + rect.h))
+    }
+    .Some(ShadingResult { sh_idx, gs_idx })
 }
 
 // ============================================================================
@@ -1589,9 +1772,136 @@ priv fn emit_stroke_rect(
         }
         BorderStyle.Solid | BorderStyle.Dashed | BorderStyle.Dotted | BorderStyle.None | BorderStyle.Hidden => {
             push_stroke_color_w(mut s, color, width)
-            push_border_dash(mut s, style, width)
-            push_rounded_rect_path(mut s, rect, resolved, page_h)
-            s.push_str("S\n")
+            if style == BorderStyle.Dotted && width > 1.5 && resolved.is_zero() {
+                // PNT-13: Thick sharp dotted border draws explicit circular dots evenly spaced per side (exact corners, zero float drop, zero alpha double-composite)
+                let x0 = rect.x
+                let x1 = rect.x + rect.w
+                let y_top = page_h - rect.y
+                let y_bot = page_h - (rect.y + rect.h)
+                let h_len = rect.w
+                let v_len = rect.h
+                let h_n = std.f64.max(1.0, std.f64.floor(h_len / (width * 2.0) + 0.5))
+                let v_n = std.f64.max(1.0, std.f64.floor(v_len / (width * 2.0) + 0.5))
+                let hn_u = h_n.to_u64()
+                let vn_u = v_n.to_u64()
+                s.push_str("1 J [] 0 d\n")
+                for i in 0..(hn_u + 1u64) {
+                    let cx = x0 + (h_len * i.to_f64()) / h_n
+                    push_point(mut s, cx, y_top)
+                    s.push_str(" m ")
+                    push_point(mut s, cx, y_top)
+                    s.push_str(" l\n")
+                    push_point(mut s, cx, y_bot)
+                    s.push_str(" m ")
+                    push_point(mut s, cx, y_bot)
+                    s.push_str(" l\n")
+                }
+                if vn_u > 1u64 {
+                    for i in 1..vn_u {
+                        let cy = y_top - (v_len * i.to_f64()) / v_n
+                        push_point(mut s, x0, cy)
+                        s.push_str(" m ")
+                        push_point(mut s, x0, cy)
+                        s.push_str(" l\n")
+                        push_point(mut s, x1, cy)
+                        s.push_str(" m ")
+                        push_point(mut s, x1, cy)
+                        s.push_str(" l\n")
+                    }
+                }
+                s.push_str("S\n")
+            } else if style == BorderStyle.Dashed && width >= 2.25 && resolved.is_zero() {
+                // PNT-13 / PNT-09: Thick sharp dashed border draws 4 symmetric miter-clipped sides with 2:1 Blink dash/gap ratio (crisp L-corners, zero alpha double-composite)
+                let hw = width * 0.5
+                let ox0 = rect.x - hw
+                let ox1 = rect.x + rect.w + hw
+                let oy_top = page_h - (rect.y - hw)
+                let oy_bot = page_h - (rect.y + rect.h + hw)
+                let ix0 = rect.x + hw
+                let ix1 = rect.x + rect.w - hw
+                let iy_top = page_h - (rect.y + hw)
+                let iy_bot = page_h - (rect.y + rect.h - hw)
+                let y_top = page_h - rect.y
+                let y_bot = page_h - (rect.y + rect.h)
+                let ow = ox1 - ox0
+                let oh = oy_top - oy_bot
+                let hn = std.f64.max(2.0, std.f64.floor((ow + width) / (width * 3.0) + 0.5))
+                let vn = std.f64.max(2.0, std.f64.floor((oh + width) / (width * 3.0) + 0.5))
+                let hu = ow / (hn * 2.0 + (hn - 1.0))
+                let vu = oh / (vn * 2.0 + (vn - 1.0))
+                // Top side (clipped to top miter trapezoid)
+                s.push_str("q\n")
+                push_point(mut s, ox0, oy_top); s.push_str(" m ")
+                push_point(mut s, ox1, oy_top); s.push_str(" l ")
+                push_point(mut s, ix1, iy_top); s.push_str(" l ")
+                push_point(mut s, ix0, iy_top); s.push_str(" l h W n\n")
+                s.push_str("0 J ["); push_num(mut s, hu * 2.0); s.push_byte(32u8); push_num(mut s, hu); s.push_str("] 0 d\n")
+                push_stroke_seg(mut s, ox0, y_top, ox1, y_top)
+                s.push_str("Q\n")
+                // Bottom side
+                s.push_str("q\n")
+                push_point(mut s, ox0, oy_bot); s.push_str(" m ")
+                push_point(mut s, ox1, oy_bot); s.push_str(" l ")
+                push_point(mut s, ix1, iy_bot); s.push_str(" l ")
+                push_point(mut s, ix0, iy_bot); s.push_str(" l h W n\n")
+                s.push_str("0 J ["); push_num(mut s, hu * 2.0); s.push_byte(32u8); push_num(mut s, hu); s.push_str("] 0 d\n")
+                push_stroke_seg(mut s, ox0, y_bot, ox1, y_bot)
+                s.push_str("Q\n")
+                // Left side
+                s.push_str("q\n")
+                push_point(mut s, ox0, oy_top); s.push_str(" m ")
+                push_point(mut s, ix0, iy_top); s.push_str(" l ")
+                push_point(mut s, ix0, iy_bot); s.push_str(" l ")
+                push_point(mut s, ox0, oy_bot); s.push_str(" l h W n\n")
+                s.push_str("0 J ["); push_num(mut s, vu * 2.0); s.push_byte(32u8); push_num(mut s, vu); s.push_str("] 0 d\n")
+                push_stroke_seg(mut s, rect.x, oy_top, rect.x, oy_bot)
+                s.push_str("Q\n")
+                // Right side
+                s.push_str("q\n")
+                push_point(mut s, ox1, oy_top); s.push_str(" m ")
+                push_point(mut s, ox1, oy_bot); s.push_str(" l ")
+                push_point(mut s, ix1, iy_bot); s.push_str(" l ")
+                push_point(mut s, ix1, iy_top); s.push_str(" l h W n\n")
+                s.push_str("0 J ["); push_num(mut s, vu * 2.0); s.push_byte(32u8); push_num(mut s, vu); s.push_str("] 0 d\n")
+                push_stroke_seg(mut s, rect.x + rect.w, oy_top, rect.x + rect.w, oy_bot)
+                s.push_str("Q\n")
+            } else if !resolved.is_zero() && (style == BorderStyle.Dashed && width >= 2.25 || style == BorderStyle.Dotted && width > 1.5) {
+                // PNT-13: Adjust dash/dot period around closed rounded-rect contour so seam never fuses
+                let q_arc = 0.7853981633974483
+                let tl_y = if resolved.tl_y < 0.0f32 { resolved.tl } else { resolved.tl_y.to_f64() }
+                let tr_y = if resolved.tr_y < 0.0f32 { resolved.tr } else { resolved.tr_y.to_f64() }
+                let br_y = if resolved.br_y < 0.0f32 { resolved.br } else { resolved.br_y.to_f64() }
+                let bl_y = if resolved.bl_y < 0.0f32 { resolved.bl } else { resolved.bl_y.to_f64() }
+                let perim = std.f64.max(0.0, rect.w - resolved.tl - resolved.tr)
+                    + std.f64.max(0.0, rect.w - resolved.bl - resolved.br)
+                    + std.f64.max(0.0, rect.h - tl_y - bl_y)
+                    + std.f64.max(0.0, rect.h - tr_y - br_y)
+                    + q_arc * std.f64.sqrt(2.0 * (resolved.tl * resolved.tl + tl_y * tl_y))
+                    + q_arc * std.f64.sqrt(2.0 * (resolved.tr * resolved.tr + tr_y * tr_y))
+                    + q_arc * std.f64.sqrt(2.0 * (resolved.br * resolved.br + br_y * br_y))
+                    + q_arc * std.f64.sqrt(2.0 * (resolved.bl * resolved.bl + bl_y * bl_y))
+                if style == BorderStyle.Dashed {
+                    let n = std.f64.max(4.0, std.f64.floor(perim / (width * 3.0) + 0.5))
+                    let u = perim / (n * 3.0)
+                    s.push_str("0 J [")
+                    push_num(mut s, u * 2.0)
+                    s.push_byte(32u8)
+                    push_num(mut s, u)
+                    s.push_str("] 0 d\n")
+                } else {
+                    let n = std.f64.max(4.0, std.f64.floor(perim / (width * 2.0) + 0.5))
+                    let per = perim / n
+                    s.push_str("1 J [0 ")
+                    push_num(mut s, per)
+                    s.push_str("] 0 d\n")
+                }
+                push_rounded_rect_path(mut s, rect, resolved, page_h)
+                s.push_str("S\n")
+            } else {
+                push_border_dash(mut s, style, width)
+                push_rounded_rect_path(mut s, rect, resolved, page_h)
+                s.push_str("S\n")
+            }
         }
     }
     s.push_str("Q\n")
@@ -1790,8 +2100,8 @@ priv fn push_border_dash(mut s: std.bytes.Bytes, style: BorderStyle, width: f64)
     let w = if width > 0.5 { width } else { 0.5 }
     match style {
         BorderStyle.Dashed => {
-            let dash = w * 3.0
-            let gap = w * 2.0
+            let dash = if width >= 2.25 { w * 2.0 } else { w * 3.0 }
+            let gap = if width >= 2.25 { w } else { w * 2.0 }
             s.push_str("0 J [")
             push_num(mut s, dash)
             s.push_byte(32u8)
@@ -1799,12 +2109,19 @@ priv fn push_border_dash(mut s: std.bytes.Bytes, style: BorderStyle, width: f64)
             s.push_str("] 0 d\n")
         }
         BorderStyle.Dotted => {
-            // Exact Blink dotted border: bw x bw square dots spaced 2*bw (butt cap [w w])
-            s.push_str("0 J [")
-            push_num(mut s, w)
-            s.push_byte(32u8)
-            push_num(mut s, w)
-            s.push_str("] 0 d\n")
+            if width > 1.5 {
+                // PNT-13: Thick dotted borders (> 2px) draw crisp circular dots (round caps with 0-len dash)
+                s.push_str("1 J [0 ")
+                push_num(mut s, w * 2.0)
+                s.push_str("] 0 d\n")
+            } else {
+                // Thin dotted borders (<= 2px): bw x bw square dots spaced 2*bw
+                s.push_str("0 J [")
+                push_num(mut s, w)
+                s.push_byte(32u8)
+                push_num(mut s, w)
+                s.push_str("] 0 d\n")
+            }
         }
         BorderStyle.Solid | BorderStyle.Double | BorderStyle.Groove | BorderStyle.Ridge | BorderStyle.Inset | BorderStyle.Outset | BorderStyle.None | BorderStyle.Hidden => {
             s.push_str("[] 0 d\n")
@@ -2588,6 +2905,7 @@ priv fn emit_draw_commands_range(
         let artifact = tr.tagged && !tr.in_figure && match cmds[i] {
             DrawCommand.FillRect { .. } | DrawCommand.StrokeRect { .. }
             | DrawCommand.FillLinearGradient { .. } | DrawCommand.FillRadialGradient { .. }
+            | DrawCommand.FillConicGradient { .. }
             | DrawCommand.DrawLine { .. } | DrawCommand.DrawTextDecoration { .. }
             | DrawCommand.DrawPath { .. } | DrawCommand.DrawImage { .. } => true
             _ => false
@@ -2742,6 +3060,66 @@ priv fn emit_draw_commands_range(
                     FillRule.NonZero => s.push_str("W n\n")
                 }
             }
+            DrawCommand.ClipText { runs } => {
+                if !runs.is_empty() {
+                    end_text_if_open(mut st, mut s)
+                    s.push_str("BT\n7 Tr\n")
+                    for ri in 0..runs.len() {
+                        let run = runs[ri]
+                        if run.text.is_empty() && run.gids.is_empty() { continue }
+                        s.push_str("/F")
+                        s.push_u64(run.font_id.to_u64())
+                        s.push_byte(32u8)
+                        push_num(mut s, run.font_size)
+                        s.push_str(" Tf\n")
+                        if run.letter_spacing != 0.0 {
+                            push_num_6(mut s, run.letter_spacing)
+                            s.push_str(" Tc\n")
+                        }
+                        s.push_str("1 0 0 1 ")
+                        push_point(mut s, run.x, page_h - run.y)
+                        s.push_str(" Tm\n")
+                        let is_tt = if tt_end_id > 0u32 {
+                            run.font_id >= 14u32 && run.font_id < tt_end_id
+                        } else {
+                            is_font_truetype(fonts, run.font_id)
+                        }
+                        let use_tt = is_tt && !run.gids.is_empty()
+                        let has_kerns = has_nonzero_kern(run.kerns.view_of())
+                        if use_tt {
+                            if has_kerns {
+                                s.push_str("[<")
+                                for gi in 0..run.gids.len() {
+                                    push_hex_u16(mut s, run.gids[gi])
+                                    if gi + 1 < run.gids.len() {
+                                        let k1000 = if gi < run.kerns.len() { run.kerns[gi] } else { 0.0 }
+                                        if std.f64.abs(k1000) > 0.001 {
+                                            s.push_str("> ")
+                                            push_num(mut s, -k1000)
+                                            s.push_str(" <")
+                                        }
+                                    }
+                                }
+                                s.push_str(">] TJ\n")
+                            } else {
+                                s.push_byte(60u8)
+                                for gi in 0..run.gids.len() { push_hex_u16(mut s, run.gids[gi]) }
+                                s.push_str("> Tj\n")
+                            }
+                        } else {
+                            if run.word_spacing != 0.0 {
+                                push_num(mut s, run.word_spacing)
+                                s.push_str(" Tw\n")
+                            }
+                            push_winansi_literal(mut s, run.text)
+                            s.push_str(" Tj\n")
+                            if run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
+                        }
+                        if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+                    }
+                    s.push_str("0 Tr\nET\n")
+                }
+            }
             DrawCommand.FillRect { rect, radii, color } => {
                 if rect.w > 0.0 && rect.h > 0.0 {
                     emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, color, page_h)
@@ -2779,6 +3157,20 @@ priv fn emit_draw_commands_range(
                         push_sh_end(mut s, res.sh_idx)
                     } else if !gradient.stops.is_empty() {
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[gradient.stops.len() - 1].color, page_h)
+                    }
+                }
+            }
+            DrawCommand.FillConicGradient { rect, radii, gradient } => {
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    if gradient.stops.len() == 1 {
+                        emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[0].color, page_h)
+                    } else if emit_conic_gradient_shading(mut w, mut tr, rect, page_h, gradient) is .Some(res) {
+                        end_text_if_open(mut st, mut s)
+                        s.push_str("q\n")
+                        push_rounded_rect_path(mut s, rect, radii, page_h)
+                        s.push_str("W n\n")
+                        push_gs_opt(mut s, res.gs_idx)
+                        push_sh_end(mut s, res.sh_idx)
                     }
                 }
             }
@@ -3263,7 +3655,8 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
         match cmds[i] {
             DrawCommand.BeginOpacityGroup { .. }
             | DrawCommand.FillLinearGradient { .. }
-            | DrawCommand.FillRadialGradient { .. } => return true
+            | DrawCommand.FillRadialGradient { .. }
+            | DrawCommand.FillConicGradient { .. } => return true
             DrawCommand.DrawPath { path } => {
                 if path.fill_gradient.is_some()
                     || path.fill_radial_gradient.is_some()

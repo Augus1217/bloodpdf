@@ -132,6 +132,8 @@ priv struct Paginator {
     parallel_flow: bool = false
     root_dir: Direction
     canvas_bg: Color
+    canvas_bg_style_id: u32 = STYLE_NONE
+    canvas_bg_extra_id: u32 = BOX_EXTRA_NONE
     anchor_ids: Map<str, u32>
     anchors: Vec<AnchorPos>
     outlines: Vec<OutlineEntry>
@@ -458,7 +460,32 @@ priv fn PageBuilder.print_transform(pb: PageBuilder) -> Matrix2D {
     Matrix2D { a: scale, b: 0.0, c: 0.0, d: scale, e: pb.content_x * (1.0 - scale), f: pb.content_y * (1.0 - scale) }
 }
 
-priv fn begin_page_content(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Color) -> () {
+priv fn style_needs_writer_bg(st: ComputedStyle) -> bool {
+    if st.background_gradient.is_some()
+        || st.background_radial_gradient.is_some()
+        || st.background_conic_gradient.is_some()
+        || st.background_clip == BackgroundClip.Text
+    {
+        return true
+    }
+    for i in 0..st.additional_backgrounds.len() {
+        let ab = st.additional_backgrounds[i]
+        if ab.linear_gradient.is_some() || ab.radial_gradient.is_some() || ab.conic_gradient.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn begin_page_content(
+    mut cmds: Vec<DrawCommand>,
+    pb: PageBuilder,
+    canvas_bg: Color,
+    canvas_bg_style_id: u32,
+    canvas_bg_extra_id: u32,
+    style_pool: StylePool,
+    extras: [LayoutExtra],
+) -> () {
     if pb.spec.background is .Some(bg) {
         if !bg.is_transparent() {
             cmds.push(DrawCommand.FillRect {
@@ -468,12 +495,28 @@ priv fn begin_page_content(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_b
             })
         }
     }
-    if !pb.is_blank && !canvas_bg.is_transparent() {
-        cmds.push(DrawCommand.FillRect {
-            rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w, h: pb.content_h }
-            radii: CornerRadii.zero()
-            color: canvas_bg
-        })
+    if !pb.is_blank {
+        let canvas_r = Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w, h: pb.content_h }
+        if canvas_bg_style_id != STYLE_NONE && canvas_bg_style_id.to_u64() < style_pool.styles.len() {
+            let cst = style_pool.styles[canvas_bg_style_id.to_u64()]
+            if !cst.background_color.is_transparent() {
+                cmds.push(DrawCommand.FillRect {
+                    rect: canvas_r
+                    radii: CornerRadii.zero()
+                    color: cst.background_color
+                })
+            }
+            paint_all_background_layers(
+                mut cmds, cst, canvas_bg_extra_id, extras,
+                canvas_r, BoxEdges.zero(), CornerRadii.zero(), canvas_r, CornerRadii.zero(), true,
+            )
+        } else if !canvas_bg.is_transparent() {
+            cmds.push(DrawCommand.FillRect {
+                rect: canvas_r
+                radii: CornerRadii.zero()
+                color: canvas_bg
+            })
+        }
     }
     let bt = pb.spec.border_top
     let br = pb.spec.border_right
@@ -541,7 +584,13 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
         && st.border_radius.is_zero()
         && st.background_gradient.is_none()
         && st.background_radial_gradient.is_none()
+        && st.background_conic_gradient.is_none()
+        && st.background_clip != BackgroundClip.Text
+        && st.additional_backgrounds.is_empty()
+        && !st.isolation_isolate
         && st.overflow == Overflow.Visible
+        && st.overflow_x == Overflow.Visible
+        && st.overflow_y == Overflow.Visible
         && st.outline.width <= 0.0
 }
 
@@ -819,8 +868,12 @@ priv fn flush_ready_pages(
         let pw = p.pages[pg_u].spec.width
         let ph = p.pages[pg_u].spec.height
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
+        let canvas_needs_writer = p.canvas_bg_style_id != STYLE_NONE
+            && p.canvas_bg_style_id.to_u64() < p.style_pool.styles.len()
+            && style_needs_writer_bg(p.style_pool.styles[p.canvas_bg_style_id.to_u64()])
         let needs_writer = !direct_sw
             && (p.stream_fixed_needs_writer
+                || canvas_needs_writer
                 || margin_boxes_need_writer(p.pages[pg_u].spec)
                 || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
         p.stream_cmds.truncate(0u64)
@@ -831,7 +884,7 @@ priv fn flush_ready_pages(
             mut p.run_pool, mut p.extras, p.options.tagged && pg_u != 0u64,
         )
         if needs_writer {
-            begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg, p.canvas_bg_style_id, p.canvas_bg_extra_id, p.style_pool, p.extras.view_of())
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
                 p.run_pool, mut p.extras, fonts, images,
@@ -851,7 +904,7 @@ priv fn flush_ready_pages(
             })
         } else {
             p.stream_enc.begin_page(fonts)
-            begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg, p.canvas_bg_style_id, p.canvas_bg_extra_id, p.style_pool, p.extras.view_of())
             let n_top = boxes.len()
             let has_layers = subtree_has_layer_boxes(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32)
             if !has_layers {
@@ -1493,7 +1546,7 @@ priv fn clone_shell_box(
     )
     let out = make_layout_box(b.kind, rect, new_style_id, new_edges_id, 0u32, 0u16, move children)
     out.tag_id = b.tag_id
-    out.flags |= b.flags & (BOX_FLAG_SVG_TEXT | BOX_FLAG_EMPTY_CELL_HIDDEN)
+    out.flags |= b.flags & (BOX_FLAG_SVG_TEXT | BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_SVG_IMG | BOX_FLAG_ICB_ABS)
     box_set_content_rect(mut out, content_rect, edge_pool, mut extras)
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
@@ -1573,14 +1626,19 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     !st.background_color.is_transparent()
         || st.background_gradient.is_some()
         || st.background_radial_gradient.is_some()
+        || st.background_conic_gradient.is_some()
+        || !st.additional_backgrounds.is_empty()
         || extra_chrome
         || !st.box_shadows.is_empty()
         || has_box_border
         || (st.outline.width > 0.0 && st.outline.style != BorderStyle.None && st.outline.style != BorderStyle.Hidden)
         || !(st.clip_path is ClipPathSpec.None)
-        || st.overflow == Overflow.Hidden
+        || st.overflow != Overflow.Visible
+        || st.overflow_x != Overflow.Visible
+        || st.overflow_y != Overflow.Visible
         || st.opacity < 1.0
         || !st.transforms.is_empty()
+        || st.isolation_isolate
 }
 
 // ============================================================================
@@ -1803,7 +1861,7 @@ priv fn step_place_frame(
 
         if c_pos != Position.Absolute && c_pos != Position.Fixed {
             let gap = c_rect_y - frame.prev_child_end_y
-            if !p.page_is_empty {
+            if !p.page_is_empty || (i == 0u64 && p.cur_page == 0u32 && gap > 0.0) {
                 if gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
                 } else if gap < 0.0 {
@@ -1879,6 +1937,32 @@ priv fn Paginator.place_box_iterative(
             // its gap. Keep only the part inside the parent's content box.
             if !p.page_is_empty {
                 p.cursor_y += std.f64.min(frame.trailing_margin, p.remaining_h())
+            }
+            // If a fragmentable container's laid-out height extends past its children's
+            // visual end (e.g., explicit height or position:relative top:-N pull-up),
+            // preserve the container's normal-flow height across pages.
+            if p.cur_page == frame.slice_start_page {
+                if frame.slot is .Some(box) {
+                    let laid_end = frame.slice_start_y + std.f64.max(0.0, box.rect.h - frame.bot_inset)
+                    if laid_end > p.cursor_y + 0.5 {
+                        let page_h = p.page_content_h()
+                        if laid_end <= page_h + 0.5 {
+                            p.cursor_y = laid_end
+                            p.page_is_empty = false
+                        } else if page_h >= 1.0 {
+                            let rem_extra = laid_end - page_h
+                            let added: u32 = 0
+                            while rem_extra > 0.5 && added < 64u32 {
+                                p.advance_page()
+                                let step_h = std.f64.min(rem_extra, p.page_content_h())
+                                p.cursor_y = step_h
+                                p.page_is_empty = false
+                                rem_extra = rem_extra - step_h
+                                added = added + 1u32
+                            }
+                        }
+                    }
+                }
             }
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
@@ -4881,12 +4965,13 @@ priv fn paint_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerR
                 w: std.f64.max(0.0, rect.w + sh.spread * 2.0)
                 h: std.f64.max(0.0, rect.h + sh.spread * 2.0)
             }
-            let srad = expand_radii(radii, sh.spread)
+            let srad = spread_radii(radii, sh.spread)
             cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: sh.color })
         } else {
             // Exact 10-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5):
             // shells span from +2.0*sigma (outer) down to -1.6*sigma (inner) so alpha = 0.5 * base_alpha at spread edge.
             let sigma = sh.blur * 0.5
+            let base_rad = spread_radii(radii, sh.spread)
             let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
             let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
             let base_alpha = sh.color.alpha_f64()
@@ -4902,7 +4987,8 @@ priv fn paint_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerR
                 if alpha_u8 > 0u8 {
                     let eff_a = alpha_u8.to_f64() / 255.0
                     acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
-                    let expand = sh.spread + sigma * z_vals[step]
+                    let blur_d = sigma * z_vals[step]
+                    let expand = sh.spread + blur_d
                     let sw = rect.w + expand * 2.0
                     let sh_h = rect.h + expand * 2.0
                     if sw > 0.0 && sh_h > 0.0 {
@@ -4913,7 +4999,7 @@ priv fn paint_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerR
                             w: sw
                             h: sh_h
                         }
-                        let srad = expand_radii(radii, expand)
+                        let srad = expand_radii(base_rad, blur_d)
                         cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: layer_col })
                     }
                 }
@@ -4923,10 +5009,26 @@ priv fn paint_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerR
     cmds.push(DrawCommand.RestoreState)
 }
 
-priv fn push_inset_fill(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, color: Color) -> () {
-    if w > 0.0 && h > 0.0 {
-        cmds.push(DrawCommand.FillRect { rect: Rect { x, y, w, h }, radii: CornerRadii.zero(), color })
+priv fn emit_inset_shadow_ring(
+    mut cmds: Vec<DrawCommand>,
+    pad_rect: Rect,
+    hole: Rect,
+    hole_rad: CornerRadii,
+    outer_cover: Rect,
+    color: Color,
+) -> () {
+    if hole.w <= 0.0 || hole.h <= 0.0 {
+        cmds.push(DrawCommand.FillRect { rect: pad_rect, radii: CornerRadii.zero(), color })
+        return
     }
+    let ops: Vec<PathOp> = Vec.with_capacity<PathOp>(18u64)
+    push_rounded_rect_path_ops(mut ops, outer_cover, CornerRadii.zero())
+    push_rounded_rect_path_ops(mut ops, hole, clamp_radii_to_rect(hole_rad, hole))
+    let vp = VectorPath.empty()
+    vp.ops = move ops
+    vp.fill_color = .Some(color)
+    vp.fill_rule = FillRule.EvenOdd
+    cmds.push(DrawCommand.DrawPath { path: move vp })
 }
 
 priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, shadows: [BoxShadow]) -> () {
@@ -4948,22 +5050,53 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
         if !sh.inset || sh.color.is_transparent() {
             continue
         }
-        let steps: u32 = if sh.blur > 0.5 { 4u32 } else { 1u32 }
-        let base_alpha = sh.color.alpha_f64()
-        for step in 0..steps {
-            let t = (step + 1u32).to_f64() / steps.to_f64()
-            let band = std.f64.max(1.0, sh.spread + sh.blur * t * 0.65)
-            let layer_a = if steps == 1u32 { base_alpha } else { base_alpha * (1.0 - t * 0.55) / 2.2 }
-            let alpha_u8 = std.f64.clamp(layer_a * 255.0, 1.0, 255.0).to_u8()
-            let col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
-            let top_h = std.f64.min(std.f64.max(0.0, band + sh.offset_y), rect.h)
-            let bot_h = std.f64.min(std.f64.max(0.0, band - sh.offset_y), rect.h)
-            let left_w = std.f64.min(std.f64.max(0.0, band + sh.offset_x), rect.w)
-            let right_w = std.f64.min(std.f64.max(0.0, band - sh.offset_x), rect.w)
-            push_inset_fill(mut cmds, rect.x, rect.y, rect.w, top_h, col)
-            push_inset_fill(mut cmds, rect.x, rect.y + rect.h - bot_h, rect.w, bot_h, col)
-            push_inset_fill(mut cmds, rect.x, rect.y, left_w, rect.h, col)
-            push_inset_fill(mut cmds, rect.x + rect.w - right_w, rect.y, right_w, rect.h, col)
+        let margin_ext = std.f64.max(std.f64.abs(sh.offset_x), std.f64.abs(sh.offset_y))
+            + std.f64.abs(sh.spread) + std.f64.max(0.0, sh.blur) * 1.5 + 8.0
+        let outer_cover = Rect {
+            x: rect.x - margin_ext
+            y: rect.y - margin_ext
+            w: rect.w + margin_ext * 2.0
+            h: rect.h + margin_ext * 2.0
+        }
+        if sh.blur <= 0.5 {
+            let hole = Rect {
+                x: rect.x + sh.offset_x + sh.spread
+                y: rect.y + sh.offset_y + sh.spread
+                w: std.f64.max(0.0, rect.w - sh.spread * 2.0)
+                h: std.f64.max(0.0, rect.h - sh.spread * 2.0)
+            }
+            let hole_rad = spread_radii(radii, -sh.spread)
+            emit_inset_shadow_ring(mut cmds, rect, hole, hole_rad, outer_cover, sh.color)
+        } else {
+            let sigma = sh.blur * 0.5
+            let base_rad = spread_radii(radii, -sh.spread)
+            let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
+            let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
+            let base_alpha = sh.color.alpha_f64()
+            let acc_alpha = 0.0
+            for step in 0..10u64 {
+                let target_a = base_alpha * cdf_vals[step]
+                let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
+                    (target_a - acc_alpha) / (1.0 - acc_alpha)
+                } else {
+                    0.0
+                }
+                let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+                if alpha_u8 > 0u8 {
+                    let eff_a = alpha_u8.to_f64() / 255.0
+                    acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
+                    let shrink = sh.spread + sigma * z_vals[step]
+                    let hole = Rect {
+                        x: rect.x + sh.offset_x + shrink
+                        y: rect.y + sh.offset_y + shrink
+                        w: std.f64.max(0.0, rect.w - shrink * 2.0)
+                        h: std.f64.max(0.0, rect.h - shrink * 2.0)
+                    }
+                    let hole_rad = spread_radii(base_rad, -(sigma * z_vals[step]))
+                    let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
+                    emit_inset_shadow_ring(mut cmds, rect, hole, hole_rad, outer_cover, layer_col)
+                }
+            }
         }
     }
     cmds.push(DrawCommand.RestoreState)
@@ -5099,16 +5232,16 @@ priv fn paint_background_layers(
         let rep = if i == 0 { style.background_repeat } else { style.additional_backgrounds[i - 1].repeat }
         let rx = rep == BackgroundRepeat.Repeat || rep == BackgroundRepeat.RepeatX
         let ry = rep == BackgroundRepeat.Repeat || rep == BackgroundRepeat.RepeatY
-        let x0 = origin.x + pos.x.resolve(origin.w - w)
-        let y = origin.y + pos.y.resolve(origin.h - h)
-        if rx { x0 += std.f64.floor((clip.x - x0) / w) * w }
-        if ry { y += std.f64.floor((clip.y - y) / h) * h }
-        if x0 + w <= clip.x || y + h <= clip.y { continue }
+        let x0 = origin.x + pos.x.resolve_signed(origin.w - w)
+        let y = origin.y + pos.y.resolve_signed(origin.h - h)
+        if rx { x0 += std.f64.floor((clip.x - x0 + 0.005) / w) * w }
+        if ry { y += std.f64.floor((clip.y - y + 0.005) / h) * h }
+        if x0 + w <= clip.x + 0.01 || y + h <= clip.y + 0.01 { continue }
         let guard: u32 = 0
-        while y < clip.y + clip.h && guard < 256 {
+        while y < clip.y + clip.h - 0.01 && guard < 256 {
             let x = x0
-            if x >= clip.x + clip.w { break }
-            while x < clip.x + clip.w && guard < 256 {
+            if x >= clip.x + clip.w - 0.01 { break }
+            while x < clip.x + clip.w - 0.01 && guard < 256 {
                 paint_background_tile(mut cmds, tile, origin, x, y)
                 guard += 1
                 if !rx { break }
@@ -5127,6 +5260,209 @@ priv fn inset_background_rect(rect: Rect, edges: EdgeValues) -> Rect {
         w: std.f64.max(0.0, rect.w - edges.left - edges.right),
         h: std.f64.max(0.0, rect.h - edges.top - edges.bottom)
     }
+}
+
+priv fn paint_all_background_layers(
+    mut cmds: Vec<DrawCommand>,
+    style: ComputedStyle,
+    extra_id: u32,
+    extras: [LayoutExtra],
+    box_paint_raw: Rect,
+    edges: BoxEdges,
+    radii: CornerRadii,
+    default_clip: Rect,
+    default_clip_rad: CornerRadii,
+    is_canvas: bool,
+) -> () {
+    let n = 1u64 + style.additional_backgrounds.len()
+    let has_ex = extra_id != BOX_EXTRA_NONE && extra_id.to_u64() < extras.len()
+    for ri in 0..n {
+        let i = n - 1u64 - ri
+        let url = if i == 0 { style.background_image_url } else { style.additional_backgrounds[i - 1u64].url }
+        let lin_opt = if i == 0 { style.background_gradient } else { style.additional_backgrounds[i - 1u64].linear_gradient }
+        let rad_opt = if i == 0 { style.background_radial_gradient } else { style.additional_backgrounds[i - 1u64].radial_gradient }
+        let conic_opt = if i == 0 { style.background_conic_gradient } else { style.additional_backgrounds[i - 1u64].conic_gradient }
+        if url.is_empty() && lin_opt.is_none() && rad_opt.is_none() && conic_opt.is_none() {
+            continue
+        }
+        let sz = if i == 0 { style.background_size } else { style.additional_backgrounds[i - 1u64].size }
+        let pos = if i == 0 { style.background_position } else { style.additional_backgrounds[i - 1u64].position }
+        let rep = if i == 0 { style.background_repeat } else { style.additional_backgrounds[i - 1u64].repeat }
+        let orig_mode = if i == 0 { style.background_origin } else { style.additional_backgrounds[i - 1u64].origin }
+        let clip_mode = if i == 0 { style.background_clip } else { style.additional_backgrounds[i - 1u64].clip }
+
+        let origin = if is_canvas {
+            box_paint_raw
+        } else {
+            match orig_mode {
+                BackgroundOrigin.BorderBox => box_paint_raw
+                BackgroundOrigin.PaddingBox => inset_background_rect(box_paint_raw, edges.border)
+                BackgroundOrigin.ContentBox => inset_background_rect(inset_background_rect(box_paint_raw, edges.border), edges.padding)
+            }
+        }
+        let (clip_r, clip_rad): (Rect, CornerRadii) = if is_canvas || clip_mode == BackgroundClip.Text {
+            (default_clip, default_clip_rad)
+        } else {
+            match clip_mode {
+                BackgroundClip.BorderBox => (default_clip, default_clip_rad)
+                BackgroundClip.PaddingBox => (
+                    snap_rect_px(inset_background_rect(box_paint_raw, edges.border)),
+                    inset_radii(radii, edges.border),
+                )
+                BackgroundClip.ContentBox => (
+                    snap_rect_px(inset_background_rect(inset_background_rect(box_paint_raw, edges.border), edges.padding)),
+                    inset_radii(inset_radii(radii, edges.border), edges.padding),
+                )
+                BackgroundClip.Text => (default_clip, default_clip_rad)
+            }
+        }
+        if clip_r.w <= 0.0 || clip_r.h <= 0.0 { continue }
+
+        let rx = rep == BackgroundRepeat.Repeat || rep == BackgroundRepeat.RepeatX
+        let ry = rep == BackgroundRepeat.Repeat || rep == BackgroundRepeat.RepeatY
+
+        if !url.is_empty() {
+            if !has_ex { continue }
+            let ex = extras[extra_id.to_u64()]
+            if i >= ex.background_tile_ids.len() { continue }
+            let tidx = ex.background_tile_ids[i].to_u64()
+            if tidx >= ex.background_tiles.len() { continue }
+            let tile = ex.background_tiles[tidx]
+            let w = tile.width
+            let h = tile.height
+            if w <= 0.0 || h <= 0.0 { continue }
+            let x0 = origin.x + pos.x.resolve_signed(origin.w - w)
+            let y = origin.y + pos.y.resolve_signed(origin.h - h)
+            if rx { x0 += std.f64.floor((clip_r.x - x0 + 0.005) / w) * w }
+            if ry { y += std.f64.floor((clip_r.y - y + 0.005) / h) * h }
+            if x0 + w <= clip_r.x + 0.01 || y + h <= clip_r.y + 0.01 { continue }
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
+            let guard: u32 = 0
+            while y < clip_r.y + clip_r.h - 0.01 && guard < 256 {
+                let x = x0
+                if x >= clip_r.x + clip_r.w - 0.01 { break }
+                while x < clip_r.x + clip_r.w - 0.01 && guard < 256 {
+                    paint_background_tile(mut cmds, tile, origin, x, y)
+                    guard += 1
+                    if !rx { break }
+                    x += w
+                }
+                if !ry { break }
+                y += h
+            }
+            cmds.push(DrawCommand.RestoreState)
+        } else {
+            let g_origin = if is_canvas { origin } else { snap_rect_px(origin) }
+            let w = match sz.kind {
+                BackgroundSizeKind.Explicit => sz.width.resolve_opt(g_origin.w) ?? g_origin.w
+                _ => g_origin.w
+            }
+            let h = match sz.kind {
+                BackgroundSizeKind.Explicit => sz.height.resolve_opt(g_origin.h) ?? g_origin.h
+                _ => g_origin.h
+            }
+            if w <= 0.0 || h <= 0.0 { continue }
+            let raw_x0 = g_origin.x + pos.x.resolve_signed(g_origin.w - w)
+            let raw_y0 = g_origin.y + pos.y.resolve_signed(g_origin.h - h)
+            let exact_fit = std.f64.abs(raw_x0 - clip_r.x) < 0.01 && std.f64.abs(raw_y0 - clip_r.y) < 0.01
+                && std.f64.abs(w - clip_r.w) < 0.01 && std.f64.abs(h - clip_r.h) < 0.01
+            if exact_fit {
+                if lin_opt is .Some(g) {
+                    cmds.push(DrawCommand.FillLinearGradient { rect: clip_r, radii: clip_rad, gradient: g.clone() })
+                } else if rad_opt is .Some(rg) {
+                    cmds.push(DrawCommand.FillRadialGradient { rect: clip_r, radii: clip_rad, gradient: rg.clone() })
+                } else if conic_opt is .Some(cg) {
+                    cmds.push(DrawCommand.FillConicGradient { rect: clip_r, radii: clip_rad, gradient: cg.clone() })
+                }
+            } else {
+                let x0 = raw_x0
+                let y = raw_y0
+                if rx { x0 += std.f64.floor((clip_r.x - x0 + 0.005) / w) * w }
+                if ry { y += std.f64.floor((clip_r.y - y + 0.005) / h) * h }
+                if x0 + w <= clip_r.x + 0.01 || y + h <= clip_r.y + 0.01 { continue }
+                cmds.push(DrawCommand.SaveState)
+                cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
+                let guard: u32 = 0
+                while y < clip_r.y + clip_r.h - 0.01 && guard < 256 {
+                    let x = x0
+                    if x >= clip_r.x + clip_r.w - 0.01 { break }
+                    while x < clip_r.x + clip_r.w - 0.01 && guard < 256 {
+                        let tr = Rect { x, y, w, h }
+                        if lin_opt is .Some(g) {
+                            cmds.push(DrawCommand.FillLinearGradient { rect: tr, radii: CornerRadii.zero(), gradient: g.clone() })
+                        } else if rad_opt is .Some(rg) {
+                            cmds.push(DrawCommand.FillRadialGradient { rect: tr, radii: CornerRadii.zero(), gradient: rg.clone() })
+                        } else if conic_opt is .Some(cg) {
+                            cmds.push(DrawCommand.FillConicGradient { rect: tr, radii: CornerRadii.zero(), gradient: cg.clone() })
+                        }
+                        guard += 1
+                        if !rx { break }
+                        x += w
+                    }
+                    if !ry { break }
+                    y += h
+                }
+                cmds.push(DrawCommand.RestoreState)
+            }
+        }
+    }
+}
+
+priv fn adjust_shadow_radius(r: f64, spread: f64) -> f64 {
+    if r <= 0.0 {
+        return 0.0
+    }
+    if spread > 0.0 {
+        if r >= spread {
+            return r + spread
+        }
+        let ratio = r / spread - 1.0
+        return r + spread * (1.0 + ratio * ratio * ratio)
+    }
+    if spread < 0.0 {
+        let neg_s = -spread
+        if r >= neg_s {
+            return r + spread
+        }
+        let ratio = r / neg_s - 1.0
+        return std.f64.max(0.0, r + spread * (1.0 + ratio * ratio * ratio))
+    }
+    r
+}
+
+priv fn spread_radii(r: CornerRadii, spread: f64) -> CornerRadii {
+    let tl_y = if r.tl_y < 0.0f32 { r.tl } else { r.tl_y.to_f64() }
+    let tr_y = if r.tr_y < 0.0f32 { r.tr } else { r.tr_y.to_f64() }
+    let br_y = if r.br_y < 0.0f32 { r.br } else { r.br_y.to_f64() }
+    let bl_y = if r.bl_y < 0.0f32 { r.bl } else { r.bl_y.to_f64() }
+    CornerRadii.elliptical(
+        adjust_shadow_radius(r.tl, spread),
+        adjust_shadow_radius(r.tr, spread),
+        adjust_shadow_radius(r.br, spread),
+        adjust_shadow_radius(r.bl, spread),
+        adjust_shadow_radius(tl_y, spread),
+        adjust_shadow_radius(tr_y, spread),
+        adjust_shadow_radius(br_y, spread),
+        adjust_shadow_radius(bl_y, spread),
+    )
+}
+
+priv fn outline_expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
+    let tl_y = if r.tl_y < 0.0f32 { r.tl } else { r.tl_y.to_f64() }
+    let tr_y = if r.tr_y < 0.0f32 { r.tr } else { r.tr_y.to_f64() }
+    let br_y = if r.br_y < 0.0f32 { r.br } else { r.br_y.to_f64() }
+    let bl_y = if r.bl_y < 0.0f32 { r.bl } else { r.bl_y.to_f64() }
+    CornerRadii.elliptical(
+        if r.tl > 0.0 { std.f64.max(0.0, r.tl + delta) } else { 0.0 },
+        if r.tr > 0.0 { std.f64.max(0.0, r.tr + delta) } else { 0.0 },
+        if r.br > 0.0 { std.f64.max(0.0, r.br + delta) } else { 0.0 },
+        if r.bl > 0.0 { std.f64.max(0.0, r.bl + delta) } else { 0.0 },
+        if tl_y > 0.0 { std.f64.max(0.0, tl_y + delta) } else { 0.0 },
+        if tr_y > 0.0 { std.f64.max(0.0, tr_y + delta) } else { 0.0 },
+        if br_y > 0.0 { std.f64.max(0.0, br_y + delta) } else { 0.0 },
+        if bl_y > 0.0 { std.f64.max(0.0, bl_y + delta) } else { 0.0 },
+    )
 }
 
 priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
@@ -5274,6 +5610,51 @@ priv fn emit_border_miter_side(
     }
 }
 
+priv fn emit_curved_border_miter_side(
+    mut cmds: Vec<DrawCommand>,
+    side: BorderSide,
+    pts: [(f64, f64)],
+    outer_rect: Rect,
+    r_out: CornerRadii,
+    lx1: f64,
+    ly1: f64,
+    lx2: f64,
+    ly2: f64,
+) -> () {
+    if side.width <= 0.0 || side.style == BorderStyle.None || side.style == BorderStyle.Hidden || side.color.is_transparent() {
+        return
+    }
+    if side.style == BorderStyle.Solid || pts.is_empty() {
+        emit_border_miter_side(mut cmds, side, pts, lx1, ly1, lx2, ly2)
+        return
+    }
+    let ops: Vec<PathOp> = Vec.with_capacity<PathOp>(pts.len() + 1u64)
+    ops.push(PathOp.MoveTo { x: pts[0].0, y: pts[0].1 })
+    for i in 1..pts.len() {
+        ops.push(PathOp.LineTo { x: pts[i].0, y: pts[i].1 })
+    }
+    ops.push(PathOp.Close)
+    let bw = side.width
+    let ins = bw * 0.5
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipPath { ops: move ops, fill_rule: FillRule.NonZero })
+    if outer_rect.w > bw && outer_rect.h > bw {
+        cmds.push(DrawCommand.StrokeRect {
+            rect: Rect { x: outer_rect.x + ins, y: outer_rect.y + ins, w: outer_rect.w - bw, h: outer_rect.h - bw }
+            radii: shrink_radii(r_out, ins)
+            color: side.color
+            width: bw
+            style: side.style
+        })
+    } else {
+        cmds.push(DrawCommand.DrawLine {
+            x1: lx1, y1: ly1, x2: lx2, y2: ly2
+            color: side.color, width: bw, style: side.style
+        })
+    }
+    cmds.push(DrawCommand.RestoreState)
+}
+
 priv fn paint_collapsed_cell_borders(
     mut cmds: Vec<DrawCommand>,
     rect: Rect,
@@ -5409,14 +5790,14 @@ priv fn paint_borders_sides(
             (if br > 0.0 { x1 - rx_tr } else { x1 }, y0 + ry_tr),
             (if bl > 0.0 { x0 + rx_tl } else { x0 }, y0 + ry_tl),
         ]
-        emit_border_miter_side(mut cmds, border_top, top_pts, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5)
+        emit_curved_border_miter_side(mut cmds, border_top, top_pts, rect, r_out, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5)
 
         let bot_pts: [(f64, f64); 4] = [
             (x0, y1), (x1, y1),
             (if br > 0.0 { x1 - rx_br } else { x1 }, y1 - ry_br),
             (if bl > 0.0 { x0 + rx_bl } else { x0 }, y1 - ry_bl),
         ]
-        emit_border_miter_side(mut cmds, border_bottom, bot_pts, x0, y1 - bb * 0.5, x1, y1 - bb * 0.5)
+        emit_curved_border_miter_side(mut cmds, border_bottom, bot_pts, rect, r_out, x0, y1 - bb * 0.5, x1, y1 - bb * 0.5)
 
         let left_pts: [(f64, f64); 4] = [
             (x0, y0),
@@ -5424,7 +5805,7 @@ priv fn paint_borders_sides(
             (x0 + rx_bl, if bb > 0.0 { y1 - ry_bl } else { y1 }),
             (x0, y1),
         ]
-        emit_border_miter_side(mut cmds, border_left, left_pts, x0 + bl * 0.5, y0, x0 + bl * 0.5, y1)
+        emit_curved_border_miter_side(mut cmds, border_left, left_pts, rect, r_out, x0 + bl * 0.5, y0, x0 + bl * 0.5, y1)
 
         let right_pts: [(f64, f64); 4] = [
             (x1, y0),
@@ -5432,20 +5813,29 @@ priv fn paint_borders_sides(
             (x1 - rx_br, if bb > 0.0 { y1 - ry_br } else { y1 }),
             (x1, y1),
         ]
-        emit_border_miter_side(mut cmds, border_right, right_pts, x1 - br * 0.5, y0, x1 - br * 0.5, y1)
+        emit_curved_border_miter_side(mut cmds, border_right, right_pts, rect, r_out, x1 - br * 0.5, y0, x1 - br * 0.5, y1)
 
         cmds.push(DrawCommand.RestoreState)
         return
     }
 
-    emit_border_flat_edge(mut cmds, border_top, Rect { x: rect.x, y: rect.y, w: rect.w, h: bt }, rect.x, rect.y + bt * 0.5, rect.x + rect.w, rect.y + bt * 0.5)
-    emit_border_flat_edge(mut cmds, border_bottom, Rect { x: rect.x, y: rect.y + rect.h - bb, w: rect.w, h: bb }, rect.x, rect.y + rect.h - bb * 0.5, rect.x + rect.w, rect.y + rect.h - bb * 0.5)
-    emit_border_flat_edge(mut cmds, border_left, Rect { x: rect.x, y: rect.y, w: bl, h: rect.h }, rect.x + bl * 0.5, rect.y, rect.x + bl * 0.5, rect.y + rect.h)
-    emit_border_flat_edge(mut cmds, border_right, Rect { x: rect.x + rect.w - br, y: rect.y, w: br, h: rect.h }, rect.x + rect.w - br * 0.5, rect.y, rect.x + rect.w - br * 0.5, rect.y + rect.h)
+    // PNT-03: Sharp-cornered non-uniform borders draw diagonal mitered trapezoids (CSS triangles & translucent corners)
+    let x0 = rect.x
+    let y0 = rect.y
+    let x1 = rect.x + rect.w
+    let y1 = rect.y + rect.h
+    let top_pts: [(f64, f64); 4] = [(x0, y0), (x1, y0), (x1 - br, y0 + bt), (x0 + bl, y0 + bt)]
+    emit_border_miter_side(mut cmds, border_top, top_pts, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5)
+    let bot_pts: [(f64, f64); 4] = [(x0, y1), (x1, y1), (x1 - br, y1 - bb), (x0 + bl, y1 - bb)]
+    emit_border_miter_side(mut cmds, border_bottom, bot_pts, x0, y1 - bb * 0.5, x1, y1 - bb * 0.5)
+    let left_pts: [(f64, f64); 4] = [(x0, y0), (x0 + bl, y0 + bt), (x0 + bl, y1 - bb), (x0, y1)]
+    emit_border_miter_side(mut cmds, border_left, left_pts, x0 + bl * 0.5, y0, x0 + bl * 0.5, y1)
+    let right_pts: [(f64, f64); 4] = [(x1, y0), (x1 - br, y0 + bt), (x1 - br, y1 - bb), (x1, y1)]
+    emit_border_miter_side(mut cmds, border_right, right_pts, x1 - br * 0.5, y0, x1 - br * 0.5, y1)
 }
 
 priv enum PaintTask {
-    Enter { box: LayoutBox, depth: u32 }
+    Enter { box: LayoutBox, depth: u32, hoisted_clips: Vec<(Rect, CornerRadii)> = [] }
     FlushCollapsed
     Exit {
         rect: Rect
@@ -5455,6 +5845,7 @@ priv enum PaintTask {
         pushed_clip_path: bool
         pushed_transform: bool
         pushed_opacity: bool
+        hoisted_clip_count: u32 = 0u32
         pushed_line_baseline: bool = false
         is_collapsed_cell: bool
         is_table_box: bool
@@ -5481,14 +5872,61 @@ priv fn is_paint_barrier_style(st: ComputedStyle, z: i32) -> bool {
     let has_clip = !(st.clip_path is ClipPathSpec.None)
     z != Z_INDEX_AUTO
         || st.position == Position.Fixed
+        || st.position == Position.Sticky
         || st.opacity < 0.999
         || !st.transforms.is_empty()
         || has_clip
-        || st.overflow == Overflow.Hidden
+        || st.isolation_isolate
 }
 
 priv fn is_positioned_box(st: ComputedStyle) -> bool {
-    st.position == Position.Relative || st.position == Position.Absolute
+    st.position == Position.Relative || st.position == Position.Absolute || st.position == Position.Sticky
+}
+
+priv fn compute_box_overflow_clip(
+    b: LayoutBox,
+    st: ComputedStyle,
+    edge_pool: EdgePool,
+    extras: [LayoutExtra],
+) -> Option<(Rect, CornerRadii)> {
+    let ox = st.overflow_x
+    let oy = st.overflow_y
+    let ov = st.overflow
+    let clip_x = ox != Overflow.Visible
+        || oy == Overflow.Hidden || oy == Overflow.Auto || oy == Overflow.Scroll
+        || (ov != Overflow.Visible && ox == Overflow.Visible && oy == Overflow.Visible)
+    let clip_y = oy != Overflow.Visible
+        || ox == Overflow.Hidden || ox == Overflow.Auto || ox == Overflow.Scroll
+        || (ov != Overflow.Visible && ox == Overflow.Visible && oy == Overflow.Visible)
+    if !clip_x && !clip_y { return .None }
+    let has_extra = b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len()
+    let box_paint_raw = if b.kind == BoxKind.Table && has_extra {
+        if extras[b.extra_id.to_u64()].table_grid_rect is .Some(gr) { gr } else { b.rect }
+    } else {
+        b.rect
+    }
+    let paint_r = snap_rect_px(box_paint_raw)
+    if paint_r.w <= 0.0 || paint_r.h <= 0.0 { return .None }
+    let is_collapsed_table = b.kind == BoxKind.Table && st.border_collapse == BorderCollapse.Collapse
+    let border = if is_collapsed_table {
+        EdgeValues {
+            top: clamp_border_side(st.border_top).width
+            right: clamp_border_side(st.border_right).width
+            bottom: clamp_border_side(st.border_bottom).width
+            left: clamp_border_side(st.border_left).width
+        }
+    } else {
+        edge_pool.edges[b.edges_id.to_u64()].border
+    }
+    let radii = clamp_radii_to_rect(st.border_radius, paint_r)
+    let pad_r = inset_background_rect(paint_r, border)
+    if clip_x && clip_y {
+        .Some((pad_r, inset_radii(radii, border)))
+    } else if clip_x {
+        .Some((Rect { x: pad_r.x, y: -1.0e5, w: pad_r.w, h: 2.0e5 }, CornerRadii.zero()))
+    } else {
+        .Some((Rect { x: -1.0e5, y: pad_r.y, w: 2.0e5, h: pad_r.h }, CornerRadii.zero()))
+    }
 }
 
 priv fn subtree_has_layer_boxes(
@@ -5504,7 +5942,7 @@ priv fn subtree_has_layer_boxes(
         let b = boxes[i]
         let z = box_z_index(b, extras)
         let st = style_pool.styles[b.style_id.to_u64()]
-        if z != Z_INDEX_AUTO || is_positioned_box(st) || st.float != FloatKind.None {
+        if z != Z_INDEX_AUTO || is_positioned_box(st) || st.float != FloatKind.None || is_paint_barrier_style(st, z) {
             return true
         }
         if !b.children.is_empty() && !is_paint_barrier_style(st, z) {
@@ -5519,11 +5957,13 @@ priv fn subtree_has_layer_boxes(
 priv fn extract_stacking_layers(
     move boxes: Vec<LayoutBox>,
     style_pool: StylePool,
+    edge_pool: EdgePool,
     extras: [LayoutExtra],
-    mut neg_layers: Vec<(i32, LayoutBox)>,
-    mut float_layers: Vec<LayoutBox>,
-    mut zero_pos_layers: Vec<LayoutBox>,
-    mut pos_layers: Vec<(i32, LayoutBox)>,
+    mut anc_clips: Vec<(Rect, CornerRadii)>,
+    mut neg_layers: Vec<(i32, LayoutBox, Vec<(Rect, CornerRadii)>)>,
+    mut float_layers: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)>,
+    mut zero_pos_layers: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)>,
+    mut pos_layers: Vec<(i32, LayoutBox, Vec<(Rect, CornerRadii)>)>,
     depth: u32,
 ) -> Vec<LayoutBox> {
     let normal: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(boxes.len())
@@ -5533,50 +5973,74 @@ priv fn extract_stacking_layers(
         let zn = if z_set { z } else { 0 }
         let st = style_pool.styles[b.style_id.to_u64()]
         if zn < 0 {
-            neg_layers.push((zn, move b))
+            neg_layers.push((zn, move b, anc_clips.clone()))
         } else if zn > 0 {
-            pos_layers.push((zn, move b))
+            pos_layers.push((zn, move b, anc_clips.clone()))
         } else {
             let barrier = is_paint_barrier_style(st, z)
-            if is_positioned_box(st) || z_set {
+            if is_positioned_box(st) || z_set || barrier {
                 if !barrier && !b.children.is_empty() && depth + 1u32 < MAX_PAGINATE_DEPTH {
-                    let sub_zero: Vec<LayoutBox> = []
-                    let sub_float: Vec<LayoutBox> = []
+                    let pushed_clip = false
+                    if compute_box_overflow_clip(b, st, edge_pool, extras) is .Some(cr) {
+                        anc_clips.push(cr)
+                        pushed_clip = true
+                    }
+                    let sub_zero: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)> = []
+                    let sub_float: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)> = []
                     let kids = std.mem.take(mut b.children)
                     b.children = extract_stacking_layers(
-                        move kids, style_pool, extras,
+                        move kids, style_pool, edge_pool, extras, mut anc_clips,
                         mut neg_layers, mut sub_float, mut sub_zero, mut pos_layers, depth + 1u32,
                     )
-                    for sf in move sub_float {
-                        b.children.push(move sf)
+                    if pushed_clip {
+                        let _ = try { anc_clips.pop()? } catch { std.NotFound { .. } => (Rect.zero(), CornerRadii.zero()) }
                     }
-                    zero_pos_layers.push(move b)
+                    for sf in move sub_float {
+                        b.children.push(move sf.0)
+                    }
+                    zero_pos_layers.push((move b, anc_clips.clone()))
                     for sz in move sub_zero {
                         zero_pos_layers.push(move sz)
                     }
                 } else {
-                    zero_pos_layers.push(move b)
+                    zero_pos_layers.push((move b, anc_clips.clone()))
                 }
             } else if st.float != FloatKind.None {
                 if !barrier && !b.children.is_empty() && depth + 1u32 < MAX_PAGINATE_DEPTH {
-                    let sub_float: Vec<LayoutBox> = []
+                    let pushed_clip = false
+                    if compute_box_overflow_clip(b, st, edge_pool, extras) is .Some(cr) {
+                        anc_clips.push(cr)
+                        pushed_clip = true
+                    }
+                    let sub_float: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)> = []
                     let kids = std.mem.take(mut b.children)
                     b.children = extract_stacking_layers(
-                        move kids, style_pool, extras,
+                        move kids, style_pool, edge_pool, extras, mut anc_clips,
                         mut neg_layers, mut sub_float, mut zero_pos_layers, mut pos_layers, depth + 1u32,
                     )
+                    if pushed_clip {
+                        let _ = try { anc_clips.pop()? } catch { std.NotFound { .. } => (Rect.zero(), CornerRadii.zero()) }
+                    }
                     for sf in move sub_float {
-                        b.children.push(move sf)
+                        b.children.push(move sf.0)
                     }
                 }
-                float_layers.push(move b)
+                float_layers.push((move b, anc_clips.clone()))
             } else {
                 if !barrier && !b.children.is_empty() && depth + 1u32 < MAX_PAGINATE_DEPTH {
+                    let pushed_clip = false
+                    if compute_box_overflow_clip(b, st, edge_pool, extras) is .Some(cr) {
+                        anc_clips.push(cr)
+                        pushed_clip = true
+                    }
                     let kids = std.mem.take(mut b.children)
                     b.children = extract_stacking_layers(
-                        move kids, style_pool, extras,
+                        move kids, style_pool, edge_pool, extras, mut anc_clips,
                         mut neg_layers, mut float_layers, mut zero_pos_layers, mut pos_layers, depth + 1u32,
                     )
+                    if pushed_clip {
+                        let _ = try { anc_clips.pop()? } catch { std.NotFound { .. } => (Rect.zero(), CornerRadii.zero()) }
+                    }
                 }
                 normal.push(move b)
             }
@@ -5603,9 +6067,30 @@ priv fn push_children_reverse_tasks(
     }
 }
 
+priv fn push_clipped_reverse_tasks(
+    mut stack: Vec<PaintTask>,
+    move items: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)>,
+    depth: u32,
+) -> () {
+    let n = items.len()
+    if n == 0u64 || depth >= MAX_PAGINATE_DEPTH {
+        return
+    }
+    let slots: Vec<Option<(LayoutBox, Vec<(Rect, CornerRadii)>)>> = Vec.with_capacity<Option<(LayoutBox, Vec<(Rect, CornerRadii)>)>>(n)
+    for item in move items {
+        slots.push(.Some(move item))
+    }
+    for ri in 0..n {
+        let idx = n - 1u64 - ri
+        if std.mem.take(mut slots[idx]) is .Some((cb, clips)) {
+            stack.push(PaintTask.Enter { box: move cb, depth, hoisted_clips: move clips })
+        }
+    }
+}
+
 priv fn push_z_pairs_sorted_tasks(
     mut stack: Vec<PaintTask>,
-    move pairs: Vec<(i32, LayoutBox)>,
+    move pairs: Vec<(i32, LayoutBox, Vec<(Rect, CornerRadii)>)>,
     depth: u32,
 ) -> () {
     let n = pairs.len()
@@ -5626,14 +6111,14 @@ priv fn push_z_pairs_sorted_tasks(
         }
         idxs[j] = cur
     }
-    let slots: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(n)
+    let slots: Vec<Option<(LayoutBox, Vec<(Rect, CornerRadii)>)>> = Vec.with_capacity<Option<(LayoutBox, Vec<(Rect, CornerRadii)>)>>(n)
     for pair in move pairs {
-        slots.push(.Some(move pair.1))
+        slots.push(.Some((move pair.1, move pair.2)))
     }
     for ri in 0..n {
         let idx = idxs[n - 1u64 - ri]
-        if std.mem.take(mut slots[idx]) is .Some(cb) {
-            stack.push(PaintTask.Enter { box: move cb, depth })
+        if std.mem.take(mut slots[idx]) is .Some((cb, clips)) {
+            stack.push(PaintTask.Enter { box: move cb, depth, hoisted_clips: move clips })
         }
     }
 }
@@ -5642,6 +6127,7 @@ priv fn push_stacking_context_tasks(
     mut stack: Vec<PaintTask>,
     move children: Vec<LayoutBox>,
     style_pool: StylePool,
+    edge_pool: EdgePool,
     extras: [LayoutExtra],
     depth: u32,
 ) -> () {
@@ -5653,34 +6139,38 @@ priv fn push_stacking_context_tasks(
         push_children_reverse_tasks(mut stack, move children, depth)
         return
     }
-    let neg_layers: Vec<(i32, LayoutBox)> = []
-    let float_layers: Vec<LayoutBox> = []
-    let zero_pos_layers: Vec<LayoutBox> = []
-    let pos_layers: Vec<(i32, LayoutBox)> = []
+    let anc_clips: Vec<(Rect, CornerRadii)> = []
+    let neg_layers: Vec<(i32, LayoutBox, Vec<(Rect, CornerRadii)>)> = []
+    let float_layers: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)> = []
+    let zero_pos_layers: Vec<(LayoutBox, Vec<(Rect, CornerRadii)>)> = []
+    let pos_layers: Vec<(i32, LayoutBox, Vec<(Rect, CornerRadii)>)> = []
     let normal_flow = extract_stacking_layers(
-        move children, style_pool, extras,
+        move children, style_pool, edge_pool, extras, mut anc_clips,
         mut neg_layers, mut float_layers, mut zero_pos_layers, mut pos_layers, 0u32,
     )
     let has_neg = !neg_layers.is_empty()
     let has_upper = !float_layers.is_empty() || !zero_pos_layers.is_empty() || !pos_layers.is_empty()
     // Push in reverse CSS 2.1 Appendix E order onto LIFO stack:
-    // 1. z > 0 -> 2. z == 0 positioned (tree order) -> 3. floats -> 4. normal flow -> 5. z < 0
+    // 1. z > 0 -> 2. z == 0 positioned/stacking-contexts (tree order) -> 3. floats -> 4. normal flow -> 5. z < 0
     push_z_pairs_sorted_tasks(mut stack, move pos_layers, depth)
     if !zero_pos_layers.is_empty() {
         let zn = zero_pos_layers.len()
-        let zslots = wrap_box_slots(move zero_pos_layers)
+        let zslots: Vec<Option<(LayoutBox, Vec<(Rect, CornerRadii)>)>> = Vec.with_capacity<Option<(LayoutBox, Vec<(Rect, CornerRadii)>)>>(zn)
+        for item in move zero_pos_layers {
+            zslots.push(.Some(move item))
+        }
         for ri in 0..zn {
             let idx = zn - 1u64 - ri
-            if std.mem.take(mut zslots[idx]) is .Some(zb) {
+            if std.mem.take(mut zslots[idx]) is .Some((zb, clips)) {
                 if zb.kind == BoxKind.TableCell {
                     stack.push(PaintTask.FlushCollapsed)
                 }
-                stack.push(PaintTask.Enter { box: move zb, depth })
+                stack.push(PaintTask.Enter { box: move zb, depth, hoisted_clips: move clips })
             }
         }
     }
     if !float_layers.is_empty() {
-        push_children_reverse_tasks(mut stack, move float_layers, depth)
+        push_clipped_reverse_tasks(mut stack, move float_layers, depth)
     }
     if has_upper {
         stack.push(PaintTask.FlushCollapsed)
@@ -5689,6 +6179,39 @@ priv fn push_stacking_context_tasks(
     if has_neg {
         stack.push(PaintTask.FlushCollapsed)
         push_z_pairs_sorted_tasks(mut stack, move neg_layers, depth)
+    }
+}
+
+priv fn collect_box_text_runs_for_clip(
+    b: LayoutBox,
+    edge_pool: EdgePool,
+    run_pool: TextRunPool,
+    fonts: FontRegistry,
+    pushed_transform: bool,
+    mut out: Vec<TextRun>,
+    depth: u32,
+) -> () {
+    if depth >= 32u32 { return }
+    let box_e = edge_pool.edges[b.edges_id.to_u64()]
+    let paint_r = snap_rect_px(b.rect)
+    let rs = b.run_start.to_u64()
+    let rl = b.run_len.to_u64()
+    for ri in 0..rl {
+        let r_idx = rs + ri
+        if r_idx >= run_pool.len() { break }
+        let run = run_pool.materialize(r_idx)
+        if !pushed_transform && fonts.is_truetype(run.font_id) {
+            if b.kind == BoxKind.Inline && box_e.padding.top > 0.0 {
+                let asc = fonts.ascent_pt(run.font_id, run.font_size)
+                run.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
+            } else if run.snap_y {
+                run.y = blink_snap_px_pt(run.y)
+            }
+        }
+        out.push(move run)
+    }
+    for ci in 0..b.children.len() {
+        collect_box_text_runs_for_clip(b.children[ci], edge_pool, run_pool, fonts, pushed_transform, mut out, depth + 1u32)
     }
 }
 
@@ -6096,15 +6619,24 @@ priv fn run_paint_stack(
         }
         let .Some(task) = task_opt else { break }
         match task {
-            PaintTask.Enter { box: b, depth } => {
+            PaintTask.Enter { box: b, depth, hoisted_clips } => {
                 if depth >= MAX_PAGINATE_DEPTH {
                     continue
                 }
                 let sid = b.style_id.to_u64()
                 // Empty overflow clips suppress the whole subtree, including
                 // text commands that would otherwise survive PDF extraction.
-                if style_pool.styles[sid].overflow == Overflow.Hidden && (b.rect.w <= 0.0 || b.rect.h <= 0.0) {
+                if (style_pool.styles[sid].overflow != Overflow.Visible
+                    || style_pool.styles[sid].overflow_x != Overflow.Visible
+                    || style_pool.styles[sid].overflow_y != Overflow.Visible)
+                    && (b.rect.w <= 0.0 || b.rect.h <= 0.0)
+                {
                     continue
+                }
+                let hoisted_clip_count: u32 = hoisted_clips.len().to_u32()
+                for hci in 0..hoisted_clips.len() {
+                    cmds.push(DrawCommand.SaveState)
+                    cmds.push(DrawCommand.ClipRect { rect: hoisted_clips[hci].0, radii: hoisted_clips[hci].1 })
                 }
                 let opacity_v = style_pool.styles[sid].opacity
                 let pushed_opacity = opacity_v < 0.999
@@ -6190,7 +6722,7 @@ priv fn run_paint_stack(
                     let edges = edge_pool.edges[b.edges_id.to_u64()]
                     let origin = inset_background_rect(box_paint_raw, edges.border)
                     let clip = style_pool.styles[sid].background_clip
-                    if clip != BackgroundClip.BorderBox {
+                    if clip != BackgroundClip.BorderBox && clip != BackgroundClip.Text {
                         bg_r = snap_rect_px(if clip == BackgroundClip.ContentBox { inset_background_rect(origin, edges.padding) } else { origin })
                         bg_rad = inset_radii(radii, edges.border)
                         if clip == BackgroundClip.ContentBox { bg_rad = inset_radii(bg_rad, edges.padding) }
@@ -6214,9 +6746,30 @@ priv fn run_paint_stack(
                             0u32, 0xFFFF_FFFFu32, if has_extra { b.extra_id } else { BOX_EXTRA_NONE },
                             style_pool, extras.view_of(),
                         )
+                    } else if clip == BackgroundClip.Text {
+                        // PNT-12: background-clip: text paints box background through glyph outlines via PDF `7 Tr`
+                        let clip_runs: Vec<TextRun> = []
+                        collect_box_text_runs_for_clip(b, edge_pool, run_pool, fonts, pushed_transform, mut clip_runs, 0u32)
+                        if !clip_runs.is_empty() {
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.ClipText { runs: move clip_runs })
+                            if !style_pool.styles[sid].background_color.is_transparent() {
+                                cmds.push(DrawCommand.FillRect {
+                                    rect: bg_r
+                                    radii: bg_rad
+                                    color: style_pool.styles[sid].background_color
+                                })
+                            }
+                            paint_all_background_layers(
+                                mut cmds, style_pool.styles[sid],
+                                if has_extra { b.extra_id } else { BOX_EXTRA_NONE }, extras.view_of(),
+                                box_paint_raw, edges, radii, bg_r, bg_rad, false,
+                            )
+                            cmds.push(DrawCommand.RestoreState)
+                        }
                     } else {
                         if !style_pool.styles[sid].background_color.is_transparent()
-                            && !(style_pool.styles[sid].overflow == Overflow.Hidden && !radii.is_zero()
+                            && !(style_pool.styles[sid].overflow != Overflow.Visible && !radii.is_zero()
                                 && !is_collapsed_table
                                 && borders_sides_are_uniform(style_pool.styles[sid].border_top, style_pool.styles[sid].border_right,
                                     style_pool.styles[sid].border_bottom, style_pool.styles[sid].border_left)
@@ -6228,35 +6781,17 @@ priv fn run_paint_stack(
                                 color: style_pool.styles[sid].background_color
                             })
                         }
-                        let clip_gradient = clip == BackgroundClip.ContentBox
-                            && (style_pool.styles[sid].background_gradient.is_some() || style_pool.styles[sid].background_radial_gradient.is_some())
-                        let gradient_rect = bg_r
-                        if clip_gradient {
-                            cmds.push(DrawCommand.SaveState)
-                            cmds.push(DrawCommand.ClipRect { rect: bg_r, radii: bg_rad })
-                            gradient_rect = snap_rect_px(origin)
-                        }
-                        if style_pool.styles[sid].background_gradient is .Some(grad) {
-                            cmds.push(DrawCommand.FillLinearGradient {
-                                rect: gradient_rect
-                                radii: bg_rad
-                                gradient: grad.clone()
-                            })
-                        }
-                        if style_pool.styles[sid].background_radial_gradient is .Some(rgrad) {
-                            cmds.push(DrawCommand.FillRadialGradient {
-                                rect: gradient_rect
-                                radii: bg_rad
-                                gradient: rgrad.clone()
-                            })
-                        }
-                        if clip_gradient { cmds.push(DrawCommand.RestoreState) }
-                        if has_extra && !extras[b.extra_id.to_u64()].background_tiles.is_empty() {
-                            paint_background_layers(mut cmds, extras[b.extra_id.to_u64()], origin, bg_r, bg_rad, style_pool.styles[sid])
-                        }
+                        paint_all_background_layers(
+                            mut cmds, style_pool.styles[sid],
+                            if has_extra { b.extra_id } else { BOX_EXTRA_NONE }, extras.view_of(),
+                            box_paint_raw, edges, radii, bg_r, bg_rad, false,
+                        )
                     }
                     if !style_pool.styles[sid].box_shadows.is_empty() {
-                        paint_inset_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
+                        // PNT-06: Inset box-shadow clips strictly to the rounded padding-box!
+                        let inset_pad_r = snap_rect_px(inset_background_rect(box_paint_raw, edges.border))
+                        let inset_pad_rad = clamp_radii_to_rect(inset_radii(radii, edges.border), inset_pad_r)
+                        paint_inset_box_shadows(mut cmds, inset_pad_r, inset_pad_rad, style_pool.styles[sid].box_shadows.view_of())
                     }
                 }
 
@@ -6266,32 +6801,12 @@ priv fn run_paint_stack(
                     let st = style_pool.styles[sid]
                     paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
                 }
-                let clip_overflow = (style_pool.styles[sid].overflow == Overflow.Hidden
-                    || (b.kind == BoxKind.Image
-                        && (!radii.is_zero()
-                            || style_pool.styles[sid].object_fit == ObjectFit.Cover
-                            || style_pool.styles[sid].object_fit == ObjectFit.None)))
-                    && paint_r.w > 0.0
-                    && paint_r.h > 0.0
+                let ov_clip_opt = compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
+                let clip_overflow = ov_clip_opt.is_some()
                 if pushed_line_baseline {
                     let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
                 }
-                if clip_overflow {
-                    // TBL-19: For border-collapse: collapse tables with overflow: hidden, Blink clips
-                    // children & collapsed borders to the padding box inset by the table's CSS border widths.
-                    let st = style_pool.styles[sid]
-                    let border = if is_collapsed_table {
-                        EdgeValues {
-                            top: clamp_border_side(st.border_top).width
-                            right: clamp_border_side(st.border_right).width
-                            bottom: clamp_border_side(st.border_bottom).width
-                            left: clamp_border_side(st.border_left).width
-                        }
-                    } else {
-                        edge_pool.edges[b.edges_id.to_u64()].border
-                    }
-                    let clip_rect = inset_background_rect(paint_r, border)
-                    let clip_radii = inset_radii(radii, border)
+                if ov_clip_opt is .Some((clip_rect, clip_radii)) {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: clip_rect, radii: clip_radii })
                 }
@@ -6299,18 +6814,32 @@ priv fn run_paint_stack(
                 if visible {
                     if has_extra {
                         let eidx = b.extra_id.to_u64()
+                        let is_replaced_img = b.kind == BoxKind.Image || (b.flags & BOX_FLAG_SVG_IMG) != 0u8
+                        let img_edges = edge_pool.edges[b.edges_id.to_u64()]
                         if extras[eidx].image_id is .Some(img_id) {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let img_r = if pushed_transform { cr } else { snap_rect_px(cr) }
+                            // PNT-08: Clip replaced <img> strictly to its content box (border + padding inset)
+                            let cbox_r = inset_background_rect(inset_background_rect(paint_r, img_edges.border), img_edges.padding)
+                            let cbox_rad = inset_radii(inset_radii(radii, img_edges.border), img_edges.padding)
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.ClipRect { rect: cbox_r, radii: cbox_rad })
                             if b.tag_id != 0u32 { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
                             cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: img_r })
                             if b.tag_id != 0u32 { cmds.push(DrawCommand.EndFigure) }
+                            cmds.push(DrawCommand.RestoreState)
                         }
 
                         if !extras[eidx].svg_commands.is_empty() {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let svg_cmds = std.mem.take(mut extras[eidx].svg_commands)
                             let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u8
+                            if is_replaced_img {
+                                let cbox_r = inset_background_rect(inset_background_rect(paint_r, img_edges.border), img_edges.padding)
+                                let cbox_rad = inset_radii(inset_radii(radii, img_edges.border), img_edges.padding)
+                                cmds.push(DrawCommand.SaveState)
+                                cmds.push(DrawCommand.ClipRect { rect: cbox_r, radii: cbox_rad })
+                            }
                             if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
                             cmds.push(DrawCommand.SaveState)
                             let sx = if pushed_transform && !is_pure_translate {
@@ -6337,6 +6866,9 @@ priv fn run_paint_stack(
                             }
                             cmds.push(DrawCommand.RestoreState)
                             if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.EndFigure) }
+                            if is_replaced_img {
+                                cmds.push(DrawCommand.RestoreState)
+                            }
                         }
                     }
 
@@ -6449,6 +6981,7 @@ priv fn run_paint_stack(
                     pushed_clip_path
                     pushed_transform
                     pushed_opacity
+                    hoisted_clip_count
                     pushed_line_baseline
                     is_collapsed_cell
                     is_table_box
@@ -6460,7 +6993,7 @@ priv fn run_paint_stack(
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
                 if is_barrier {
-                    push_stacking_context_tasks(mut stack, move kids, style_pool, extras.view_of(), depth + 1u32)
+                    push_stacking_context_tasks(mut stack, move kids, style_pool, edge_pool, extras.view_of(), depth + 1u32)
                 } else {
                     push_children_reverse_tasks(mut stack, move kids, depth + 1u32)
                 }
@@ -6482,6 +7015,7 @@ priv fn run_paint_stack(
                 pushed_clip_path,
                 pushed_transform,
                 pushed_opacity,
+                hoisted_clip_count,
                 pushed_line_baseline,
                 is_collapsed_cell,
                 is_table_box,
@@ -6529,7 +7063,7 @@ priv fn run_paint_stack(
                         w: std.f64.max(0.0, rect.w + expand * 2.0)
                         h: std.f64.max(0.0, rect.h + expand * 2.0)
                     }
-                    let orad = if radii.is_zero() { CornerRadii.zero() } else { expand_radii(radii, expand) }
+                    let orad = if radii.is_zero() { CornerRadii.zero() } else { outline_expand_radii(radii, expand) }
                     cmds.push(DrawCommand.StrokeRect {
                         rect: orect
                         radii: orad
@@ -6546,6 +7080,9 @@ priv fn run_paint_stack(
                 }
                 if pushed_opacity {
                     cmds.push(DrawCommand.EndOpacityGroup)
+                }
+                for _ in 0..hoisted_clip_count {
+                    cmds.push(DrawCommand.RestoreState)
                 }
             }
         }
@@ -6569,7 +7106,7 @@ priv fn paint_box(
     images: [DecodedImage],
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_stacking_context_tasks(mut stack, [move b], style_pool, extras.view_of(), 0u32)
+    push_stacking_context_tasks(mut stack, [move b], style_pool, edge_pool, extras.view_of(), 0u32)
     run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 }
 
@@ -6584,7 +7121,7 @@ priv fn paint_children_z_ordered(
     images: [DecodedImage],
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_stacking_context_tasks(mut stack, move children, style_pool, extras.view_of(), 0u32)
+    push_stacking_context_tasks(mut stack, move children, style_pool, edge_pool, extras.view_of(), 0u32)
     run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 }
 
@@ -6978,6 +7515,8 @@ priv struct BuiltPagination {
     page_links: Vec<Vec<LinkAnnotation>>
     outlines: Vec<OutlineEntry>
     canvas_bg: Color
+    canvas_bg_style_id: u32 = STYLE_NONE
+    canvas_bg_extra_id: u32 = BOX_EXTRA_NONE
     style_pool: StylePool
     edge_pool: EdgePool
     run_pool: TextRunPool
@@ -7007,13 +7546,20 @@ priv fn paginate_into_builders_impl(
         Direction.Ltr
     }
     let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.extra_id)
-    // CSS Backgrounds 3 §2.11.2: propagate <body> / root canvas background to the page area on every page
-    let root_sid_u = root_box.style_id.to_u64()
-    if root_sid_u < p.style_pool.styles.len() && !p.style_pool.styles[root_sid_u].background_color.is_transparent() {
-        p.canvas_bg = p.style_pool.styles[root_sid_u].background_color
-        let cleared = p.style_pool.get(root_box.style_id)
-        cleared.background_color = Color.transparent()
-        root_box.style_id = p.style_pool.intern(move cleared)
+    // PNT-01: CSS Backgrounds 3 §2.11.2 root canvas background propagation (from <html> or <body>)
+    if root_box.extra_id != BOX_EXTRA_NONE && root_box.extra_id.to_u64() < p.extras.len()
+        && p.extras[root_box.extra_id.to_u64()].canvas_bg_style_id != STYLE_NONE
+    {
+        p.canvas_bg_style_id = p.extras[root_box.extra_id.to_u64()].canvas_bg_style_id
+        p.canvas_bg_extra_id = p.extras[root_box.extra_id.to_u64()].canvas_bg_extra_id
+    } else {
+        let root_sid_u = root_box.style_id.to_u64()
+        if root_sid_u < p.style_pool.styles.len() && !p.style_pool.styles[root_sid_u].background_color.is_transparent() {
+            p.canvas_bg = p.style_pool.styles[root_sid_u].background_color
+            let cleared = p.style_pool.get(root_box.style_id)
+            cleared.background_color = Color.transparent()
+            root_box.style_id = p.style_pool.intern(move cleared)
+        }
     }
     if enable_streaming {
         p.stream_active = true
@@ -7043,8 +7589,23 @@ priv fn paginate_into_builders_impl(
     if has_visible_chrome(root_box, p.style_pool, p.edge_pool, p.extras.view_of()) || root_box.run_len > 0u16
         || p.style_pool.styles[root_box.style_id.to_u64()].clone_decoration
     {
+        // POS-03: Separate ICB-positioned abspos children before placing <body> so they stay in page-content coords!
+        let icb_abs: Vec<LayoutBox> = []
+        let kept_kids: Vec<LayoutBox> = []
+        let orig_kids = std.mem.take(mut root_box.children)
+        for ch in move orig_kids {
+            if (ch.flags & BOX_FLAG_ICB_ABS) != 0u8 {
+                icb_abs.push(move ch)
+            } else {
+                kept_kids.push(move ch)
+            }
+        }
+        root_box.children = move kept_kids
         p.cursor_y = p.cursor_y + root_mt
         p.place_box(move root_box, root_x, fixed_boxes, fonts, images)
+        for ab in move icb_abs {
+            p.place_box(move ab, 0.0, fixed_boxes, fonts, images)
+        }
     } else {
         record_box_own_metadata(mut p, root_box, 0u32, p.page_origin_y() + root_mt)
         let prev_end_y = box_content_rect(root_box, p.edge_pool, p.extras.view_of()).y
@@ -7063,6 +7624,7 @@ priv fn paginate_into_builders_impl(
             let csid = child.style_id.to_u64()
             let c_pos = p.style_pool.styles[csid].position
             let c_brk_after = p.style_pool.styles[csid].break_after
+            let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
             if c_pos != Position.Absolute && c_pos != Position.Fixed {
                 let gap = child.rect.y - prev_end_y
                 if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
@@ -7094,7 +7656,7 @@ priv fn paginate_into_builders_impl(
                     p.advance_page()
                 }
             }
-            p.place_box(move child, root_x, fixed_boxes, fonts, images)
+            p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes, fonts, images)
             flush_ready_pages(mut p, fixed_boxes, fonts, images, p.cur_page.to_u64())
             i = i + 1u64
         }
@@ -7132,6 +7694,8 @@ priv fn paginate_into_builders_impl(
         page_links: move page_links
         outlines: move p.outlines
         canvas_bg: p.canvas_bg
+        canvas_bg_style_id: p.canvas_bg_style_id
+        canvas_bg_extra_id: p.canvas_bg_extra_id
         style_pool: move p.style_pool
         edge_pool: move p.edge_pool
         run_pool: move p.run_pool
@@ -7154,8 +7718,7 @@ priv fn box_tree_needs_writer_objects(
     for i in 0..boxes.len() {
         let sid = boxes[i].style_id.to_u64()
         if style_pool.styles[sid].opacity < 0.999
-            || style_pool.styles[sid].background_gradient.is_some()
-            || style_pool.styles[sid].background_radial_gradient.is_some()
+            || style_needs_writer_bg(style_pool.styles[sid])
         {
             return true
         }
@@ -7201,13 +7764,15 @@ priv fn paint_single_page_builder(
     mut fonts: FontRegistry,
     images: [DecodedImage],
     canvas_bg: Color,
+    canvas_bg_style_id: u32,
+    canvas_bg_extra_id: u32,
     mut cmds: Vec<DrawCommand>,
 ) -> (f64, f64) {
     let pw = pb.spec.width
     let ph = pb.spec.height
 
-    // Optional @page background fill + propagated <body> canvas background
-    begin_page_content(mut cmds, pb, canvas_bg)
+    // Optional @page background fill + propagated <html>/<body> canvas background
+    begin_page_content(mut cmds, pb, canvas_bg, canvas_bg_style_id, canvas_bg_extra_id, style_pool, extras.view_of())
 
     let saved_runs = run_pool.len()
     let saved_extras = extras.len()
@@ -7291,6 +7856,8 @@ pub fn paginate_document_with_images(
             mut fonts,
             images,
             built.canvas_bg,
+            built.canvas_bg_style_id,
+            built.canvas_bg_extra_id,
             mut cmds,
         )
         out_pages.push(PageDisplayList {
