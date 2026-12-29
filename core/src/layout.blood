@@ -79,6 +79,7 @@ pub struct LazyTableContext {
     after_styles: Map<u32, u32>
     viewport_w: f64
     viewport_h: f64
+    initial_cb: Rect
     sections: Vec<LazyTableSection>
     cell_style_cache: Vec<CellStyleCacheEntry>
     sid_font_cache: Vec<SidFontMetrics>
@@ -138,6 +139,7 @@ priv struct FloatExclusion {
 priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
+    print_reflow: bool = false
     dom: DomTree
     styled: StyledTree
     edges: EdgePool
@@ -145,6 +147,7 @@ priv struct LayoutState {
     extras: Vec<LayoutExtra>
     viewport_w: f64
     viewport_h: f64
+    initial_cb: Rect
     named_page_dims: Vec<(str, f64, f64)>
     images: Vec<DecodedImage>
     image_cache: Map<str, u32>
@@ -1222,6 +1225,9 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     } else {
         0u8
     }
+    if !state.styled.pool.styles[b.style_id.to_u64()].anchor_name.is_empty() {
+        let _ = box_extra_ensure(mut b, mut state.extras)
+    }
     if z == Z_INDEX_AUTO && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 {
         return
     }
@@ -1415,6 +1421,16 @@ priv fn measure_text_intrinsic(
         let line = lines[li]
         let lw = measure_text_with_fallback(fonts, font_id, s, line)
         max_line = std.f64.max(max_line, lw)
+        // Unlike break-word, anywhere adds opportunities to min-content sizing.
+        if s.overflow_wrap_anywhere || s.word_break_all {
+            let i = 0u64
+            while i < line.len() {
+                let (_, step) = layout_utf8_next(line, i)
+                max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, line[i..i + step]))
+                i += step
+            }
+            continue
+        }
         let words = split_ascii_byte(line, ' ')
         for wi in 0..words.len() {
             let word = words[wi]
@@ -1548,7 +1564,7 @@ priv fn measure_node_intrinsic_impl(
     // Explicit Pt width short-circuits intrinsic width (skipped for a table cell's own width,
     // which sets preferred/fixed column width rather than hard min-content width per CSS Tables 3).
     if !ignore_self_width && s.width.kind == LengthKind.Pt {
-        let cw = to_content_w(s, s.width.value, pad, border)
+        let cw = to_content_w(s, blink_layout_unit_trunc_pt(s.width.value), pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
@@ -3079,13 +3095,14 @@ priv fn push_text_atoms_impl(
     }
 }
 
-priv fn push_inline_fixed_box(mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, inherited_href: str) -> () {
+priv fn push_fixed_box(mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, inherited_href: str) -> () {
     let fb = position_absolute_box(
         mut state,
         mut fonts,
         node_id,
-        Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
+        state.initial_cb,
         inherited_href,
+        [],
     )
     state.fixed_boxes.push(move fb)
 }
@@ -3363,7 +3380,7 @@ priv fn collect_inline_atoms_inner(
         return
     }
     if pos == Position.Fixed {
-        push_inline_fixed_box(mut state, mut fonts, node_id, inherited_href)
+        push_fixed_box(mut state, mut fonts, node_id, inherited_href)
         return
     }
     if pos == Position.Absolute {
@@ -3784,7 +3801,15 @@ priv fn layout_inline_atoms_with_floats(
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
             let is_break_all = a.props.word_break_all || bs_word_break_all
-            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
+            // A narrow column can overflow into its neighbour without ever
+            // reaching the page edge, even at maximum print expansion.
+            // For full-width pre-wrap, prefer shrinking first. On reflow a
+            // word glued across styled spans may still overrun the page.
+            let pre_wrap = a.props.white_space == WhiteSpace.PreWrap
+                && (from_rem || line_limit * 1.5 < state.initial_cb.w
+                    || item_w > state.viewport_w * 1.5
+                    || (state.print_reflow && (cur_w > 0.0 || item_w > state.initial_cb.w)))
+            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap || pre_wrap
 
             if can_wrap_here && cur_w + item_w > line_limit + 0.01 {
                 if cur_len > line_start
@@ -5029,17 +5054,88 @@ priv fn resolve_abs_y(
     }
 }
 
+priv fn collect_position_anchors(
+    pool: StylePool,
+    boxes: [LayoutBox],
+    mut anchors: Vec<(str, Rect, u32)>,
+    depth: u32,
+) -> () {
+    if depth >= MAX_LAYOUT_DEPTH { return }
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let name = pool.styles[b.style_id.to_u64()].anchor_name
+        if !name.is_empty() && b.kind != BoxKind.TextLine {
+            anchors.push((name.clone(), b.rect, b.extra_id))
+        }
+        collect_position_anchors(pool, b.children.view_of(), mut anchors, depth + 1u32)
+    }
+}
+
+// Evaluate non-linear percentages and named anchor insets in the coordinate
+// system of the final containing block, before sizing the positioned box.
+priv fn resolve_position_expressions(
+    mut state: LayoutState,
+    sid: u32,
+    cb: Rect,
+    siblings: [LayoutBox],
+) -> (u32, Option<(u32, f64)>) {
+    if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return (sid, .None) }
+    let top_anchor: Option<(u32, f64)> = .None
+    let bottom_anchor: Option<(u32, f64)> = .None
+    let used = state.styled.pool.get(sid)
+    let exprs = std.mem.take(mut used.position_exprs)
+    for expr in move exprs {
+        let prop = expr.property
+        let horizontal = prop == "width" || prop == "left" || prop == "right"
+        let base = if horizontal { cb.w } else { cb.h }
+        let p = CssCalcParser {
+            src: expr.value
+            pos: 0
+            depth: 0
+            em_pt: used.font_size
+            rem_pt: expr.rem_pt
+            ch_pt: expr.ch_pt
+            vw_pt: state.viewport_w
+            vh_pt: state.viewport_h
+            percent_base: .Some(base)
+        }
+        if prop != "height" && prop != "width" {
+            let anchors: Vec<(str, Rect, u32)> = []
+            collect_position_anchors(state.styled.pool, siblings, mut anchors, 0u32)
+            p.anchor_ctx = .Some(AnchorContext { cb, property: prop.clone(), anchors: move anchors })
+        }
+        let length = if css_calc_parse_expr(mut p) is .Some(v) && p.pos == p.src.len() {
+            Length.pt(v.pt)
+        } else {
+            p.resolved_anchor = .None
+            layout_warn_once(mut state, "could not resolve positioned CSS expression for $prop, using auto")
+            Length.auto()
+        }
+        if prop == "left" { used.left = length }
+        else if prop == "right" { used.right = length }
+        else if prop == "top" { used.top = length; top_anchor = p.resolved_anchor }
+        else if prop == "bottom" { used.bottom = length; bottom_anchor = p.resolved_anchor }
+        else if prop == "height" { used.height = length }
+        else if prop == "width" { used.width = length }
+    }
+    let anchor = if used.top.is_auto() { bottom_anchor } else { top_anchor }
+    (state.styled.pool.intern(move used), anchor)
+}
+
 priv fn position_absolute_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     node_id: u32,
     cb_rect: Rect,
     inherited_href: str,
+    siblings: [LayoutBox],
 ) -> LayoutBox {
     if state.layout_depth >= MAX_LAYOUT_DEPTH {
         return empty_box_sid(BoxKind.Block, 0u32)
     }
-    let sid = state.styled.node_style_id(node_id)
+    let original_sid = state.styled.node_style_id(node_id)
+    let (sid, anchor) = resolve_position_expressions(mut state, original_sid, cb_rect, siblings)
+    state.styled.node_style[node_id.to_u64()] = sid
     let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, cb_rect.w)
     let border = resolve_border(s)
@@ -5063,41 +5159,49 @@ priv fn position_absolute_box(
     let is_replaced = is_replaced_elem(tag, state.dom.nodes[node_id.to_u64()].is_svg)
     let is_rtl = s.direction == Direction.Rtl
 
+    let room = cb_rect.w - left_len.resolve(cb_rect.w) - right_len.resolve(cb_rect.w) - ml - mr
     let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
         let cw = clamp_content_width(s, to_content_w(s, w, pad, border), cb_rect.w, pad, border)
         .Some(cw + h_chrome)
     } else if is_replaced {
         .None
     } else if !left_len.is_auto() && !right_len.is_auto() {
-        let l = left_len.resolve(cb_rect.w)
-        let r = right_len.resolve(cb_rect.w)
-        let raw_cw = std.f64.max(0.0, cb_rect.w - l - r - ml - mr - h_chrome)
-        let cw = clamp_content_width(s, raw_cw, cb_rect.w, pad, border)
+        let cw = clamp_content_width(s, std.f64.max(0.0, room - h_chrome), cb_rect.w, pad, border)
         .Some(cw + h_chrome)
     } else {
+        // CSS 2.1 §10.3.7. Intrinsic widths include nonnegative margins.
         let iw = measure_node_intrinsic(state, fonts, node_id, 0u32)
-        let fit = std.f64.min(iw.max_w, cb_rect.w)
-        .Some(std.f64.max(0.0, fit - ml - mr))
+        let hm = std.f64.max(0.0, ml) + std.f64.max(0.0, mr)
+        let tentative_w = std.f64.min(iw.max_w - hm, std.f64.max(iw.min_w - hm, room)) - h_chrome
+        .Some(clamp_content_width(s, tentative_w, cb_rect.w, pad, border) + h_chrome)
     }
 
+    // Resolve the stretched height before laying out descendants: bottom
+    // offsets and percentage heights need a definite containing block.
     let forced_outer_h: Option<f64> = if !is_replaced
         && s.height.resolve_opt(cb_rect.h).is_none()
         && !top_len.is_auto()
         && !bottom_len.is_auto()
     {
-        let t = top_len.resolve(cb_rect.h)
-        let bt = bottom_len.resolve(cb_rect.h)
-        let raw_ch = std.f64.max(0.0, cb_rect.h - t - bt - mt - mb - v_chrome)
-        let ch = clamp_content_height(s, raw_ch, cb_rect.h, pad, border)
+        let outer_h = cb_rect.h - top_len.resolve(cb_rect.h) - bottom_len.resolve(cb_rect.h) - mt - mb
+        let ch = clamp_content_height(s, std.f64.max(0.0, outer_h - v_chrome), cb_rect.h, pad, border)
+        let used = state.styled.pool.get(sid)
+        used.height = Length.pt(if used.box_sizing == BoxSizing.BorderBox { ch + v_chrome } else { ch })
+        state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move used)
         .Some(ch + v_chrome)
     } else {
         .None
     }
 
     let b = layout_element_sized(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w, forced_outer_h)
+    state.styled.node_style[node_id.to_u64()] = original_sid
     let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, is_rtl)
     let target_y = resolve_abs_y(top_len, bottom_len, mt_auto, mb_auto, mt, mb, cb_rect.y, cb_rect.h, b.rect.h)
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
+    if anchor is .Some((id, y)) && id != BOX_EXTRA_NONE {
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].position_anchor = .Some((id, target_y - y))
+    }
     b
 }
 
@@ -5227,11 +5331,41 @@ priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href
     true
 }
 
+// A PDF clip alone leaves fully hidden text extractable. Cull positioned
+// subtrees that cannot contribute ink, including headings past the end of
+// an overflow-clipped container. Descendants may extend outside their box.
+priv fn outside_position_clip(b: LayoutBox, clip: Rect, state: LayoutState, fonts: FontRegistry, depth: u32) -> bool {
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
+    if depth >= MAX_LAYOUT_DEPTH || !st.transforms.is_empty() || !st.box_shadows.is_empty() || st.outline.width > 0.0 {
+        return false
+    }
+    let r = b.rect
+    if r.x < clip.x + clip.w && r.x + r.w > clip.x && r.y < clip.y + clip.h && r.y + r.h > clip.y {
+        return false
+    }
+    // A tight line box can lie entirely outside the clip while the
+    // ascenders of its text still reach back into it.
+    for i in 0..b.run_len.to_u64() {
+        let run = state.runs.get(b.run_start.to_u64() + i)
+        let size = state.runs.get_run_style(run.run_style_idx).font_size.to_f64()
+        let fid = state.runs.get_run_style(run.run_style_idx).font_id.to_u32()
+        if run.y - fonts.ascent_pt(fid, size) < clip.y + clip.h
+            && run.y - fonts.descent_pt(fid, size) > clip.y
+            && run.x.to_f64() - size < clip.x + clip.w
+            && run.x.to_f64() + run.width.to_f64() + size > clip.x { return false }
+    }
+    for i in 0..b.children.len() {
+        if !outside_position_clip(b.children[i], clip, state, fonts, depth + 1u32) { return false }
+    }
+    true
+}
+
 priv fn drain_pending_abs(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     abs_mark: u64,
     pad_rect: Rect,
+    clip: bool,
     mut children_boxes: Vec<LayoutBox>,
 ) -> () {
     if state.pending_abs.len() <= abs_mark {
@@ -5254,9 +5388,11 @@ priv fn drain_pending_abs(
         let ab = if pa.is_pseudo {
             position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id, pa.ps_text, pad_rect, pa.href)
         } else {
-            position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href)
+            position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of())
         }
-        children_boxes.push(move ab)
+        if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
+            children_boxes.push(move ab)
+        }
     }
 }
 
@@ -6034,7 +6170,7 @@ priv fn compute_block_setup(
         mc_cols
         mc_col_w
         mc_gap
-        is_abs_cb: s.position != Position.Static || tag == "body"
+        is_abs_cb: s.position != Position.Static || tag == "body" || tag == "html" || node_id == state.dom.root
         establishes_bfc
         has_top_collapse_barrier: pad.top > 0.0
             || border.top > 0.0
@@ -6123,17 +6259,6 @@ priv fn layout_block_push_pseudo_by_id(
             active_floats,
         )
     }
-}
-
-priv fn layout_block_push_fixed(mut state: LayoutState, mut fonts: FontRegistry, cid: u32, href: str) -> () {
-    let fixed_b = position_absolute_box(
-        mut state,
-        mut fonts,
-        cid,
-        Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-        href,
-    )
-    state.fixed_boxes.push(move fixed_b)
 }
 
 priv fn layout_block_push_legend(
@@ -6954,7 +7079,7 @@ priv fn layout_block_handle_oof_or_float(
     href: str,
 ) -> bool {
     if cs_pos == Position.Fixed {
-        layout_block_push_fixed(mut state, mut fonts, cid, href)
+        push_fixed_box(mut state, mut fonts, cid, href)
         return true
     }
     if cs_pos == Position.Absolute {
@@ -7598,7 +7723,8 @@ priv fn build_final_container_box(
             w: std.f64.max(0.0, box_w - border.left - border.right)
             h: std.f64.max(0.0, box_h - border.top - border.bottom)
         }
-        drain_pending_abs(mut state, mut fonts, abs_mark, pad_rect, mut children_boxes)
+        let clip = state.styled.pool.styles[sid.to_u64()].overflow == Overflow.Hidden
+        drain_pending_abs(mut state, mut fonts, abs_mark, pad_rect, clip, mut children_boxes)
     }
 
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
@@ -7755,7 +7881,8 @@ priv fn layout_flex_box_impl(
     let s_align_items = s.align_items
     let s_align_content = s.align_content
     let s_justify_content = s.justify_content
-    let is_abs_cb = s.position != Position.Static || state.dom.node_tag_is(node_id, "body")
+    let is_abs_cb = s.position != Position.Static || node_id == state.dom.root
+        || state.dom.node_tag_is(node_id, "body") || state.dom.node_tag_is(node_id, "html")
 
     let items: Vec<FlexItemInfo> = []
     let abs_mark = state.pending_abs.len()
@@ -7822,14 +7949,7 @@ priv fn layout_flex_box_impl(
             continue
         }
         if cs.position == Position.Fixed {
-            let fb = position_absolute_box(
-                mut state,
-                mut fonts,
-                cid,
-                Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-                href,
-            )
-            state.fixed_boxes.push(move fb)
+            push_fixed_box(mut state, mut fonts, cid, href)
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -8526,7 +8646,8 @@ priv fn layout_grid_box_impl(
     let s_align_content = s.align_content
     let s_auto_flow = s.grid_auto_flow
     let s_is_rtl = s.direction == Direction.Rtl
-    let is_abs_cb = s.position != Position.Static || state.dom.node_tag_is(node_id, "body")
+    let is_abs_cb = s.position != Position.Static || node_id == state.dom.root
+        || state.dom.node_tag_is(node_id, "body") || state.dom.node_tag_is(node_id, "html")
 
     let raw_col_tracks = s.grid_template_columns.clone()
     let col_tracks: Vec<GridTrackSize> = []
@@ -8610,14 +8731,7 @@ priv fn layout_grid_box_impl(
             continue
         }
         if cs_pos == Position.Fixed {
-            let fb = position_absolute_box(
-                mut state,
-                mut fonts,
-                cid,
-                Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-                href,
-            )
-            state.fixed_boxes.push(move fb)
+            push_fixed_box(mut state, mut fonts, cid, href)
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -9668,13 +9782,10 @@ priv fn layout_table_box_impl(
         }
 
         if target_w <= guess_min + 0.001 {
-            let scale = if guess_min > avail_cols_w + 0.5 && table_has_explicit_w {
-                avail_cols_w / std.f64.max(0.001, guess_min)
-            } else {
-                1.0
-            }
+            // CSS Tables 3: a specified width is still bounded below by the
+            // minimum width of the grid, even for a percentage-width table.
             for c in 0..num_cols {
-                col_w[c] = if scale < 1.0 { std.f64.max(4.0, col_min[c] * scale) } else { col_min[c] }
+                col_w[c] = col_min[c]
             }
         } else {
             // stage: 0=pct grow, 1=fixed grow, 2=auto grow, 3=excess auto, 4=excess fixed, 5=excess pct
@@ -10939,6 +11050,7 @@ priv fn lazy_ctx_into_layout_state(
         extras: std.mem.take(mut extras)
         viewport_w: lazy.viewport_w
         viewport_h: lazy.viewport_h
+        initial_cb: lazy.initial_cb
         named_page_dims: []
         images: std.mem.take(mut images)
         image_cache: move sp.image_cache
@@ -11850,6 +11962,7 @@ priv fn new_layout_state(
         extras: []
         viewport_w
         viewport_h
+        initial_cb: Rect { x: 0.0, y: 0.0, w: viewport_w, h: viewport_h }
         named_page_dims: []
         images: []
         image_cache: Map.new<str, u32>()
@@ -11872,6 +11985,32 @@ priv fn new_layout_state(
     }
 }
 
+// Only visible overflow propagates up to the page. Coordinates in the
+// layout tree are already relative to the root, before its outer margin.
+priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32) -> f64 {
+    let style = state.styled.pool.styles[b.style_id.to_u64()]
+    if !style.page_name.is_empty() || style.position == Position.Fixed {
+        return 0.0
+    }
+    // Row and section rectangles store the grid width at the first cell's
+    // offset. Counting both would include leading border-spacing twice.
+    let right = match b.kind {
+        // A line's border box spans the available band, but an
+        // unbreakable word can extend past its edge.
+        BoxKind.TextLine => {
+            let line = box_content_rect(b, state.edges, state.extras.view_of())
+            line.x + line.w
+        }
+        BoxKind.TableRow | BoxKind.TableHeaderGroup | BoxKind.TableBodyGroup | BoxKind.TableFooterGroup => 0.0
+        _ => b.rect.x + b.rect.w
+    }
+    if depth < MAX_LAYOUT_DEPTH && style.overflow == Overflow.Visible {
+        for child in b.children {
+            right = std.f64.max(right, print_overflow_right(child, state, depth + 1u32))
+        }
+    }
+    right
+}
 priv fn layout_warn_once(mut state: LayoutState, move message: str) -> () {
     for w in state.warnings {
         if w == message { return }
@@ -11888,6 +12027,7 @@ priv fn layout_document_impl(
     content_h: f64,
     viewport_w: f64,
     viewport_h: f64,
+    page_area: Option<(f64, f64)>,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
 ) -> LayoutOutput {
@@ -11901,6 +12041,11 @@ priv fn layout_document_impl(
     let state = new_layout_state(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
     )
+    state.initial_cb = if page_area is .Some((w, h)) {
+        fixed_page_area(w, h)
+    } else {
+        Rect { x: 0.0, y: 0.0, w: content_w, h: content_h }
+    }
     if unsupported_ligatures {
         state.warnings.push("unsupported font-variant-ligatures value, using normal ligatures")
     }
@@ -11908,6 +12053,13 @@ priv fn layout_document_impl(
         if !style.unsupported_function.is_empty() {
             let name = style.unsupported_function
             layout_warn_once(mut state, "unsupported CSS value for $name")
+        }
+        if style.position != Position.Absolute && style.position != Position.Fixed {
+            for expr in style.position_exprs {
+                if expr.value.contains("anchor(") {
+                    layout_warn_once(mut state, "anchor() requires absolute or fixed positioning")
+                }
+            }
         }
     }
     state.runs = move runs
@@ -11923,6 +12075,37 @@ priv fn layout_document_impl(
         "",
         .None,
     )
+    // Blink expands the layout viewport once for horizontal print overflow,
+    // then scales the contents back into the original paper margins.
+    if page_area is .Some((w, h)) {
+        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
+        if right > content_w + 0.001 && content_w > 0.0 {
+            // Headless Chromium limits the expansion to 150%.
+            let scale = std.f64.max(1.0 / 1.5, content_w / right)
+            let next = new_layout_state(move state.dom, move state.styled, move state.ext_images, viewport_w, viewport_h)
+            next.initial_cb = fixed_page_area(w / scale, h / scale)
+            next.print_reflow = true
+            next.runs.retain_all_text = state.runs.retain_all_text
+            next.named_page_dims = move state.named_page_dims
+            next.lazy_tables_enabled = enable_lazy_tables
+            next.images = move state.images
+            next.image_cache = move state.image_cache
+            next.warnings = move state.warnings
+            state = move next
+            root_box = layout_block_box_inner(
+                mut state, mut fonts, body_id, blink_ceil_px_pt(w / scale), blink_ceil_px_pt(h / scale), "", .None,
+            )
+            let idx = box_extra_ensure(mut root_box, mut state.extras)
+            state.extras[idx].print_scale = scale
+            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
+            // The page and expanded layout widths are independently rounded
+            // to CSS pixels. A full-width block can occupy the rounded band
+            // without overflowing it. A run beyond it can still fit the clip.
+            if new_right > blink_ceil_px_pt(w / scale) + 0.001 && new_right * scale > content_w + 0.001 {
+                state.warnings.push("Content still overflows the printable area after shrink-to-fit")
+            }
+        }
+    }
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {
@@ -11947,6 +12130,7 @@ priv fn layout_document_impl(
             after_styles: move state.styled.after_styles
             viewport_w
             viewport_h
+            initial_cb: state.initial_cb
             sections: move state.lazy_sections
             cell_style_cache: []
             sid_font_cache: move state.sid_font_cache
@@ -11993,6 +12177,7 @@ pub fn layout_document(
         content_h,
         viewport_w,
         viewport_h,
+        .None,
         [],
         false,
     )
@@ -12039,6 +12224,7 @@ pub fn layout_document_with_pages_and_cache(
         content_h,
         viewport_w,
         viewport_h,
+        .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         false,
     )
@@ -12092,6 +12278,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         content_h,
         viewport_w,
         viewport_h,
+        .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         true,
     )

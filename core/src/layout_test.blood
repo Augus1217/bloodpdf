@@ -1042,6 +1042,19 @@ test "layout table visual ordering places thead before tbody before tfoot regard
 // 6. Positioning, Visuals & Replaced Elements Tests
 // ============================================================================
 
+test "positioned text ink can enter a clip above its line box" {
+    let page = lt_paint_single_page("""
+    <style>main { position:relative; height:100pt; overflow:hidden }
+      article { position:absolute; top:101pt; font:20pt/1pt Helvetica }
+    </style><main><article>Caps</article></main>
+    """, 200.0, 200.0)
+    let found = false
+    for cmd in page.commands {
+        if cmd is DrawCommand.DrawText { run } && run.text == "Caps" { found = true }
+    }
+    assert found
+}
+
 test "layout position relative offset and absolute against nearest positioned ancestor" {
     let html = """
     <html><head><style>
@@ -3059,6 +3072,88 @@ test "gh30 table inside display table wrapper renders cleanly between headings" 
     assert c2.rect.x >= c1.rect.x + c1.rect.w - 0.5
     assert lt_approx(c1.rect.y, c2.rect.y, 0.5)
     assert cap2.rect.y >= c1.rect.y + c1.rect.h - 0.5
+}
+
+test "layout absolute inset stretches padding box before sizing descendants" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { position: relative; width: 200pt; height: 120pt; border: 3pt solid }
+      #frame { position: absolute; inset: 5pt 10pt 15pt; padding: 4pt; border: 3pt solid }
+      #mark { position: absolute; right: 4pt; bottom: 6pt; height: 50%; width: 30pt }
+    </style>
+    <body><main><div id="frame"><div id="mark"></div></div></main></body>
+    """, 400.0, 500.0)
+    let frame = lt_must_id(lo, "frame").rect
+    let mark = lt_must_id(lo, "mark").rect
+    assert lt_approx(frame.x, 13.0, 0.01) && lt_approx(frame.y, 8.0, 0.01)
+    assert lt_approx(frame.w, 180.0, 0.01) && lt_approx(frame.h, 100.0, 0.01)
+    assert lt_approx(mark.x, 156.0, 0.01) && lt_approx(mark.y, 52.0, 0.01)
+    assert lt_approx(mark.h, 47.0, 0.01)
+}
+
+test "layout absolute shrink to fit subtracts insets and respects min content" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { position: relative; width: 200pt; }
+      div { position: absolute; left: 140pt; font: 10pt sans-serif; }
+    </style>
+    <body><main><div id="wrap">Text that needs to wrap</div><div id="word">ABCDEFGHIJKLMNOPQRSTUVWXYZ</div></main></body>
+    """, 400.0, 500.0)
+    assert lt_approx(lt_must_id(lo, "wrap").rect.w, 60.0, 0.01)
+    assert lt_must_id(lo, "word").rect.w > 60.0
+}
+
+test "layout absolute text keeps fractional translations" {
+    let page = lt_paint_single_page("""
+    <body style="margin:0">
+      <div style="position:absolute; left:3pt; top:7pt; transform:translateY(0.25pt)">Caption</div>
+    </body>
+    """, 300.0, 400.0)
+    for cmd in page.commands {
+        if cmd is DrawCommand.Transform { matrix } {
+            assert lt_approx(matrix.f, 0.25, 0.001)
+            return
+        }
+    }
+    assert false
+}
+
+test "layout absolute named anchor on nested inline block and fallback" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { position: relative; border: 3pt solid; padding: 5pt; width: 220pt; height: 100pt }
+      section { margin-left: 35pt }
+      #pin { display: inline-block; vertical-align: top; width: 42pt; height: 15pt; anchor-name: --pin }
+      #label { position: absolute; top: calc(anchor(--pin top) + 2.5pt); left: anchor(--pin left) }
+      #other { position: absolute; top: anchor(--missing bottom, 8pt); right: anchor(--pin left) }
+    </style>
+    <body><main><section><span id="pin"></span></section>
+    <div id="label">Label</div><div id="other">A</div></main></body>
+    """, 400.0, 500.0)
+    let pin = lt_must_id(lo, "pin").rect
+    let label = lt_must_id(lo, "label").rect
+    let other = lt_must_id(lo, "other").rect
+    assert pin.x > 40.0
+    assert lt_approx(label.x, pin.x, 0.01)
+    assert lt_approx(label.y, pin.y + 2.5, 0.01)
+    assert lt_approx(other.x + other.w, pin.x, 0.01)
+    assert lt_approx(other.y, 11.0, 0.01)
+}
+
+test "layout absolute math percentages use the containing height" {
+    let lo = lt_run_layout("""
+    <style>
+      main { position: relative; height: 120pt }
+      div { position: absolute; height: max(0pt, 16pt - abs(100% - 2 * 57pt)) }
+      #other { height: clamp(0pt, 100% - 130pt, 15pt) }
+    </style>
+    <body><main><div id="active">A</div><div id="other">B</div></main></body>
+    """, 400.0, 500.0)
+    assert lt_approx(lt_must_id(lo, "active").rect.h, 10.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "other").rect.h, 0.0, 0.01)
 }
 
 test "gh17 auto table fixed widths on spanning cells do not override percentage widths" {

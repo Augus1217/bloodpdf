@@ -928,7 +928,16 @@ priv struct CssCalcVal {
 
 priv const CSS_MAX_DEPTH: u32 = 128
 
+priv struct AnchorContext {
+    cb: Rect
+    property: str
+    anchors: Vec<(str, Rect, u32)>
+}
+
 priv struct CssCalcParser {
+    percent_base: Option<f64> = .None
+    anchor_ctx: Option<AnchorContext> = .None
+    resolved_anchor: Option<(u32, f64)> = .None
     src: str
     pos: u64
     em_pt: f64
@@ -937,7 +946,6 @@ priv struct CssCalcParser {
     vh_pt: f64
     ch_pt: f64
     size: Option<f64> = .None
-    percent_base: Option<f64> = .None
     checking_size: bool = false
     depth: u32
 }
@@ -1040,6 +1048,57 @@ priv fn css_calc_parse_term(mut p: CssCalcParser) -> Option<CssCalcVal> {
     .Some(acc)
 }
 
+priv fn css_anchor_offset(ctx: AnchorContext, name: str, side: str) -> Option<(f64, u32, f64)> {
+    let horizontal = ctx.property == "left" || ctx.property == "right"
+    let end = ctx.property == "right" || ctx.property == "bottom"
+    let ratio = if side == "center" { 0.5 }
+        else if side == "start" || side == (if horizontal { "left" } else { "top" }) { 0.0 }
+        else if side == "end" || side == (if horizontal { "right" } else { "bottom" }) { 1.0 }
+        else if side.ends_with("%") {
+            let .Some(v) = css_parse_f64(css_slice(side, 0, side.len() - 1)) else { return .None }
+            v / 100.0
+        } else { return .None }
+    let i = ctx.anchors.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.anchors[i].0 == name {
+            let r = ctx.anchors[i].1
+            let pos = if horizontal { r.x + r.w * ratio - ctx.cb.x } else { r.y + r.h * ratio - ctx.cb.y }
+            let offset = if end { (if horizontal { ctx.cb.w } else { ctx.cb.h }) - pos } else { pos }
+            return .Some((offset, ctx.anchors[i].2, r.y))
+        }
+    }
+    .None
+}
+
+priv fn css_calc_parse_anchor(mut p: CssCalcParser) -> Option<CssCalcVal> {
+    p.pos += 7
+    let start = p.pos
+    while p.pos < p.src.len() && p.src.byte(p.pos) != ')' && p.src.byte(p.pos) != ',' {
+        p.pos += 1
+    }
+    let args = css_split_ws_tokens(css_slice(p.src, start, p.pos))
+    if args.len() != 2 { return .None }
+    let offset: Option<(f64, u32, f64)> = if p.anchor_ctx is .Some(ctx) {
+        css_anchor_offset(ctx, args[0], args[1])
+    } else { .None }
+    let fallback: Option<CssCalcVal> = .None
+    if p.pos < p.src.len() && p.src.byte(p.pos) == ',' {
+        p.pos += 1
+        p.depth += 1
+        fallback = css_calc_parse_expr(mut p)
+        p.depth -= 1
+    }
+    p.skip_ws()
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
+    p.pos += 1
+    if offset is .Some((v, id, y)) {
+        p.resolved_anchor = .Some((id, y))
+        return .Some(CssCalcVal { pt: v, pct: 0.0, is_number: false })
+    }
+    fallback
+}
+
 priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     if p.depth > 64 {
         return .None
@@ -1062,7 +1121,22 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
         return .Some(v)
     }
     // Nested calc(...), min(...), max(...), clamp(...)
-    let rest_lower = std.text.ascii_lower_str(css_slice(p.src, p.pos, p.pos + 6))
+    let rest_lower = std.text.ascii_lower_str(css_slice(p.src, p.pos, p.pos + 7))
+    if rest_lower.starts_with("anchor(") {
+        return css_calc_parse_anchor(mut p)
+    }
+    if rest_lower.starts_with("abs(") {
+        p.pos += 4
+        p.depth += 1
+        let res = css_calc_parse_expr(mut p)
+        p.depth -= 1
+        let .Some(v) = res else { return .None }
+        p.skip_ws()
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
+        p.pos += 1
+        if v.pct != 0.0 { return .None }
+        return .Some(CssCalcVal { pt: std.f64.abs(v.pt), pct: 0.0, is_number: v.is_number })
+    }
     if rest_lower.starts_with("size") {
         if !p.checking_size && p.size.is_none() { return .None }
         p.pos += 4
@@ -1217,6 +1291,9 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     let unit_start = p.pos
     if p.pos < p.src.len() && p.src.byte(p.pos) == '%' {
         p.pos += 1
+        if p.percent_base is .Some(base) {
+            return .Some(CssCalcVal { pt: base * num / 100.0, pct: 0.0, is_number: false })
+        }
     } else {
         while p.pos < p.src.len() && std.text.is_ascii_alpha(p.src.byte(p.pos)) {
             p.pos += 1
@@ -1279,7 +1356,7 @@ priv fn parse_length_value_ch(raw: str, em_pt: f64, rem_pt: f64, vw_pt: f64, vh_
     if lower == "none" {
         return .Some(Length.none())
     }
-    if (lower.starts_with("calc(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(") || lower.starts_with("round(")) && lower.ends_with(")") {
+    if (lower.starts_with("calc(") || lower.starts_with("abs(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(") || lower.starts_with("round(")) && lower.ends_with(")") {
         return parse_calc_expr_ch(t, em_pt, rem_pt, vw_pt, vh_pt, ch_pt)
     }
     if lower == "0" || lower == "+0" || lower == "-0" || lower == "0.0" {
@@ -4836,7 +4913,10 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         39 => dst.tab_size = src.tab_size
         40 => { dst.word_break_all = src.word_break_all; dst.word_break_keep_all = src.word_break_keep_all }
         41 => dst.hyphens_none = src.hyphens_none
-        42 | 43 => dst.overflow_wrap_break = src.overflow_wrap_break
+        42 | 43 => {
+            dst.overflow_wrap_break = src.overflow_wrap_break
+            dst.overflow_wrap_anywhere = src.overflow_wrap_anywhere
+        }
         44 => dst.direction = src.direction
         45 => dst.unicode_bidi = src.unicode_bidi
         46 => dst.text_overflow = src.text_overflow
@@ -5128,6 +5208,34 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     } else if v_lower.contains("round(") && css_len(val, ctx) is .None {
         style.unsupported_function = "round()"
     }
+    // A percentage inside a non-linear function cannot be reduced to the
+    // linear Length representation before the containing block is sized.
+    if prop == "inset" || prop == "top" || prop == "left" || prop == "right" || prop == "bottom"
+        || prop == "height" || prop == "width" {
+        if !style.position_exprs.is_empty() {
+            let prev = std.mem.take(mut style.position_exprs)
+            for expr in move prev {
+                if expr.property != prop && !(prop == "inset" && packed_str_has(";top;left;right;bottom;", expr.property)) {
+                    style.position_exprs.push(move expr)
+                }
+            }
+        }
+        if v_lower == "inherit" && (prop == "width" || prop == "height") {
+            for expr in parent.position_exprs {
+                if expr.property == prop { style.position_exprs.push(expr.clone()) }
+            }
+        } else if prop != "inset" && (v_lower.contains("anchor(")
+            || (v_lower.contains("%") && (v_lower.contains("abs(") || v_lower.contains("min(")
+                || v_lower.contains("max(") || v_lower.contains("clamp("))))
+        {
+            style.position_exprs.push(PositionExpr {
+                property: prop.clone()
+                value: val.clone()
+                rem_pt: ctx.rem_pt
+                ch_pt: ctx.ch_pt
+            })
+        }
+    }
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
     if v_lower == "inherit" || v_lower == "initial" || v_lower == "unset" {
         let is_inh = v_lower == "inherit" || (v_lower == "unset" && css_prop_is_inherited(prop))
@@ -5138,6 +5246,24 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     if prop.starts_with("border")
         && css_apply_border_prop(mut style.border_top, mut style.border_right, mut style.border_bottom, mut style.border_left, prop, val, style.color, ctx)
     {
+        return
+    }
+    if prop == "anchor-name" {
+        if val.starts_with("--") && !val.contains(",") { style.anchor_name = val.clone() }
+        else if v_lower == "none" { style.anchor_name = "" }
+        else { style.unsupported_function = "anchor-name" }
+        return
+    }
+    if v_lower.contains("anchor(") && !packed_str_has(";top;left;right;bottom;", prop) {
+        style.unsupported_function = "anchor()"
+    }
+    if prop == "inset" {
+        if css_parse_4_lengths(val, ctx) is .Some((t, r, b, l)) {
+            style.top = t
+            style.right = r
+            style.bottom = b
+            style.left = l
+        }
         return
     }
     let pid = packed_str_idx(CSS_DECL_PROPS, prop)
@@ -5387,7 +5513,10 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             if v_lower == "break-word" { style.overflow_wrap_break = true }
         }
         70 => match packed_str_idx(";none;manual;auto;", v_lower) { 0 => style.hyphens_none = true, 1 | 2 => style.hyphens_none = false, _ => {} }
-        71 | 72 => style.overflow_wrap_break = packed_str_has(";break-word;anywhere;", v_lower)
+        71 | 72 => {
+            style.overflow_wrap_break = packed_str_has(";break-word;anywhere;", v_lower)
+            style.overflow_wrap_anywhere = v_lower == "anywhere"
+        }
         73 => { if css_parse_list_style_type(val) is .Some(lst) { style.list_style_type = lst } }
         74 => match packed_str_idx(";inside;outside;", v_lower) { 0 => style.list_style_inside = true, 1 => style.list_style_inside = false, _ => {} }
         75 => {
@@ -5888,6 +6017,7 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.word_break_keep_all = parent.word_break_keep_all
     s.hyphens_none = parent.hyphens_none
     s.overflow_wrap_break = parent.overflow_wrap_break
+    s.overflow_wrap_anywhere = parent.overflow_wrap_anywhere
     s
 }
 
