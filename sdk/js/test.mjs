@@ -2968,17 +2968,81 @@ async function main() {
         'Arabic WOFF2 async fontDecoder PDF must match TTF byte-for-byte!'
       );
 
-      // Multilingual WOFF1 == TTF byte-for-byte parity across Hebrew, Devanagari, Thai, CJK, Georgian, Armenian, Turkish
+      // World-languages & all 14 bundled production fonts WOFF1 == TTF byte-for-byte parity
+      // Covers 11 writing systems / 16+ languages: Turkish, German, French, Spanish, Polish, Czech,
+      // Icelandic/Nordic, Vietnamese, Greek, Cyrillic (RU/UK), Arabic/Quranic/Persian (RTL),
+      // Hebrew+Niqqud (RTL), Devanagari/Hindi, Thai, CJK (JA/ZH/KO), Georgian, Armenian, Math/Currency.
       const scriptCases = [
-        ['NotoSansHebrew-Regular.ttf', 'HebWoff', '<p dir="rtl" style="font-family:HebWoff,LatFb">שָׁלוֹם עוֹלָם — (בדיקה) 2026</p>'],
-        ['NotoSansDevanagari-Regular.ttf', 'DevWoff', '<p style="font-family:DevWoff,LatFb">नमस्ते दुनिया — हिन्दी परीक्षण</p>'],
-        ['NotoSansThai-Regular.ttf', 'ThaiWoff', '<p style="font-family:ThaiWoff,LatFb">สวัสดีชาวโลก — ทดสอบภาษาไทย</p>'],
-        ['NotoSansCJK-Subset.ttf', 'CjkWoff', '<p style="font-family:CjkWoff,LatFb">日本語 — 中文 — 한국어</p>'],
-        ['NotoSansGeorgian-Regular.ttf', 'GeoWoff', '<p style="font-family:GeoWoff,LatFb">გამარჯობა მსოფლიო</p>'],
-        ['NotoSansArmenian-Regular.ttf', 'ArmWoff', '<p style="font-family:ArmWoff,LatFb">Բարեւ աշխարհ</p>'],
-        ['IBMPlexSans-Bold.ttf', 'LatBold', '<p style="font-family:LatBold;font-weight:700">İstanbul ğüşiöçĞÜŞİÖÇ €₺✓</p>'],
-        ['IBMPlexSans-Italic.ttf', 'LatItal', '<p style="font-family:LatItal;font-style:italic">İtalik Şehir Öğesi</p>'],
-        ['IBMPlexMono-Regular.ttf', 'MonoReg', '<p style="font-family:MonoReg">0123456789 ₺€ -> []{}</p>'],
+        [
+          'IBMPlexSans-Regular.ttf',
+          'WorldLatReg',
+          '<p style="font-family:WorldLatReg">Türkçe: ğüşiöçĞÜŞİÖÇ | DE: äöüß | FR: éèêëçœæ | ES: ñ¿¡ | PL: łśćźż | CS: řěšžč | IS: þð | EL: Ελληνικά Αθήνα Ωμέγα | CYR: Привет мир Київ Ёё Її Єє | VI: Tiếng Việt ăâđêôơư | SYM: €£¥₺±×÷≠≤≥∞→</p>',
+        ],
+        [
+          'IBMPlexSans-Bold.ttf',
+          'WorldLatBold',
+          '<p style="font-family:WorldLatBold;font-weight:700">İstanbul Ελληνικά Привет Tiếng Việt Français €₺</p>',
+        ],
+        [
+          'IBMPlexSans-Italic.ttf',
+          'WorldLatItal',
+          '<p style="font-family:WorldLatItal;font-style:italic">İtalik Αθήνα Москва Español ñ Tiếng Việt</p>',
+        ],
+        [
+          'IBMPlexMono-Regular.ttf',
+          'WorldMonoReg',
+          '<p style="font-family:WorldMonoReg">0123456789 ğüşiöç Привет Київ €₺→ []{}</p>',
+        ],
+        [
+          'IBMPlexMono-Bold.ttf',
+          'WorldMonoBold',
+          '<p style="font-family:WorldMonoBold;font-weight:700">0123456789 ğüşiöç Привет Київ €₺→ []{}</p>',
+        ],
+        [
+          'NotoSansArabic-Regular.ttf',
+          'WorldArReg',
+          '<p dir="rtl" style="font-family:WorldArReg,LatFb">بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ — لا لأ لإ لآ — ﴿وَقُل رَّبِّ زِدْنِي عِلْمًا﴾ می‌خواهم</p>',
+        ],
+        [
+          'NotoSansArabic-Bold.ttf',
+          'WorldArBold',
+          '<p dir="rtl" style="font-family:WorldArBold,LatFb;font-weight:700">ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَـٰلَمِينَ — الشَّمْسِ مُحَمَّدٌ</p>',
+        ],
+        [
+          'NotoSansHebrew-Regular.ttf',
+          'WorldHebReg',
+          '<p dir="rtl" style="font-family:WorldHebReg,LatFb">שָׁלוֹם עוֹלָם בְּרֵאשִׁית בָּרָא אֱלֹהִים — (בדיקה) 2026</p>',
+        ],
+        [
+          'NotoSansHebrew-Bold.ttf',
+          'WorldHebBold',
+          '<p dir="rtl" style="font-family:WorldHebBold,LatFb;font-weight:700">שָׁלוֹם עוֹלָם יְרוּשָׁלַיִם — 2026</p>',
+        ],
+        [
+          'NotoSansDevanagari-Regular.ttf',
+          'WorldDev',
+          '<p style="font-family:WorldDev,LatFb">नमस्ते दुनिया — हिन्दी परीक्षण देवनागरी</p>',
+        ],
+        [
+          'NotoSansThai-Regular.ttf',
+          'WorldThai',
+          '<p style="font-family:WorldThai,LatFb">สวัสดีชาวโลก — ทดสอบภาษาไทย กรุงเทพมหานคร</p>',
+        ],
+        [
+          'NotoSansCJK-Subset.ttf',
+          'WorldCjk',
+          '<p style="font-family:WorldCjk,LatFb">日本語 — 中文 — 한국어</p>',
+        ],
+        [
+          'NotoSansGeorgian-Regular.ttf',
+          'WorldGeo',
+          '<p style="font-family:WorldGeo,LatFb">გამარჯობა მსოფლიო საქართველო</p>',
+        ],
+        [
+          'NotoSansArmenian-Regular.ttf',
+          'WorldArm',
+          '<p style="font-family:WorldArm,LatFb">Բարեւ աշխարհ Հայաստան</p>',
+        ],
       ];
       for (const [file, fam, htmlSnippet] of scriptCases) {
         const rawTtf = loadBundledFont(file);
@@ -2997,6 +3061,77 @@ async function main() {
         assert.deepEqual(rW.warnings, [], `${file} WOFF1 warnings`);
         assert.equal(sha256(rW.pdf), sha256(rT.pdf), `${file} WOFF1 must match TTF byte-for-byte!`);
       }
+
+      // Unified all-world-scripts single PDF via @font-face data:font/woff;charset=utf-8;base64,...
+      // AND data:font/woff2;charset=utf-8;base64,... (async fontDecoder) === raw TTF byte-for-byte!
+      const worldFaces = [
+        ['WLat', 'IBMPlexSans-Regular.ttf'],
+        ['WAr', 'NotoSansArabic-Regular.ttf'],
+        ['WHeb', 'NotoSansHebrew-Regular.ttf'],
+        ['WDev', 'NotoSansDevanagari-Regular.ttf'],
+        ['WThai', 'NotoSansThai-Regular.ttf'],
+        ['WCjk', 'NotoSansCJK-Subset.ttf'],
+        ['WGeo', 'NotoSansGeorgian-Regular.ttf'],
+        ['WArm', 'NotoSansArmenian-Regular.ttf'],
+      ];
+      const worldBody = `
+        <p style="font-family:WLat">İstanbul Ελληνικά Привет Київ Tiếng Việt €₺</p>
+        <p dir="rtl" style="font-family:WAr,WLat">بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ</p>
+        <p dir="rtl" style="font-family:WHeb,WLat">שָׁלוֹם עוֹלָם</p>
+        <p style="font-family:WDev,WLat">नमस्ते दुनिया</p>
+        <p style="font-family:WThai,WLat">สวัสดีชาวโลก</p>
+        <p style="font-family:WCjk,WLat">日本語 中文 한국어</p>
+        <p style="font-family:WGeo,WLat">გამარჯობა მსოფლიო</p>
+        <p style="font-family:WArm,WLat">Բարեւ աշխարհ</p>
+      `;
+      const worldTtfCss = worldFaces
+        .map(
+          ([fam, f]) =>
+            `@font-face{font-family:"${fam}";src:url("data:font/ttf;charset=utf-8;base64,${Buffer.from(loadBundledFont(f)).toString('base64')}");}`
+        )
+        .join('\n');
+      const worldWoff1Css = worldFaces
+        .map(
+          ([fam, f]) =>
+            `@font-face{font-family:"${fam}";src:url("data:font/woff;charset=utf-8;base64,${Buffer.from(packTtfToWoff1WithMeta(loadBundledFont(f), true)).toString('base64')}") format("woff");}`
+        )
+        .join('\n');
+      const woff2Map = new Map();
+      const worldWoff2Css = worldFaces
+        .map(([fam, f], idx) => {
+          const stub = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, idx + 1, 0xaa, 0xbb, 0xcc]);
+          // Alternate returning WOFF1 and raw TTF from fontDecoder!
+          const decoded = idx % 2 === 0 ? packTtfToWoff1WithMeta(loadBundledFont(f), true) : loadBundledFont(f);
+          woff2Map.set(idx + 1, decoded);
+          return `@font-face{font-family:"${fam}";src:url("data:font/woff2;charset=utf-8;base64,${Buffer.from(stub).toString('base64')}") format("woff2");}`;
+        })
+        .join('\n');
+
+      arEngine.clearFonts();
+      const rWorldTtf = arEngine.renderDetailed(`<style>${worldTtfCss}</style>${worldBody}`);
+      assertValidPdf(rWorldTtf.pdf, 'world-scripts @font-face TTF');
+      assert.deepEqual(rWorldTtf.warnings, []);
+      const rWorldWoff1 = arEngine.renderDetailed(`<style>${worldWoff1Css}</style>${worldBody}`);
+      assertValidPdf(rWorldWoff1.pdf, 'world-scripts @font-face WOFF1');
+      assert.deepEqual(rWorldWoff1.warnings, []);
+      assert.equal(
+        sha256(rWorldWoff1.pdf),
+        sha256(rWorldTtf.pdf),
+        'Unified all-world-scripts @font-face WOFF1 must match TTF byte-for-byte!'
+      );
+      const rWorldWoff2 = await arEngine.renderDetailedAsync(`<style>${worldWoff2Css}</style>${worldBody}`, {
+        fontDecoder: async (bytes) => {
+          await Promise.resolve();
+          return paddedWrap(woff2Map.get(bytes[8]));
+        },
+      });
+      assertValidPdf(rWorldWoff2.pdf, 'world-scripts @font-face WOFF2');
+      assert.deepEqual(rWorldWoff2.warnings, []);
+      assert.equal(
+        sha256(rWorldWoff2.pdf),
+        sha256(rWorldTtf.pdf),
+        'Unified all-world-scripts @font-face WOFF2 must match TTF byte-for-byte!'
+      );
 
       // Chromium-OTS malformed WOFF1 inputs in Wasm: must reject cleanly with warning (NO trap, NO OOM!)
       const badReserved = new Uint8Array(arRegWoff);
