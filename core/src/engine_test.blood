@@ -785,6 +785,40 @@ test "engine overflow-wrap break-word wraps 200-char unbroken URL onto multiple 
     assert pos_count >= 4u64
 }
 
+test "MathML warnings survive lazy table batches and the final partial batch" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><table style='width:100%'><tbody>")
+    for i in 0..300u64 {
+        if i == 5 || i == 157 || i == 297 {
+            b.push_str("<tr><td><math><mfrac><mn>1</mn></mfrac></math></td></tr>")
+        } else {
+            b.push_str("<tr><td>ok</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let sr = StreamingRenderer.new(RenderOptions.default())
+    sr.push_html_chunk(raw.view_of())
+    assert sr.warnings().len() == 2u64
+    while sr.finish_step() { let _ = sr.take_output_chunk() }
+    assert sr.page_count() > 1u32
+    let warnings = sr.warnings()
+    assert warnings.len() == 3u64
+    for warning in warnings { assert warning.starts_with("MathML:") }
+}
+
+test "MathML page retries report each malformed formula only once" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><table style='width:100%'><tbody>")
+    for _ in 0..150u64 {
+        b.push_str("<tr><td><math><msup><mi>x</mi></msup></math></td></tr>")
+    }
+    b.push_str("</tbody></table><p><math><mfrac></mfrac></math></p></body></html>")
+    let result = render_html_to_pdf_default(b.into_str_lossy())
+    assert result.page_count > 1u32
+    assert result.warnings.len() == 151u64
+}
+
 test "streaming renderer 300-row table produces bit-identical PDF across arbitrary chunk sizes" {
     let b = std.bytes.Bytes.new()
     b.push_str("<!doctype html><html><head><style>")

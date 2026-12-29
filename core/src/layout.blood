@@ -21,6 +21,7 @@ pub const BOX_FLAG_LAZY_TABLE: u8 = 1u8
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
+    reported_rows: u64 = 0u64
     col_x: Vec<f64>
     col_w: Vec<f64>
     col_bgs: Vec<Color>
@@ -73,6 +74,7 @@ priv fn make_lazy_scratch_pools() -> LazyScratchPools {
 
 pub struct LazyTableContext {
     dom: DomTree
+    pub warnings: Vec<str>
     node_style: Vec<u32>
     before_styles: Map<u32, u32>
     after_styles: Map<u32, u32>
@@ -9649,7 +9651,7 @@ priv fn lazy_ctx_into_layout_state(
         counters: []
         counter_depth: 0u32
         layout_depth
-        warnings: []
+        warnings: std.mem.take(mut lazy.warnings)
         lazy_tables_enabled: false
         allow_lazy_table_here: false
         lazy_sections: []
@@ -9671,6 +9673,7 @@ priv fn layout_state_back_to_lazy_ctx(
     mut images: Vec<DecodedImage>,
 ) -> () {
     lazy.dom = move state.dom
+    lazy.warnings = move state.warnings
     lazy.node_style = move state.styled.node_style
     let sb = std.mem.replace(mut lazy.before_styles, move state.styled.before_styles)
     let sa = std.mem.replace(mut lazy.after_styles, move state.styled.after_styles)
@@ -9701,7 +9704,8 @@ priv fn layout_one_lazy_row_in_state(
     ri: u64,
     mut fonts: FontRegistry,
 ) -> LayoutBox {
-    layout_table_single_row_placed(
+    let warning_mark = state.warnings.len()
+    let row = layout_table_single_row_placed(
         mut state,
         mut fonts,
         lazy.sections[sec_idx].rows.view_of(),
@@ -9727,6 +9731,13 @@ priv fn layout_one_lazy_row_in_state(
         0.0,
         mut lazy.cell_style_cache,
     )
+    // Rows are visited in order, but a page break can force the same row to be laid out again.
+    if ri < lazy.sections[sec_idx].reported_rows {
+        state.warnings.truncate(warning_mark)
+    } else {
+        lazy.sections[sec_idx].reported_rows = ri + 1u64
+    }
+    row
 }
 
 // Lay out a page-worth of lazy table rows in ONE LayoutState unpack/repack (40x fewer swaps!).
@@ -9991,6 +10002,7 @@ pub fn lazy_table_load_streaming_batch(
             lazy.sections[sec_idx].next_sec_top = []
         }
         lazy.sections[sec_idx].rows = move rows
+        lazy.sections[sec_idx].reported_rows = 0u64
     }
     lazy.dom = move dom
     lazy.node_style = move node_style
@@ -10593,6 +10605,7 @@ priv fn layout_document_impl(
     let lazy_ctx: Option<LazyTableContext> = if !state.lazy_sections.is_empty() {
         .Some(LazyTableContext {
             dom: move state.dom
+            warnings: []
             node_style: move state.styled.node_style
             before_styles: move state.styled.before_styles
             after_styles: move state.styled.after_styles

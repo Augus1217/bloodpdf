@@ -213,6 +213,8 @@ Each formula uses the outer element's font and color. Spacing and script sizes
 are approximate. Child styles, matrices, stretchy delimiters, TeX input and
 semantic PDF math tags are outside this subset. Unsupported elements, invalid
 argument counts and over-budget formulas produce `[MathML?]` and a warning.
+This includes formulas in streamed table rows. The CLI prints the first
+MathML warning to stderr.
 Limits per formula are 24 levels below the root, 1,024 visited nodes and
 16 KiB of text, with at most 4 KiB per token.
 
