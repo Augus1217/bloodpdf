@@ -57,7 +57,9 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 
 ## Building the .NET package
 
-The default build precompiles the portable Wasm on the build host and embeds both artifacts. A compatible runtime loads the embedded native image. Other CPUs, platforms and Wasmtime versions can compile the original Wasm once at first use. Pass `-p:PrecompileWasm=false` to build a portable-only package. The SDK never deserializes native code from caller-supplied bytes or paths.
+The default build embeds both portable Wasm and a precompiled image for the build platform. On Linux, Windows and macOS, x64 builds target baseline x86-64 so they can run on older processors without AVX. Other architectures use the build host's CPU features. If the image is incompatible with the runtime, the SDK compiles the original Wasm once at first use. Pass `-p:PrecompileWasm=false` to build a portable-only package.
+
+Log `engine.IsPrecompiled` after construction to check which path ran. It is true only when Wasmtime loaded the embedded native image. It is false after fallback, in portable-only builds and for custom Wasm. Caller-supplied bytes and paths are always treated as Wasm.
 
 Engines using the embedded renderer share the compiled module. Each engine has its own store, memory and registrations. For parallel throughput, use one long-lived engine per worker. Custom Wasm constructors continue to use independent runtimes.
 

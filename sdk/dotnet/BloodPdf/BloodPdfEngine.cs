@@ -57,6 +57,9 @@ public sealed class BloodPdfEngine : IDisposable
     /// </summary>
     public int WasmBytesLength { get; }
 
+    /// <summary>True when the embedded native image loaded. False for runtime compilation, including custom Wasm.</summary>
+    public bool IsPrecompiled { get; }
+
     /// <summary>
     /// Initializes a new <see cref="BloodPdfEngine"/> from the embedded zero-import <c>bloodpdf.wasm</c> resource.
     /// </summary>
@@ -88,6 +91,7 @@ public sealed class BloodPdfEngine : IDisposable
             throw new BloodPdfException("bloodpdf.wasm bytes cannot be empty.");
 
         _shared = renderer != null;
+        IsPrecompiled = renderer?.IsPrecompiled ?? false;
         WasmBytesLength = renderer?.WasmLength ?? wasmBytes!.Length;
         _engine = renderer?.Engine ?? new Engine();
         try
