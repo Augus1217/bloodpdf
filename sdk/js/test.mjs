@@ -2417,6 +2417,28 @@ async function main() {
     }
   });
 
+  await test('MathML: malformed and oversized formulas warn without affecting the next render', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      for (const body of [
+        '<mfrac><mn>1</mn></mfrac>',
+        '<mtable><mtr></mtr></mtable>',
+        '<mi>x</mi>'.repeat(512),
+        '<mtext>' + 'x'.repeat(4096) + '<!--split-->y</mtext>',
+        ('<mtext>' + 'x'.repeat(4096) + '</mtext>').repeat(5),
+      ]) {
+        const res = engine.renderDetailed('<math>' + body + '</math>');
+        assertValidPdf(res.pdf, 'MathML fallback');
+        assert.ok(res.warnings.some((msg) => msg.startsWith('MathML:')));
+      }
+      const good = engine.renderDetailed('<math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>');
+      assertValidPdf(good.pdf, 'MathML fraction');
+      assert.deepEqual(good.warnings, []);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 

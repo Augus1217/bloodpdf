@@ -180,6 +180,35 @@ export default {
 
 ---
 
+## Presentation MathML
+
+Use `<math>` inline or `<math display="block">` for a centered equation. The
+renderer keeps tokens as PDF text and draws fraction bars and radicals as
+vectors. Register a TrueType font with the required symbols and select it on
+`math` via CSS. For example, with STIX Two Math registered:
+
+```html
+<style>math { font-family: "STIX Two Math"; font-size: 16pt }</style>
+<p>Let <math><msub><mi>x</mi><mn>1</mn></msub></math> be the first sample.</p>
+<math display="block">
+  <mi>r</mi><mo>=</mo>
+  <msqrt><mfrac><mi>a</mi><mi>b</mi></mfrac></msqrt>
+</math>
+```
+
+The supported subset includes `mrow`, `mi`, `mn`, `mo`, `mtext`, `mfrac`,
+`msqrt`, `mroot`, `msub`, `msup`, `msubsup`, `munder`, `mover` and `munderover`.
+`semantics` uses its first presentation child and skips subsequent annotations.
+Single ASCII letters in `mi` use mathematical italic glyphs when available
+unless `mathvariant="normal"` is set.
+
+Each formula uses the outer element's font and color. Spacing and script sizes
+are approximate. Child styles, matrices, stretchy delimiters, TeX input and
+semantic PDF math tags are outside this subset. Unsupported elements, invalid
+argument counts and over-budget formulas produce `[MathML?]` and a warning.
+Limits per formula are 24 levels below the root, 1,024 visited nodes and
+16 KiB of text, with at most 4 KiB per token.
+
 ## Architecture
 
 ```

@@ -85,9 +85,11 @@ if [ "$SKIP_WASM" -eq 0 ]; then
       -o dist/bloodpdf.wasm
     if command -v wasm-opt >/dev/null 2>&1; then
       echo "Optimizing Wasm size with wasm-opt -Oz ..."
+      # Reuse repeated constants (especially v128 literals) to stay under the raw Wasm budget.
       wasm-opt -Oz \
         --converge \
         --merge-similar-functions \
+        --const-hoisting \
         --strip-debug \
         --strip-producers \
         --enable-bulk-memory \
