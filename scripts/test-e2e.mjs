@@ -1271,11 +1271,16 @@ async function main() {
             if (preset.id === 'gcpm') {
               for (const token of [
                 'AUTOMATIC TABLE OF CONTENTS',
+                'RTL BiDi Leader',
                 'Footnotes & Dynamic Bottom Areas',
                 'Inline Footnotes, Per-Page Reset & Bookmarks',
                 'CSS GCPM Level 3 Reference Matrix',
                 '@page :nth(2)',
+                ':nth(1 of dense-notes)',
+                'Compact note A.',
+                'Compact note B.',
                 'odd · :nth(2n+1)',
+                '§ C · CSS GCPM Level 3 Reference Matrix [W3C]',
                 'Page 4 of 4',
               ]) {
                 assert.ok(

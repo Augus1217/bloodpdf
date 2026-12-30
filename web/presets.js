@@ -4242,7 +4242,7 @@ export const PRESETS = [
     name: 'CSS GCPM Level 3 Publishing Specimen',
     shortName: 'CSS GCPM 3',
     tag: 'Footnotes · TOC · Running',
-    description: 'Complete W3C CSS GCPM Level 3 publishing showcase: footnotes (@footnote, ::footnote-call/marker, inline & per-page reset), running elements (element()), auto TOC (target-counter/text + leader()), CSS bookmarks & @page :nth().',
+    description: 'Complete W3C CSS GCPM Level 3 publishing showcase: footnotes (@footnote, ::footnote-call/marker, inline/compact & per-page reset), running elements (element()), string-set/bookmark content(before|after|first-letter), auto TOC (target-counter/text + LTR & RTL leader()), CSS bookmarks (levels 1..7, open/closed) & @page :nth(An+B of group).',
     pageSize: 'A4',
     landscape: false,
     html: `<!DOCTYPE html>
@@ -4315,6 +4315,17 @@ export const PRESETS = [
         background-color: #fff8f8;
         padding: 6pt 8pt;
         margin-top: 10pt;
+      }
+    }
+
+    @page :nth(1 of dense-notes) {
+      @top-right {
+        content: ":nth(1 of dense-notes)";
+        font-family: "IBM Plex Mono", monospace;
+        font-size: 7pt;
+        color: #0369a1;
+        vertical-align: bottom;
+        padding-bottom: 5pt;
       }
     }
 
@@ -4429,6 +4440,24 @@ export const PRESETS = [
       content: " " leader(dotted) " " target-counter(attr(href), page);
       color: #64748b;
     }
+    .toc-rtl {
+      display: block;
+      direction: rtl;
+      text-decoration: none;
+      color: #0369a1;
+      font-size: 8.6pt;
+      margin-top: 6pt;
+      padding-top: 5pt;
+      border-top: 0.5pt dashed #cbd5e1;
+    }
+    .toc-rtl::before {
+      content: "\\200F RTL BiDi Leader · " target-text(attr(href)) " ";
+      font-weight: 600;
+    }
+    .toc-rtl::after {
+      content: "\\200F " leader(dotted) " \\200F" target-counter(attr(href), page);
+      color: #475569;
+    }
 
     .xref-note {
       font-size: 8.8pt;
@@ -4469,12 +4498,37 @@ export const PRESETS = [
     h2.ch-heading.closed-bm {
       bookmark-state: closed;
     }
+    h2#ch3::before {
+      content: "§ ";
+      color: #c8102e;
+    }
+    h2#ch3::after {
+      content: " [W3C]";
+      font-size: 8.5pt;
+      font-weight: 600;
+      color: #64748b;
+    }
+    h2#ch3 {
+      string-set: section-title content(before) content(first-letter) " · " content() content(after);
+      bookmark-label: content(before) content() content(after);
+    }
     h3.sec-heading {
       font-size: 10.5pt;
       color: #1e293b;
       margin: 12pt 0 5pt 0;
       counter-increment: section;
       bookmark-level: 2;
+      bookmark-label: attr(data-bm);
+    }
+    .deep-bm {
+      font-size: 8.5pt;
+      color: #475569;
+      background: #f8fafc;
+      border-left: 2.5pt solid #0369a1;
+      padding: 6pt 9pt;
+      margin-top: 10pt;
+      border-radius: 2pt;
+      bookmark-level: 7;
       bookmark-label: attr(data-bm);
     }
     p { margin: 0 0 8pt 0; text-align: justify; }
@@ -4490,6 +4544,13 @@ export const PRESETS = [
     .fn-inline {
       float: footnote;
       footnote-display: inline;
+      font-size: 8pt;
+      line-height: 1.4;
+      color: #334155;
+    }
+    .fn-compact {
+      float: footnote;
+      footnote-display: compact;
       font-size: 8pt;
       line-height: 1.4;
       color: #334155;
@@ -4558,6 +4619,7 @@ export const PRESETS = [
     <a class="toc-item" href="#ch2"></a>
     <a class="toc-sub" href="#s2-1"></a>
     <a class="toc-item" href="#ch3"></a>
+    <a class="toc-rtl" dir="rtl" href="#ch3"></a>
   </div>
 
   <div class="xref-note">
@@ -4590,7 +4652,7 @@ export const PRESETS = [
   <section class="chapter-dense">
     <h2 id="ch2" class="ch-heading closed-bm">Inline Footnotes, Per-Page Reset &amp; Bookmarks</h2>
     <p>
-      This chapter switches to the named page <code>page: dense-notes</code>, which declares <code>@page dense-notes { counter-reset: footnote; }</code> and a tinted <code>@footnote</code> box. Notice that footnote numbering restarts cleanly at <strong>1</strong> on this page<span class="fn-inline">First inline note (<code>footnote-display: inline</code>).</span>, while consecutive short notes pack side-by-side on a single row<span class="fn-inline">Second compact note on the same row.</span> instead of consuming separate vertical lines<span class="fn-inline">Third inline citation packed horizontally.</span>.
+      This chapter switches to the named page <code>page: dense-notes</code>, which declares <code>@page dense-notes { counter-reset: footnote; }</code>, a tinted <code>@footnote</code> box, and a page-group selector <code>@page :nth(1 of dense-notes)</code> shown in the top-right margin. Notice that footnote numbering restarts cleanly at <strong>1</strong> on this page<span class="fn-inline">First inline note (<code>footnote-display: inline</code>).</span>, while consecutive short notes pack side-by-side<span class="fn-inline">Second inline note.</span> and <code>footnote-display: compact</code> notes automatically share a row when they fit<span class="fn-compact">Compact note A.</span> on one line<span class="fn-compact">Compact note B.</span>.
     </p>
 
     <h3 id="s2-1" class="sec-heading" data-bm="2.1 Collapsed PDF Outlines">Collapsed PDF Outlines &amp; Custom Labels</h3>
@@ -4600,6 +4662,9 @@ export const PRESETS = [
     <p>
       Notice also the bottom-center margin box on this odd page (page 3): <code>@page :nth(2n+1)</code> automatically targets every odd page after the cover without affecting even pages.
     </p>
+    <div class="deep-bm" data-bm="Deep Outline Level 7 (GCPM §6)">
+      <strong>Deep Bookmark Level (&gt; 6):</strong> This callout declares <code>bookmark-level: 7</code> (no 6-level HTML heading cap) and is emitted directly into the PDF <code>/Outlines</code> tree.
+    </div>
   </section>
 
   <!-- PAGE 4: FEATURE MATRIX + BACK-REFERENCE -->
