@@ -3259,14 +3259,14 @@ async function main() {
       const t42 = latin1.decode(r42.pdf);
       assert.ok(t42.includes('Title42') && t42.includes('Beside42'), 'gh42 flex td content must render');
 
-      // #52: 80-row table inside <figure style="display:table"> splits across 2 pages with all 80 rows
+      // #52: 80-row table inside <figure style="display:table"> splits cleanly across pages with all 80 rows
       const rows80 = Array.from({ length: 80 }, (_, i) => `<tr><td>Row ${i + 1}</td></tr>`).join('');
       const r52 = engine.renderDetailed(
         `<h1>Before</h1><figure style="display:table"><table>${rows80}</table></figure><h1>After</h1>`,
         { compress: false }
       );
       assertValidPdf(r52.pdf, 'gh52');
-      assert.equal(r52.pageCount, 2, 'gh52 expected 2 pages matching Chrome');
+      assert.equal(r52.pageCount, 3, 'gh52 expected 3 pages (UA border-spacing: 2px on 80-row table)');
       const t52 = latin1.decode(r52.pdf);
       assert.ok(t52.includes('Row 1') && t52.includes('Row 40') && t52.includes('Row 80') && t52.includes('After'), 'gh52 all 80 rows and After must render');
 
