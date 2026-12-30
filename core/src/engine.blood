@@ -224,6 +224,14 @@ priv fn warn_accessibility_issues(
     }
 }
 
+priv fn anchor_maps_equal(a: Map<str, u32>, b: Map<str, u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for (k, v) in a.entries() {
+        if b.lookup(k) != .Some(v) { return false }
+    }
+    true
+}
+
 priv fn styled_has_page_target_counters(styled: StyledTree) -> bool {
     for i in 0..styled.pool.styles.len() {
         let st = styled.pool.styles[i]
@@ -271,7 +279,11 @@ priv fn render_dom_impl(
         tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
     }
     let target_pages: Map<str, u32> = Map.new()
-    if styled_has_page_target_counters(styled) {
+    let has_ptc = styled_has_page_target_counters(styled)
+    let p3_dom_opt: Option<DomTree> = .None
+    let p3_styled_opt: Option<StyledTree> = .None
+    let p3_fonts_opt: Option<FontRegistry> = .None
+    if has_ptc {
         let p1_dom = dom.clone()
         let p1_styled = styled.clone()
         let p1_fonts = fonts.clone()
@@ -309,6 +321,9 @@ priv fn render_dom_impl(
             move p1_layout.running_elements,
         )
         target_pages = move p1_paged.anchor_pages
+        p3_dom_opt = .Some(dom.clone())
+        p3_styled_opt = .Some(styled.clone())
+        p3_fonts_opt = .Some(fonts.clone())
     }
     let layout_out = layout_document_with_pages_and_cache(
         move dom,
@@ -321,7 +336,7 @@ priv fn render_dom_impl(
         viewport_h,
         sheet,
         options,
-        move target_pages,
+        target_pages.clone(),
     )
     for w in move layout_out.warnings {
         warnings.push(move w)
@@ -349,6 +364,46 @@ priv fn render_dom_impl(
         move layout_out.footnotes,
         move layout_out.running_elements,
     )
+    // Fixed-point Pass 3 convergence if TOC pagination shifted any anchor's page number between Pass 1 & Pass 2
+    if has_ptc && !anchor_maps_equal(target_pages, paged.anchor_pages) {
+        if move p3_dom_opt is .Some(d3) && move p3_styled_opt is .Some(s3) && move p3_fonts_opt is .Some(f3) {
+            fonts = move f3
+            let p3_ext_imgs = ImageCache.new()
+            layout_out = layout_document_with_pages_and_cache(
+                move d3,
+                move s3,
+                mut fonts,
+                mut p3_ext_imgs,
+                content_w,
+                content_h,
+                viewport_w,
+                viewport_h,
+                sheet,
+                options,
+                move paged.anchor_pages,
+            )
+            templates = PageTemplates.prepare(
+                options, meta.title, measure_first_page(sheet, options), mut fonts, mut p3_ext_imgs, mut warnings,
+            )
+            paged = paginate_document_compressed(
+                move layout_out.root,
+                layout_out.fixed_boxes.view_of(),
+                move layout_out.style_pool,
+                move layout_out.edge_pool,
+                move layout_out.run_pool,
+                move layout_out.extras,
+                sheet,
+                options,
+                meta.title,
+                mut fonts,
+                layout_out.images.view_of(),
+                mut templates,
+                move layout_out.relayout_ctx,
+                move layout_out.footnotes,
+                move layout_out.running_elements,
+            )
+        }
+    }
     templates.embed_images(mut layout_out.images)
     layout_out.fixed_boxes = []
     sheet.page_rules = []

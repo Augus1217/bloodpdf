@@ -3167,7 +3167,15 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
                         tokens.push(ContentToken.StringRef { name: sargs[0].trim(), policy })
                     }
                 }
-                4 => tokens.push(ContentToken.Text { value: "__content__" })
+                4 => {
+                    let cal = std.text.ascii_lower_str(arg.trim())
+                    match packed_str_idx(";before;after;first-letter;", cal) {
+                        0 => tokens.push(ContentToken.Text { value: "__content_before__" })
+                        1 => tokens.push(ContentToken.Text { value: "__content_after__" })
+                        2 => tokens.push(ContentToken.Text { value: "__content_first_letter__" })
+                        _ => tokens.push(ContentToken.Text { value: "__content__" })
+                    }
+                }
                 5 => {
                     let eargs = css_split_top_level(arg, ',')
                     if !eargs.is_empty() {
@@ -4086,6 +4094,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     let has_nth = false
     let nth_a: i32 = 0
     let nth_b: i32 = 0
+    let nth_group = ""
     if !trimmed_pre.is_empty() {
         // Reject commas or internal whitespace outside (...) (invalid @page prelude in Blink CSSParserImpl::ParsePageSelector)
         if css_page_prelude_has_outer_space_or_comma(trimmed_pre) {
@@ -4118,11 +4127,20 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
                 let pname = std.text.ascii_lower_str(raw_p)
                 if pname.starts_with("nth(") && pname.ends_with(")") {
                     let arg = css_slice(raw_p, 4u64, raw_p.len() - 1u64).trim()
-                    if css_parse_nth_child_arg(arg, 0u32) is .Some((na, nb, of_sels)) {
+                    let arg_l = std.text.ascii_lower_str(arg)
+                    let ab_part = arg.clone()
+                    let grp_part = ""
+                    let of_pos = std.text.find(arg_l, " of ") catch { NotFound => arg.len() }
+                    if of_pos < arg.len() {
+                        ab_part = css_slice(arg, 0u64, of_pos).trim()
+                        grp_part = css_slice(arg, of_pos + 4u64, arg.len()).trim()
+                    }
+                    if css_parse_nth_child_arg(ab_part, 0u32) is .Some((na, nb, of_sels)) {
                         if of_sels.is_empty() {
                             has_nth = true
                             nth_a = na
                             nth_b = nb
+                            nth_group = grp_part
                         } else {
                             valid = false
                             break
@@ -4408,6 +4426,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
         has_nth
         nth_a
         nth_b
+        nth_group
     }
 }
 
@@ -13111,6 +13130,7 @@ priv fn css_apply_page_cascade(
     page_rules: [PageRule],
     target_name: str,
     page_index: u32,
+    group_page_index: u32,
     is_right_page: bool,
     is_blank: bool,
     is_first: bool,
@@ -13121,13 +13141,23 @@ priv fn css_apply_page_cascade(
         | (if is_blank { 2u8 } else { 0u8 })
         | (if !is_right_page { 4u8 } else { 8u8 })
     let page_num_1 = (page_index + 1u32).to_i32()
+    let grp_num_1 = (group_page_index + 1u32).to_i32()
     // Specificity order: (0,0) -> (0,1: left/right) -> (1,0: first/blank/nth) -> ...
     for step in 0u8..8u8 {
         for pr in page_rules {
-            if !pr.valid || pr.name != target_name { continue }
+            if !pr.valid { continue }
+            if !pr.nth_group.is_empty() {
+                if target_name.is_empty() || pr.nth_group != target_name { continue }
+                if !pr.name.is_empty() && pr.name != target_name { continue }
+            } else {
+                if pr.name != target_name { continue }
+            }
             let rm = css_page_rule_mask(pr)
             if (rm & page_mask) != rm { continue }
-            if pr.has_nth && !css_matches_page_nth(page_num_1, pr.nth_a, pr.nth_b) { continue }
+            if pr.has_nth {
+                let n_val = if !pr.nth_group.is_empty() { grp_num_1 } else { page_num_1 }
+                if !css_matches_page_nth(n_val, pr.nth_a, pr.nth_b) { continue }
+            }
             let fb_cnt: u8 = (if (rm & 1u8) != 0u8 { 1u8 } else { 0u8 })
                 + (if (rm & 2u8) != 0u8 { 1u8 } else { 0u8 })
                 + (if pr.has_nth { 1u8 } else { 0u8 })
@@ -13154,7 +13184,7 @@ pub fn resolve_named_page_style(
     landscape: bool,
 ) -> ResolvedPageStyle {
     resolve_page_cascade(stylesheet, page_name, page_index, page_kind, default_w, default_h,
-        default_mt, default_mr, default_mb, default_ml, landscape, true, true)
+        default_mt, default_mr, default_mb, default_ml, landscape, true, true, 0u32)
 }
 
 // Measuring the viewport and page area only needs the outer page rules.
@@ -13173,6 +13203,7 @@ priv fn resolve_page_cascade(
     landscape: bool,
     include_boxes: bool,
     prefer_css_page_size: bool,
+    group_page_index: u32 = 0u32,
 ) -> ResolvedPageStyle {
     let is_blank = page_kind == PageKind.Blank
     let res = ResolvedPageStyle {
@@ -13190,9 +13221,9 @@ priv fn resolve_page_cascade(
     let is_right_page = page_index % 2 == 0
     let is_first = page_index == 0
 
-    css_apply_page_cascade(mut res, mut lc, mut is_landscape, stylesheet.page_rules.view_of(), "", page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
+    css_apply_page_cascade(mut res, mut lc, mut is_landscape, stylesheet.page_rules.view_of(), "", page_index, group_page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
     if !page_name.is_empty() {
-        css_apply_page_cascade(mut res, mut lc, mut is_landscape, stylesheet.page_rules.view_of(), page_name, page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
+        css_apply_page_cascade(mut res, mut lc, mut is_landscape, stylesheet.page_rules.view_of(), page_name, page_index, group_page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
     }
 
     // Apply orientation swap if landscape was requested and width < height BEFORE

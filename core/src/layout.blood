@@ -2112,6 +2112,38 @@ priv fn empty_box_sid(kind: BoxKind, style_id: u32) -> LayoutBox {
     make_layout_box(kind, Rect.zero(), style_id, 0u32, 0u32, 0u16, [])
 }
 
+priv fn first_letter_str(raw: str) -> str {
+    let tr = raw.trim()
+    if tr.is_empty() { return "" }
+    let (_, step) = layout_utf8_next(tr, 0u64)
+    tr[0..step].clone()
+}
+
+priv fn node_pseudo_plain_text(state: LayoutState, node_id: u32, is_before: bool) -> str {
+    let ps_opt = if is_before { state.styled.before_style_id(node_id) } else { state.styled.after_style_id(node_id) }
+    if ps_opt is .Some(psid) {
+        let ps = state.styled.pool.styles[psid.to_u64()].clone()
+        if ps.has_content && ps.display != Display.None {
+            return eval_pseudo_content_ro(state, ps, ps.content.view_of(), node_id)
+        }
+    }
+    ""
+}
+
+priv fn string_set_needs_pseudo_text(ops: [StringSetOp]) -> (bool, bool) {
+    let nb = false
+    let na = false
+    for i in 0..ops.len() {
+        for ti in 0..ops[i].content.len() {
+            if ops[i].content[ti] is ContentToken.Text { value } {
+                if value == "__content_before__" { nb = true }
+                else if value == "__content_after__" { na = true }
+            }
+        }
+    }
+    (nb, na)
+}
+
 priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: u32, inherited_href: str) -> () {
     let st_meta = state.styled.pool.styles[b.style_id.to_u64()]
     let z = if st_meta.position != Position.Static { st_meta.z_index } else { Z_INDEX_AUTO }
@@ -2126,17 +2158,21 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     let h_lvl: u8 = if st_meta.bookmark_level == 0i8 {
         0u8
     } else if st_meta.bookmark_level > 0i8 {
-        let lv = st_meta.bookmark_level.to_u8()
-        if lv > 6u8 { 6u8 } else { lv }
+        st_meta.bookmark_level.to_u8()
     } else if tag.len() == 2u64 && tag.byte(0u64) == 104u8 {
         heading_level_for_tag(tag)
     } else {
         0u8
     }
+    let (need_ss_b, need_ss_a) = if !st_meta.string_set.is_empty() {
+        string_set_needs_pseudo_text(st_meta.string_set.view_of())
+    } else {
+        (false, false)
+    }
     if !state.styled.pool.styles[b.style_id.to_u64()].anchor_name.is_empty() {
         let _ = box_extra_ensure(mut b, mut state.extras)
     }
-    if z == Z_INDEX_AUTO && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 {
+    if z == Z_INDEX_AUTO && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 && !need_ss_b && !need_ss_a {
         return
     }
     let anchor = if has_attrs {
@@ -2151,7 +2187,7 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     } else {
         ""
     }
-    if z != Z_INDEX_AUTO || !anchor.is_empty() || !href.is_empty() || h_lvl > 0u8 {
+    if z != Z_INDEX_AUTO || !anchor.is_empty() || !href.is_empty() || h_lvl > 0u8 || need_ss_b || need_ss_a {
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].z_index = z
         if !anchor.is_empty() {
@@ -2159,6 +2195,12 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
         }
         if !href.is_empty() {
             state.extras[eidx].link_href = href
+        }
+        if need_ss_b {
+            state.extras[eidx].before_text = node_pseudo_plain_text(state, node_id, true)
+        }
+        if need_ss_a {
+            state.extras[eidx].after_text = node_pseudo_plain_text(state, node_id, false)
         }
         if h_lvl > 0u8 {
             state.extras[eidx].heading_level = h_lvl
@@ -2170,6 +2212,12 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
                 for lti in 0..lbl_toks.len() {
                     if lbl_toks[lti] is ContentToken.Text { value } && value == "__content__" {
                         out.push(raw_dom_txt)
+                    } else if lbl_toks[lti] is ContentToken.Text { value } && value == "__content_before__" {
+                        out.push(node_pseudo_plain_text(state, node_id, true))
+                    } else if lbl_toks[lti] is ContentToken.Text { value } && value == "__content_after__" {
+                        out.push(node_pseudo_plain_text(state, node_id, false))
+                    } else if lbl_toks[lti] is ContentToken.Text { value } && value == "__content_first_letter__" {
+                        out.push(first_letter_str(raw_dom_txt))
                     } else {
                         let one: Vec<ContentToken> = [lbl_toks[lti].clone()]
                         out.push(eval_pseudo_content_ro(state, bm_st, one.view_of(), node_id))
@@ -5757,7 +5805,7 @@ priv fn layout_footnote_entry(
     if std.f64.abs(fn_box.rect.x) > 0.001 || std.f64.abs(fn_box.rect.y) > 0.001 {
         shift_box_tree(mut state, mut fn_box, -fn_box.rect.x, -fn_box.rect.y)
     }
-    if fn_disp == FootnoteDisplay.Inline {
+    if fn_disp == FootnoteDisplay.Inline || fn_disp == FootnoteDisplay.Compact {
         let max_lw = footnote_max_line_w(fn_box, state.edges, state.extras.view_of(), 0u32)
         if max_lw > 0.0 {
             let fe = state.edges.edges[fn_box.edges_id.to_u64()]
@@ -7901,7 +7949,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                 mut state, mut fonts, src_atoms.view_of(), placed.view_of(), ls, le, cur_is_rtl,
                 para_levels.view_of(), atom_cp_starts.view_of(),
                 start_opens, end_opens,
-                start_x, extra_space_w, emit_ctx, mut line_children, mut line_run_indices,
+                start_x, extra_space_w, leader_extra_each, emit_ctx, mut line_children, mut line_run_indices,
             )
         } else {
             let pen_x = start_x
@@ -8426,6 +8474,7 @@ priv struct BidiAtomSeg {
 
 priv enum BidiVisItemKind {
     Atomic { atom_idx: u64 }
+    Leader { atom_idx: u64 }
     Gap { width: f64 }
     EmptySpan
     Run {
@@ -8759,6 +8808,7 @@ priv fn emit_bidi_line_atoms(
     end_opens: [OpenInlineRec],
     start_x: f64,
     extra_space_w: f64,
+    leader_extra_each: f64,
     ctx: LineEmitCtx,
     mut line_children: Vec<LayoutBox>,
     mut line_run_indices: Vec<u32>,
@@ -8844,7 +8894,7 @@ priv fn emit_bidi_line_atoms(
                 let lv = if cp0 >= l1_tail_start { base_lv } else if cp0 < para_levels.len() { para_levels[cp0] } else { base_lv }
                 segs.push(BidiAtomSeg { atom_idx: k, byte_start: 0u64, byte_end: 0u64, level: lv, span_stack_idx: cur_stack_idx })
             }
-            InlineAtomKind.Tab { .. } => {
+            InlineAtomKind.Tab { .. } | InlineAtomKind.Leader { .. } => {
                 for fi in 0..last_open_had_content.len() { last_open_had_content[fi] = true }
                 let lv = if cp0 >= l1_tail_start { base_lv } else if cp0 < para_levels.len() { para_levels[cp0] } else { base_lv }
                 segs.push(BidiAtomSeg { atom_idx: k, byte_start: 0u64, byte_end: 0u64, level: lv, span_stack_idx: cur_stack_idx })
@@ -8890,6 +8940,11 @@ priv fn emit_bidi_line_atoms(
         }
         if a.kind is InlineAtomKind.Tab { .. } {
             vis_items.push(BidiVisItem { level: sg.level, anc_spans: move sg_spans, kind: BidiVisItemKind.Gap { width: a.width } })
+            si = si + 1u64
+            continue
+        }
+        if a.kind is InlineAtomKind.Leader { .. } {
+            vis_items.push(BidiVisItem { level: sg.level, anc_spans: move sg_spans, kind: BidiVisItemKind.Leader { atom_idx: sg.atom_idx } })
             si = si + 1u64
             continue
         }
@@ -9093,6 +9148,56 @@ priv fn emit_bidi_line_atoms(
                 } else {
                     pen_x = emit_atomic_inline_atom(mut state, atoms[placed[atom_idx]], pen_x, ctx, mut line_children)
                 }
+            }
+            BidiVisItemKind.Leader { atom_idx } => {
+                let la = atoms[placed[atom_idx]]
+                let slot_w = la.width + leader_extra_each
+                let slot_x0 = pen_x
+                let slot_x1 = pen_x + slot_w
+                if la.kind is InlineAtomKind.Leader { pattern } {
+                    let pat_w = la.width
+                    if pat_w > 0.01 && slot_w >= pat_w - 0.01 && !pattern.is_empty() {
+                        let line_right = ctx.band_l + ctx.avail_line_w
+                        let k_start = std.f64.floor((line_right - slot_x0) / pat_w + 1.0e-6).to_i64()
+                        let k_stop = std.f64.ceil((line_right - slot_x1) / pat_w - 1.0e-6).to_i64()
+                        let reps_i = k_start - k_stop
+                        if reps_i > 0 {
+                            let reps = std.num.min(reps_i.to_u64(), 512u64)
+                            let x_first = line_right - (k_start.to_f64() * pat_w)
+                            let rep_str = ""
+                            for _ in 0..reps { rep_str.push(pattern) }
+                            let lgeom = InlineSpanGeom {
+                                has_chrome: false
+                                dec_style_id: STYLE_NONE
+                                force_child: !chrome_stack.is_empty()
+                                tag_id: la.tag_id
+                                pad_l: 0.0, pad_r: 0.0, pad_t: 0.0, pad_b: 0.0
+                                lh: la.line_height
+                                css_lh: if la.css_line_height > 0.0 { la.css_line_height } else { la.line_height }
+                                parent_fs: la.parent_font_size
+                                parent_asc: la.parent_ascent
+                                parent_desc: la.parent_descent
+                                parent_xh: la.parent_x_height
+                                est_w: pat_w * reps.to_f64()
+                                rel_dx: la.rel_dx
+                                rel_dy: la.rel_dy
+                            }
+                            if !chrome_stack.is_empty() {
+                                let top = chrome_stack.len() - 1u64
+                                let _ = emit_inline_text_run(
+                                    mut state, mut fonts, la.font_id, rep_str, la.props, la.span_style_id, la.link_href,
+                                    lgeom, x_first, ctx, mut chrome_stack[top].children, mut line_run_indices,
+                                )
+                            } else {
+                                let _ = emit_inline_text_run(
+                                    mut state, mut fonts, la.font_id, rep_str, la.props, la.span_style_id, la.link_href,
+                                    lgeom, x_first, ctx, mut line_children, mut line_run_indices,
+                                )
+                            }
+                        }
+                    }
+                }
+                pen_x = slot_x1
             }
             BidiVisItemKind.Gap { width } => {
                 pen_x = pen_x + width
