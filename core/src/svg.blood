@@ -3310,6 +3310,12 @@ priv fn svg_render_element(
     }
 }
 
+// `missing` has the painted <image> elements without a known image, with their sources.
+priv struct SvgDrawing {
+    commands: Vec<DrawCommand>
+    missing: Vec<(u32, str)> = []
+}
+
 pub fn render_svg_node(
     dom: DomTree,
     svg_node_id: u32,
@@ -3317,20 +3323,17 @@ pub fn render_svg_node(
     mut reg: FontRegistry,
     inherited_color: Color,
 ) -> Vec<DrawCommand> {
-    let missing: Vec<(u32, str)> = []
-    render_svg_document(dom, svg_node_id, target, mut reg, inherited_color, Map.new(), mut missing)
+    draw_svg_document(dom, svg_node_id, target, mut reg, inherited_color, Map.new()).commands
 }
 
-// `missing` gets the painted <image> elements that aren't in `images`, with their sources.
-priv fn render_svg_document(
+priv fn draw_svg_document(
     dom: DomTree,
     svg_node_id: u32,
     target: Rect,
     mut reg: FontRegistry,
     inherited_color: Color,
     move images: Map<u32, RasterImageRef>,
-    mut missing: Vec<(u32, str)>,
-) -> Vec<DrawCommand> {
+) -> SvgDrawing {
     // A standalone SVG document is styled by its own <style> elements.
     let css = std.bytes.Bytes.new()
     for sheet in dom.styles {
@@ -3347,7 +3350,7 @@ priv fn render_svg_document(
     } else {
         compute_styles(dom, parse_stylesheet(css.into_str_lossy()), target.w, target.h)
     }
-    render_svg_root(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, true, mut missing)
+    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, true)
 }
 
 pub fn render_svg_with_resources(
@@ -3359,11 +3362,10 @@ pub fn render_svg_with_resources(
     styled: StyledTree,
     move images: Map<u32, RasterImageRef>,
 ) -> Vec<DrawCommand> {
-    let missing: Vec<(u32, str)> = []
-    render_svg_root(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, false, mut missing)
+    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, false).commands
 }
 
-priv fn render_svg_root(
+priv fn draw_svg(
     dom: DomTree,
     svg_node_id: u32,
     target: Rect,
@@ -3372,11 +3374,10 @@ priv fn render_svg_root(
     styled: StyledTree,
     move images: Map<u32, RasterImageRef>,
     standalone: bool,
-    mut missing: Vec<(u32, str)>,
-) -> Vec<DrawCommand> {
+) -> SvgDrawing {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
-        return cmds
+        return SvgDrawing { commands: move cmds }
     }
     let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let size = svg_intrinsic_size(dom, svg_node_id)
@@ -3398,7 +3399,7 @@ priv fn render_svg_root(
     let root_st = svg_default_state(base_ctm, inherited_color)
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, vb_h, styled, !standalone)
     if root_st.display_none || root_st.opacity <= 0.0 {
-        return cmds
+        return SvgDrawing { commands: move cmds }
     }
 
     let clip = !root_st.overflow_visible
@@ -3418,7 +3419,6 @@ priv fn render_svg_root(
         svg_render_element(dom, cid, root_st, vb_w, vb_h, mut defs, styled, 0, mut reg, mut cmds)
         cid = dom.next_sibling(cid)
     }
-    missing = move defs.missing
 
     if need_root_group {
         if cmds.len() > root_group_start + 1 {
@@ -3431,7 +3431,7 @@ priv fn render_svg_root(
     if clip {
         cmds.push(DrawCommand.RestoreState)
     }
-    cmds
+    SvgDrawing { commands: move cmds, missing: move defs.missing }
 }
 
 // ============================================================================
