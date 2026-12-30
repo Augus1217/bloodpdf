@@ -1831,6 +1831,7 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color, ctx: Cs
         shape
         extent
         repeating
+        is_css_radial: true
         stops
     })
 }
@@ -3804,8 +3805,8 @@ priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Col
                         layer.image.url = css_strip_quotes(css_slice(tok, 4, tok.len() - 1).trim())
                     } else if tl.contains("gradient(") {
                         layer.gradient = tok.clone()
-                    } else if packed_str_has(";no-repeat;repeat;repeat-x;repeat-y;", tl) {
-                        layer.image.repeat = css_margin_repeat(tl)
+                    } else if css_background_repeat(tl) is .Some(rep) {
+                        layer.image.repeat = rep
                     } else if css_parse_color_with_current(tok, current) is .Some(c) {
                         color = c
                     } else if tl != "none" {
@@ -3828,12 +3829,7 @@ priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Col
 }
 
 priv fn css_margin_repeat(val: str) -> BackgroundRepeat {
-    match packed_str_idx(";no-repeat;repeat-x;repeat-y;", val) {
-        0 => BackgroundRepeat.NoRepeat
-        1 => BackgroundRepeat.RepeatX
-        2 => BackgroundRepeat.RepeatY
-        _ => BackgroundRepeat.Repeat
-    }
+    css_background_repeat(val) ?? BackgroundRepeat.Repeat
 }
 
 priv fn css_apply_page_decls(mut s: ComputedStyle, parent: ComputedStyle, decls: [CssDeclaration], ctx: CssEvalCtx, mut layers: Vec<MarginBackground>) {
@@ -7053,15 +7049,24 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
             5 => if !args.is_empty() { if css_parse_f64(args[0]) is .Some(sy) { ops.push(TransformOp.Scale { x: 1.0, y: sy }) } }
             6 => if !args.is_empty() { if css_parse_angle_deg(args[0]) is .Some(deg) { ops.push(TransformOp.Rotate { deg }) } }
             7 => if !args.is_empty() {
-                if css_parse_angle_deg(args[0]) is .Some(dx) { ops.push(TransformOp.SkewX { deg: dx }) }
-                if args.len() >= 2 { if css_parse_angle_deg(args[1]) is .Some(dy) { ops.push(TransformOp.SkewY { deg: dy }) } }
+                if css_parse_angle_deg(args[0]) is .Some(dx) {
+                    if args.len() >= 2 {
+                        if css_parse_angle_deg(args[1]) is .Some(dy) {
+                            ops.push(TransformOp.Skew { x_deg: dx, y_deg: dy })
+                        } else {
+                            ops.push(TransformOp.SkewX { deg: dx })
+                        }
+                    } else {
+                        ops.push(TransformOp.SkewX { deg: dx })
+                    }
+                }
             }
             8 => if !args.is_empty() { if css_parse_angle_deg(args[0]) is .Some(deg) { ops.push(TransformOp.SkewX { deg }) } }
             9 => if !args.is_empty() { if css_parse_angle_deg(args[0]) is .Some(deg) { ops.push(TransformOp.SkewY { deg }) } }
             10 => if args.len() >= 6 {
                 let a = css_parse_f64(args[0]) ?? 1.0; let b = css_parse_f64(args[1]) ?? 0.0
                 let c = css_parse_f64(args[2]) ?? 0.0; let d = css_parse_f64(args[3]) ?? 1.0
-                let e = css_parse_f64(args[4]) ?? 0.0; let f = css_parse_f64(args[5]) ?? 0.0
+                let e = (css_parse_f64(args[4]) ?? 0.0) * 0.75; let f = (css_parse_f64(args[5]) ?? 0.0) * 0.75
                 ops.push(TransformOp.Matrix { m: Matrix2D { a, b, c, d, e, f } })
             }
             11 => if !args.is_empty() {
@@ -7096,7 +7101,7 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
             16 => if args.len() >= 16 {
                 let a = css_parse_f64(args[0]) ?? 1.0; let b = css_parse_f64(args[1]) ?? 0.0
                 let c = css_parse_f64(args[4]) ?? 0.0; let d = css_parse_f64(args[5]) ?? 1.0
-                let e = css_parse_f64(args[12]) ?? 0.0; let f = css_parse_f64(args[13]) ?? 0.0
+                let e = (css_parse_f64(args[12]) ?? 0.0) * 0.75; let f = (css_parse_f64(args[13]) ?? 0.0) * 0.75
                 ops.push(TransformOp.Matrix { m: Matrix2D { a, b, c, d, e, f } })
             }
             17 | 18 | 19 | 20 => if !args.is_empty() {
@@ -7266,25 +7271,28 @@ priv fn css_apply_line_height(mut style: ComputedStyle, raw: str, em_pt: f64, ct
     false
 }
 
-priv fn css_parse_corner_radius_axis(raw: str, ctx: CssEvalCtx) -> (Vec<f64>, Vec<bool>) {
+priv fn css_parse_corner_radius_axis(raw: str, ctx: CssEvalCtx) -> (Vec<f64>, Vec<i16>) {
     let vals: Vec<f64> = []
-    let is_pct: Vec<bool> = []
+    let pcts: Vec<i16> = []
     let toks = css_split_ws_tokens(raw)
     for tok in toks {
         if parse_length_value(tok, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(l) {
             if l.kind == LengthKind.Pt {
                 vals.push(if l.value < 0.0 { 0.0 } else { l.value })
-                is_pct.push(false)
+                pcts.push(0i16)
             } else if l.kind == LengthKind.Percent {
-                vals.push(if l.pct < 0.0 { 0.0 } else { l.pct })
-                is_pct.push(true)
+                vals.push(0.0)
+                pcts.push(if l.pct < 0.0 { 0i16 } else { CornerRadii.pct_to_i16(l.pct) })
+            } else if l.kind == LengthKind.Calc {
+                vals.push(l.value)
+                pcts.push(CornerRadii.pct_to_i16(l.pct))
             }
         }
     }
-    (vals, is_pct)
+    (vals, pcts)
 }
 
-priv fn css_expand_4_f64(vals: [f64]) -> (f64, f64, f64, f64) {
+priv fn css_expand_4_i16(vals: [i16]) -> (i16, i16, i16, i16) {
     if vals.len() == 1 {
         (vals[0], vals[0], vals[0], vals[0])
     } else if vals.len() == 2 {
@@ -7296,7 +7304,7 @@ priv fn css_expand_4_f64(vals: [f64]) -> (f64, f64, f64, f64) {
     }
 }
 
-priv fn css_expand_4_bool(vals: [bool]) -> (bool, bool, bool, bool) {
+priv fn css_expand_4_f64(vals: [f64]) -> (f64, f64, f64, f64) {
     if vals.len() == 1 {
         (vals[0], vals[0], vals[0], vals[0])
     } else if vals.len() == 2 {
@@ -7318,34 +7326,25 @@ priv fn css_parse_border_radius_val(val: str, ctx: CssEvalCtx) -> Option<CornerR
         return .None
     }
     let (tl_x, tr_x, br_x, bl_x) = css_expand_4_f64(xs.view_of())
-    let (tl_xp, tr_xp, br_xp, bl_xp) = css_expand_4_bool(xp.view_of())
-    let mask: u8 = 0u8
-    if tl_xp { mask = mask | RADII_PCT_TL_X }
-    if tr_xp { mask = mask | RADII_PCT_TR_X }
-    if br_xp { mask = mask | RADII_PCT_BR_X }
-    if bl_xp { mask = mask | RADII_PCT_BL_X }
+    let (tl_cp, tr_cp, br_cp, bl_cp) = css_expand_4_i16(xp.view_of())
 
     if br_parts.len() >= 2 {
         let (ys, yp) = css_parse_corner_radius_axis(br_parts[1], ctx)
         if !ys.is_empty() {
             let (tl_y, tr_y, br_y, bl_y) = css_expand_4_f64(ys.view_of())
-            let (tl_yp, tr_yp, br_yp, bl_yp) = css_expand_4_bool(yp.view_of())
-            if tl_yp { mask = mask | RADII_PCT_TL_Y }
-            if tr_yp { mask = mask | RADII_PCT_TR_Y }
-            if br_yp { mask = mask | RADII_PCT_BR_Y }
-            if bl_yp { mask = mask | RADII_PCT_BL_Y }
-            return .Some(CornerRadii.with_pct(tl_x, tr_x, br_x, bl_x, tl_y, tr_y, br_y, bl_y, mask))
+            let (tl_ycp, tr_ycp, br_ycp, bl_ycp) = css_expand_4_i16(yp.view_of())
+            return .Some(CornerRadii {
+                tl: tl_x, tr: tr_x, br: br_x, bl: bl_x
+                tl_y: tl_y.to_f32(), tr_y: tr_y.to_f32(), br_y: br_y.to_f32(), bl_y: bl_y.to_f32()
+                tl_pct: tl_cp, tr_pct: tr_cp, br_pct: br_cp, bl_pct: bl_cp
+                tl_y_pct: tl_ycp, tr_y_pct: tr_ycp, br_y_pct: br_ycp, bl_y_pct: bl_ycp
+            })
         }
     }
-    // Circular (or uniform % on both axes when pct_mask is set)
-    if mask != 0u8 {
-        if tl_xp { mask = mask | RADII_PCT_TL_Y }
-        if tr_xp { mask = mask | RADII_PCT_TR_Y }
-        if br_xp { mask = mask | RADII_PCT_BR_Y }
-        if bl_xp { mask = mask | RADII_PCT_BL_Y }
-        return .Some(CornerRadii.with_pct(tl_x, tr_x, br_x, bl_x, tl_x, tr_x, br_x, bl_x, mask))
-    }
-    .Some(CornerRadii { tl: tl_x, tr: tr_x, br: br_x, bl: bl_x })
+    .Some(CornerRadii {
+        tl: tl_x, tr: tr_x, br: br_x, bl: bl_x
+        tl_pct: tl_cp, tr_pct: tr_cp, br_pct: br_cp, bl_pct: bl_cp
+    })
 }
 
 priv fn css_parse_pos_axis(tok: str, is_x: bool, ctx: CssEvalCtx) -> Option<Length> {
@@ -7442,14 +7441,297 @@ priv fn css_parse_background_size(raw: str, ctx: CssEvalCtx) -> BackgroundSize {
     BackgroundSize { kind: BackgroundSizeKind.Explicit, width: w, height: h }
 }
 
+priv fn css_parse_transform_origin(raw: str, ctx: CssEvalCtx) -> TransformOrigin {
+    let toks = css_split_ws_tokens(raw)
+    if toks.len() >= 3 {
+        let two = toks[0].clone()
+        two.push(" ")
+        two.push(toks[1])
+        let (ox, oy) = css_parse_position_2d(two, ctx, 50.0)
+        return TransformOrigin { x: ox, y: oy }
+    }
+    let (ox, oy) = css_parse_position_2d(raw, ctx, 50.0)
+    TransformOrigin { x: ox, y: oy }
+}
+
+priv fn css_parse_translate_prop(raw: str, ctx: CssEvalCtx) -> Option<Option<TransformOp>> {
+    let t = raw.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if tl == "none" { return .Some(.None) }
+    let toks = css_split_ws_tokens(t)
+    if toks.is_empty() || toks.len() > 3 { return .None }
+    let .Some(l0) = css_len(toks[0], ctx) else { return .None }
+    if l0.kind != LengthKind.Pt && l0.kind != LengthKind.Percent && l0.kind != LengthKind.Calc { return .None }
+    let tx = if l0.kind == LengthKind.Percent { 0.0 } else { l0.value }
+    let tx_pct = if l0.kind == LengthKind.Pt { 0.0 } else { l0.pct }
+    let ty = 0.0
+    let ty_pct = 0.0
+    if toks.len() >= 2 {
+        let .Some(l1) = css_len(toks[1], ctx) else { return .None }
+        if l1.kind != LengthKind.Pt && l1.kind != LengthKind.Percent && l1.kind != LengthKind.Calc { return .None }
+        ty = if l1.kind == LengthKind.Percent { 0.0 } else { l1.value }
+        ty_pct = if l1.kind == LengthKind.Pt { 0.0 } else { l1.pct }
+    }
+    if toks.len() == 3 {
+        let .Some(l2) = css_len(toks[2], ctx) else { return .None }
+        if l2.kind != LengthKind.Pt { return .None }
+    }
+    .Some(.Some(TransformOp.Translate { x: tx, y: ty, x_pct: tx_pct, y_pct: ty_pct }))
+}
+
+priv fn css_parse_rotate_prop(raw: str) -> Option<Option<TransformOp>> {
+    let t = raw.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if tl == "none" { return .Some(.None) }
+    let toks = css_split_ws_tokens(tl)
+    if toks.len() == 1 {
+        let .Some(deg) = css_parse_angle_deg(toks[0]) else { return .None }
+        return .Some(.Some(TransformOp.Rotate { deg }))
+    }
+    if toks.len() == 2 {
+        let (axis, ang_tok) = if packed_str_has(";x;y;z;", toks[0]) {
+            (toks[0].clone(), toks[1].clone())
+        } else if packed_str_has(";x;y;z;", toks[1]) {
+            (toks[1].clone(), toks[0].clone())
+        } else {
+            return .None
+        }
+        let .Some(deg) = css_parse_angle_deg(ang_tok) else { return .None }
+        if axis == "z" {
+            return .Some(.Some(TransformOp.Rotate { deg }))
+        }
+        let c = std.f64.cos(deg * (std.f64.PI / 180.0))
+        return if axis == "x" {
+            .Some(.Some(TransformOp.Scale { x: 1.0, y: c }))
+        } else {
+            .Some(.Some(TransformOp.Scale { x: c, y: 1.0 }))
+        }
+    }
+    if toks.len() == 4 {
+        let .Some(x) = css_parse_f64(toks[0]) else { return .None }
+        let .Some(y) = css_parse_f64(toks[1]) else { return .None }
+        let .Some(z) = css_parse_f64(toks[2]) else { return .None }
+        let .Some(deg) = css_parse_angle_deg(toks[3]) else { return .None }
+        if x == 0.0 && y == 0.0 && z != 0.0 {
+            return .Some(.Some(TransformOp.Rotate { deg: if z < 0.0 { -deg } else { deg } }))
+        }
+        return .Some(.Some(TransformOp.Rotate { deg: 0.0 }))
+    }
+    .None
+}
+
+priv fn css_parse_scale_num(tok: str) -> Option<f64> {
+    if tok.ends_with("%") {
+        let .Some(p) = css_parse_f64(css_slice(tok, 0, tok.len() - 1)) else { return .None }
+        .Some(p / 100.0)
+    } else {
+        css_parse_f64(tok)
+    }
+}
+
+priv fn css_parse_scale_prop(raw: str) -> Option<Option<TransformOp>> {
+    let t = raw.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if tl == "none" { return .Some(.None) }
+    let toks = css_split_ws_tokens(tl)
+    if toks.is_empty() || toks.len() > 3 { return .None }
+    let .Some(sx) = css_parse_scale_num(toks[0]) else { return .None }
+    let sy = if toks.len() >= 2 {
+        let .Some(v) = css_parse_scale_num(toks[1]) else { return .None }
+        v
+    } else {
+        sx
+    }
+    if toks.len() == 3 {
+        let .Some(_) = css_parse_scale_num(toks[2]) else { return .None }
+    }
+    .Some(.Some(TransformOp.Scale { x: sx, y: sy }))
+}
+
+priv fn css_parse_filter_num_or_pct(raw: str, default_val: f64) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .Some(default_val) }
+    if t.ends_with("%") {
+        let .Some(p) = css_parse_f64(css_slice(t, 0, t.len() - 1)) else { return .None }
+        .Some(p / 100.0)
+    } else {
+        css_parse_f64(t)
+    }
+}
+
+priv fn css_parse_filters(raw: str, current: Color, ctx: CssEvalCtx) -> Option<Vec<FilterOp>> {
+    let t = raw.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if tl == "none" { return .Some([]) }
+    if t.is_empty() { return .None }
+    let ops: Vec<FilterOp> = []
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && css_is_space(t.byte(i)) { i += 1 }
+        if i >= n { break }
+        let fn_start = i
+        while i < n && t.byte(i) != '(' && !css_is_space(t.byte(i)) { i += 1 }
+        let fname = std.text.ascii_lower_str(css_slice(t, fn_start, i))
+        if i >= n || t.byte(i) != '(' { return .None }
+        i += 1
+        let a_start = i
+        let depth: u32 = 1u32
+        while i < n && depth > 0u32 {
+            let b = t.byte(i)
+            if b == '(' { depth += 1u32 }
+            else if b == ')' { depth -= 1u32 }
+            if depth > 0u32 { i += 1 }
+        }
+        let inner = css_slice(t, a_start, i).trim()
+        if i < n { i += 1 }
+        match packed_str_idx(";opacity;grayscale;brightness;contrast;sepia;invert;saturate;hue-rotate;blur;drop-shadow;", fname) {
+            0 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Opacity { amount: std.f64.clamp(v, 0.0, 1.0) })
+            }
+            1 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Grayscale { amount: std.f64.clamp(v, 0.0, 1.0) })
+            }
+            2 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Brightness { amount: v })
+            }
+            3 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Contrast { amount: v })
+            }
+            4 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Sepia { amount: std.f64.clamp(v, 0.0, 1.0) })
+            }
+            5 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Invert { amount: std.f64.clamp(v, 0.0, 1.0) })
+            }
+            6 => {
+                let .Some(v) = css_parse_filter_num_or_pct(inner, 1.0) else { return .None }
+                if v < 0.0 { return .None }
+                ops.push(FilterOp.Saturate { amount: v })
+            }
+            7 => {
+                let deg = if inner.is_empty() { 0.0 } else {
+                    let .Some(d) = css_parse_angle_deg(inner) else { return .None }
+                    d
+                }
+                ops.push(FilterOp.HueRotate { deg })
+            }
+            8 => {
+                let r = if inner.is_empty() { 0.0 } else {
+                    let .Some(l) = css_pt(inner, ctx) else { return .None }
+                    if l < 0.0 { return .None }
+                    l
+                }
+                ops.push(FilterOp.Blur { radius: r })
+            }
+            9 => {
+                let toks = css_split_ws_tokens(inner)
+                let lens: Vec<f64> = []
+                let col_opt: Option<Color> = .None
+                for tok in toks {
+                    if css_pt(tok, ctx) is .Some(v) {
+                        lens.push(v)
+                    } else if css_parse_color_with_current(tok, current) is .Some(c) {
+                        col_opt = .Some(c)
+                    } else {
+                        return .None
+                    }
+                }
+                if lens.len() < 2 || lens.len() > 3 { return .None }
+                let blur = if lens.len() >= 3 { std.f64.max(0.0, lens[2]) } else { 0.0 }
+                ops.push(FilterOp.DropShadow {
+                    offset_x: lens[0]
+                    offset_y: lens[1]
+                    blur
+                    color: col_opt ?? current
+                })
+            }
+            _ => return .None
+        }
+    }
+    if ops.is_empty() { .None } else { .Some(ops) }
+}
+
+priv fn css_parse_blend_mode(v_lower: str) -> Option<BlendMode> {
+    match packed_str_idx(";normal;multiply;screen;overlay;darken;lighten;color-dodge;color-burn;hard-light;soft-light;difference;exclusion;hue;saturation;color;luminosity;", v_lower) {
+        0 => .Some(BlendMode.Normal)
+        1 => .Some(BlendMode.Multiply)
+        2 => .Some(BlendMode.Screen)
+        3 => .Some(BlendMode.Overlay)
+        4 => .Some(BlendMode.Darken)
+        5 => .Some(BlendMode.Lighten)
+        6 => .Some(BlendMode.ColorDodge)
+        7 => .Some(BlendMode.ColorBurn)
+        8 => .Some(BlendMode.HardLight)
+        9 => .Some(BlendMode.SoftLight)
+        10 => .Some(BlendMode.Difference)
+        11 => .Some(BlendMode.Exclusion)
+        12 => .Some(BlendMode.Hue)
+        13 => .Some(BlendMode.Saturation)
+        14 => .Some(BlendMode.Color)
+        15 => .Some(BlendMode.Luminosity)
+        _ => .None
+    }
+}
+
+priv fn css_parse_shape_radius(tok: str, ctx: CssEvalCtx) -> Option<ShapeRadius> {
+    let tl = std.text.ascii_lower_str(tok.trim())
+    if tl.is_empty() || tl == "closest-side" { return .Some(ShapeRadius.ClosestSide) }
+    if tl == "farthest-side" { return .Some(ShapeRadius.FarthestSide) }
+    if parse_length_value(tok, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(len) {
+        return .Some(ShapeRadius.Length { len })
+    }
+    .None
+}
+
+priv fn css_parse_clip_geom_box(tl: str) -> Option<ClipGeometryBox> {
+    match packed_str_idx(";border-box;padding-box;content-box;margin-box;fill-box;stroke-box;view-box;", tl) {
+        0 | 4 | 5 | 6 => .Some(ClipGeometryBox.BorderBox)
+        1 => .Some(ClipGeometryBox.PaddingBox)
+        2 => .Some(ClipGeometryBox.ContentBox)
+        3 => .Some(ClipGeometryBox.MarginBox)
+        _ => .None
+    }
+}
+
 priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
     let t = raw.trim()
     let tl = std.text.ascii_lower_str(t)
     if tl == "none" || tl.is_empty() {
         return ClipPathSpec.None
     }
-    if tl.starts_with("inset(") && tl.ends_with(")") {
-        let inner = css_slice(t, 6, t.len() - 1).trim()
+    let toks = css_split_ws_tokens(t)
+    let ref_box = ClipGeometryBox.BorderBox
+    let has_box = false
+    let shape_tok = ""
+    for tok in toks {
+        let tk_l = std.text.ascii_lower_str(tok)
+        if css_parse_clip_geom_box(tk_l) is .Some(gb) {
+            ref_box = gb
+            has_box = true
+        } else if shape_tok.is_empty() {
+            shape_tok = tok.clone()
+        }
+    }
+    if shape_tok.is_empty() {
+        return if has_box { ClipPathSpec.Box { ref_box } } else { ClipPathSpec.None }
+    }
+    let st = shape_tok.trim()
+    let stl = std.text.ascii_lower_str(st)
+    if stl.starts_with("inset(") && stl.ends_with(")") {
+        let inner = css_slice(st, 6, st.len() - 1).trim()
         let lower_in = std.text.ascii_lower_str(inner)
         let round_pos = std.text.find(lower_in, " round ") catch { NotFound => inner.len() }
         let edges_str = css_slice(inner, 0, round_pos).trim()
@@ -7460,52 +7742,60 @@ priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
             CornerRadii.zero()
         }
         if css_parse_4_lengths(edges_str, ctx) is .Some((top, right, bottom, left)) {
-            return ClipPathSpec.Inset { top, right, bottom, left, radii }
+            return ClipPathSpec.Inset { top, right, bottom, left, radii, ref_box }
         }
         return ClipPathSpec.None
     }
-    if tl.starts_with("circle(") && tl.ends_with(")") {
-        let inner = css_slice(t, 7, t.len() - 1).trim()
+    if stl.starts_with("circle(") && stl.ends_with(")") {
+        let inner = css_slice(st, 7, st.len() - 1).trim()
         let lower_in = std.text.ascii_lower_str(inner)
-        let at_pos = std.text.find(lower_in, " at ") catch { NotFound => inner.len() }
-        let r_str = css_slice(inner, 0, at_pos).trim()
-        let radius = if r_str.is_empty() || r_str == "closest-side" {
-            Length.percent(50.0)
+        let at_pos = if lower_in.starts_with("at ") {
+            0u64
         } else {
-            parse_length_value(r_str, ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.percent(50.0)
+            std.text.find(lower_in, " at ") catch { NotFound => inner.len() }
         }
+        let r_str = css_slice(inner, 0, at_pos).trim()
+        let radius = css_parse_shape_radius(r_str, ctx) ?? ShapeRadius.ClosestSide
         let (cx, cy) = if at_pos < inner.len() {
-            css_parse_position_2d(css_slice(inner, at_pos + 4, inner.len()), ctx, 50.0)
+            let pos_start = if at_pos == 0u64 && lower_in.starts_with("at ") { 3u64 } else { at_pos + 4u64 }
+            css_parse_position_2d(css_slice(inner, pos_start, inner.len()), ctx, 50.0)
         } else {
             (Length.percent(50.0), Length.percent(50.0))
         }
-        return ClipPathSpec.Circle { radius, cx, cy }
+        return ClipPathSpec.Circle { radius, cx, cy, ref_box }
     }
-    if tl.starts_with("ellipse(") && tl.ends_with(")") {
-        let inner = css_slice(t, 8, t.len() - 1).trim()
+    if stl.starts_with("ellipse(") && stl.ends_with(")") {
+        let inner = css_slice(st, 8, st.len() - 1).trim()
         let lower_in = std.text.ascii_lower_str(inner)
-        let at_pos = std.text.find(lower_in, " at ") catch { NotFound => inner.len() }
+        let at_pos = if lower_in.starts_with("at ") {
+            0u64
+        } else {
+            std.text.find(lower_in, " at ") catch { NotFound => inner.len() }
+        }
         let r_str = css_slice(inner, 0, at_pos).trim()
         let rtoks = css_split_ws_tokens(r_str)
         let rx = if !rtoks.is_empty() {
-            parse_length_value(rtoks[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.percent(50.0)
+            css_parse_shape_radius(rtoks[0], ctx) ?? ShapeRadius.ClosestSide
         } else {
-            Length.percent(50.0)
+            ShapeRadius.ClosestSide
         }
         let ry = if rtoks.len() >= 2 {
-            parse_length_value(rtoks[1], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) ?? Length.percent(50.0)
-        } else {
+            css_parse_shape_radius(rtoks[1], ctx) ?? ShapeRadius.ClosestSide
+        } else if !rtoks.is_empty() {
             rx
+        } else {
+            ShapeRadius.ClosestSide
         }
         let (cx, cy) = if at_pos < inner.len() {
-            css_parse_position_2d(css_slice(inner, at_pos + 4, inner.len()), ctx, 50.0)
+            let pos_start = if at_pos == 0u64 && lower_in.starts_with("at ") { 3u64 } else { at_pos + 4u64 }
+            css_parse_position_2d(css_slice(inner, pos_start, inner.len()), ctx, 50.0)
         } else {
             (Length.percent(50.0), Length.percent(50.0))
         }
-        return ClipPathSpec.Ellipse { rx, ry, cx, cy }
+        return ClipPathSpec.Ellipse { rx, ry, cx, cy, ref_box }
     }
-    if tl.starts_with("polygon(") && tl.ends_with(")") {
-        let inner = css_slice(t, 8, t.len() - 1).trim()
+    if stl.starts_with("polygon(") && stl.ends_with(")") {
+        let inner = css_slice(st, 8, st.len() - 1).trim()
         let parts = css_split_top_level(inner, ',')
         let fill_rule = FillRule.NonZero
         let start_idx: u64 = 0
@@ -7521,17 +7811,17 @@ priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
         }
         let pts: Vec<LengthPoint> = []
         for idx in start_idx..parts.len() {
-            let toks = css_split_ws_tokens(parts[idx])
-            if toks.len() >= 2 {
-                if parse_length_value(toks[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(lx) {
-                    if parse_length_value(toks[1], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(ly) {
+            let ptoks = css_split_ws_tokens(parts[idx])
+            if ptoks.len() >= 2 {
+                if parse_length_value(ptoks[0], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(lx) {
+                    if parse_length_value(ptoks[1], ctx.em_pt, ctx.rem_pt, ctx.vw_pt, ctx.vh_pt) is .Some(ly) {
                         pts.push(LengthPoint { x: lx, y: ly })
                     }
                 }
             }
         }
         if pts.len() >= 3 {
-            return ClipPathSpec.Polygon { points: pts, fill_rule }
+            return ClipPathSpec.Polygon { points: pts, fill_rule, ref_box }
         }
     }
     ClipPathSpec.None
@@ -7712,7 +8002,7 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
     packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-stretch;font-variant;font-variant-caps;font-variant-ligatures;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;text-underline-offset;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;accent-color;border-collapse;border-spacing;caption-side;empty-cells;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;quotes;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;font-variant-caps;top;right;bottom;left;inset;inset-inline;inset-block;min-width;max-width;min-height;max-height;border-top;border-right;border-bottom;border-left;border-inline;border-block;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-image;background-size;background-position;background-repeat;background-clip;box-shadow;transform;transform-origin;font;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;list-style;flex;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template;grid;grid-template-columns;grid-template-rows;grid-template-areas;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-content;place-items;place-self;outline-width;outline-style;outline-color;aspect-ratio;object-fit;object-position;clip-path;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;string-set;counter-reset;counter-increment;anchor-name;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;font-variant-caps;top;right;bottom;left;inset;inset-inline;inset-block;min-width;max-width;min-height;max-height;border-top;border-right;border-bottom;border-left;border-inline;border-block;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-image;background-size;background-position;background-repeat;background-clip;box-shadow;transform;transform-origin;font;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;list-style;flex;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template;grid;grid-template-columns;grid-template-rows;grid-template-areas;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-content;place-items;place-self;outline-width;outline-style;outline-color;aspect-ratio;object-fit;object-position;clip-path;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;string-set;counter-reset;counter-increment;anchor-name;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;translate;rotate;scale;overflow-clip-margin;filter;mix-blend-mode;will-change;contain;"
 
 priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32) {
     match pid {
@@ -7835,10 +8125,10 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         92 => { dst.border_right.color = src.border_right.color; dst.border_right.color_set = src.border_right.color_set }
         93 => { dst.border_bottom.color = src.border_bottom.color; dst.border_bottom.color_set = src.border_bottom.color_set }
         94 => { dst.border_left.color = src.border_left.color; dst.border_left.color_set = src.border_left.color_set }
-        95 => { dst.border_radius.tl = src.border_radius.tl; dst.border_radius.tl_y = src.border_radius.tl_y; dst.border_radius.pct_mask = (dst.border_radius.pct_mask & (255u8 ^ (RADII_PCT_TL_X | RADII_PCT_TL_Y))) | (src.border_radius.pct_mask & (RADII_PCT_TL_X | RADII_PCT_TL_Y)) }
-        96 => { dst.border_radius.tr = src.border_radius.tr; dst.border_radius.tr_y = src.border_radius.tr_y; dst.border_radius.pct_mask = (dst.border_radius.pct_mask & (255u8 ^ (RADII_PCT_TR_X | RADII_PCT_TR_Y))) | (src.border_radius.pct_mask & (RADII_PCT_TR_X | RADII_PCT_TR_Y)) }
-        97 => { dst.border_radius.br = src.border_radius.br; dst.border_radius.br_y = src.border_radius.br_y; dst.border_radius.pct_mask = (dst.border_radius.pct_mask & (255u8 ^ (RADII_PCT_BR_X | RADII_PCT_BR_Y))) | (src.border_radius.pct_mask & (RADII_PCT_BR_X | RADII_PCT_BR_Y)) }
-        98 => { dst.border_radius.bl = src.border_radius.bl; dst.border_radius.bl_y = src.border_radius.bl_y; dst.border_radius.pct_mask = (dst.border_radius.pct_mask & (255u8 ^ (RADII_PCT_BL_X | RADII_PCT_BL_Y))) | (src.border_radius.pct_mask & (RADII_PCT_BL_X | RADII_PCT_BL_Y)) }
+        95 => { dst.border_radius.tl = src.border_radius.tl; dst.border_radius.tl_y = src.border_radius.tl_y; dst.border_radius.tl_pct = src.border_radius.tl_pct; dst.border_radius.tl_y_pct = src.border_radius.tl_y_pct }
+        96 => { dst.border_radius.tr = src.border_radius.tr; dst.border_radius.tr_y = src.border_radius.tr_y; dst.border_radius.tr_pct = src.border_radius.tr_pct; dst.border_radius.tr_y_pct = src.border_radius.tr_y_pct }
+        97 => { dst.border_radius.br = src.border_radius.br; dst.border_radius.br_y = src.border_radius.br_y; dst.border_radius.br_pct = src.border_radius.br_pct; dst.border_radius.br_y_pct = src.border_radius.br_y_pct }
+        98 => { dst.border_radius.bl = src.border_radius.bl; dst.border_radius.bl_y = src.border_radius.bl_y; dst.border_radius.bl_pct = src.border_radius.bl_pct; dst.border_radius.bl_y_pct = src.border_radius.bl_y_pct }
         99 => { dst.background_gradient = src.background_gradient.clone(); dst.background_radial_gradient = src.background_radial_gradient.clone(); dst.background_conic_gradient = src.background_conic_gradient.clone(); dst.background_image_url = src.background_image_url.clone(); dst.additional_backgrounds = src.additional_backgrounds.clone() }
         100 => dst.background_size = src.background_size
         101 => dst.background_position = src.background_position
@@ -7954,6 +8244,14 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         188 => dst.container_type = src.container_type
         189 => dst.container_name = src.container_name.clone()
         190 => { dst.container_type = src.container_type; dst.container_name = src.container_name.clone() }
+        191 => dst.translate_prop = src.translate_prop
+        192 => dst.rotate_prop = src.rotate_prop
+        193 => dst.scale_prop = src.scale_prop
+        194 => { dst.overflow_clip_margin = src.overflow_clip_margin; dst.overflow_clip_margin_box = src.overflow_clip_margin_box }
+        195 => dst.filters = src.filters.clone()
+        196 => dst.mix_blend_mode = src.mix_blend_mode
+        197 => { dst.will_change_sc = src.will_change_sc; dst.will_change_fixed_cb = src.will_change_fixed_cb }
+        198 => { dst.contain_paint = src.contain_paint; dst.contain_layout = src.contain_layout }
         _ => {}
     }
 }
@@ -8026,45 +8324,60 @@ priv fn css_4side_idxs(n: u64) -> (u64, u64, u64, u64) {
 priv fn css_apply_corner_radius(mut cr: CornerRadii, val: str, ctx: CssEvalCtx, corner: u8) -> bool {
     let toks = css_split_ws_tokens(val)
     if toks.is_empty() || toks.len() > 2 { return false }
-    let x_bit: u8 = if corner == 0 { RADII_PCT_TL_X } else if corner == 1 { RADII_PCT_TR_X }
-        else if corner == 2 { RADII_PCT_BR_X } else { RADII_PCT_BL_X }
-    let y_bit: u8 = if corner == 0 { RADII_PCT_TL_Y } else if corner == 1 { RADII_PCT_TR_Y }
-        else if corner == 2 { RADII_PCT_BR_Y } else { RADII_PCT_BL_Y }
     let .Some(l) = css_len(toks[0], ctx) else { return false }
-    if l.kind != LengthKind.Pt && l.kind != LengthKind.Percent { return false }
-    let v = if l.kind == LengthKind.Pt { l.value } else { l.pct }
-    if v < 0.0 { return false }
+    if l.kind != LengthKind.Pt && l.kind != LengthKind.Percent && l.kind != LengthKind.Calc { return false }
+    if (l.kind == LengthKind.Pt && l.value < 0.0) || (l.kind == LengthKind.Percent && l.pct < 0.0) { return false }
+    let v = if l.kind == LengthKind.Percent { 0.0 } else { l.value }
+    let vp = if l.kind == LengthKind.Pt { 0i16 } else { CornerRadii.pct_to_i16(l.pct) }
     if toks.len() == 2 {
         let .Some(ly) = css_len(toks[1], ctx) else { return false }
-        if ly.kind != LengthKind.Pt && ly.kind != LengthKind.Percent { return false }
-        let vy_f = if ly.kind == LengthKind.Pt { ly.value } else { ly.pct }
-        if vy_f < 0.0 { return false }
-        let vy = vy_f.to_f32()
-        if corner == 0 { cr.tl = v; cr.tl_y = vy }
-        else if corner == 1 { cr.tr = v; cr.tr_y = vy }
-        else if corner == 2 { cr.br = v; cr.br_y = vy }
-        else { cr.bl = v; cr.bl_y = vy }
-        cr.pct_mask = if l.kind == LengthKind.Percent { cr.pct_mask | x_bit } else { cr.pct_mask & (255u8 ^ x_bit) }
-        cr.pct_mask = if ly.kind == LengthKind.Percent { cr.pct_mask | y_bit } else { cr.pct_mask & (255u8 ^ y_bit) }
+        if ly.kind != LengthKind.Pt && ly.kind != LengthKind.Percent && ly.kind != LengthKind.Calc { return false }
+        if (ly.kind == LengthKind.Pt && ly.value < 0.0) || (ly.kind == LengthKind.Percent && ly.pct < 0.0) { return false }
+        let vy = (if ly.kind == LengthKind.Percent { 0.0 } else { ly.value }).to_f32()
+        let vyp = if ly.kind == LengthKind.Pt { 0i16 } else { CornerRadii.pct_to_i16(ly.pct) }
+        if corner == 0 { cr.tl = v; cr.tl_y = vy; cr.tl_pct = vp; cr.tl_y_pct = vyp }
+        else if corner == 1 { cr.tr = v; cr.tr_y = vy; cr.tr_pct = vp; cr.tr_y_pct = vyp }
+        else if corner == 2 { cr.br = v; cr.br_y = vy; cr.br_pct = vp; cr.br_y_pct = vyp }
+        else { cr.bl = v; cr.bl_y = vy; cr.bl_pct = vp; cr.bl_y_pct = vyp }
     } else {
-        // Single-value longhand resets vertical radius to match horizontal (circular / uniform %).
-        if corner == 0 { cr.tl = v; cr.tl_y = -1.0f32 }
-        else if corner == 1 { cr.tr = v; cr.tr_y = -1.0f32 }
-        else if corner == 2 { cr.br = v; cr.br_y = -1.0f32 }
-        else { cr.bl = v; cr.bl_y = -1.0f32 }
-        cr.pct_mask = if l.kind == LengthKind.Percent { cr.pct_mask | x_bit } else { cr.pct_mask & (255u8 ^ x_bit) }
-        cr.pct_mask = cr.pct_mask & (255u8 ^ y_bit)
+        // Single-value longhand resets vertical radius to match horizontal (circular / uniform % / calc).
+        if corner == 0 { cr.tl = v; cr.tl_y = -1.0f32; cr.tl_pct = vp; cr.tl_y_pct = 0i16 }
+        else if corner == 1 { cr.tr = v; cr.tr_y = -1.0f32; cr.tr_pct = vp; cr.tr_y_pct = 0i16 }
+        else if corner == 2 { cr.br = v; cr.br_y = -1.0f32; cr.br_pct = vp; cr.br_y_pct = 0i16 }
+        else { cr.bl = v; cr.bl_y = -1.0f32; cr.bl_pct = vp; cr.bl_y_pct = 0i16 }
     }
     true
 }
 
-priv fn css_background_repeat(token: str) -> Option<BackgroundRepeat> {
-    match packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", token) {
-        0 => .Some(BackgroundRepeat.Repeat)
-        1 => .Some(BackgroundRepeat.RepeatX)
-        2 => .Some(BackgroundRepeat.RepeatY)
-        3 => .Some(BackgroundRepeat.NoRepeat)
+priv fn css_repeat_style_kw(tok: str) -> Option<RepeatStyle> {
+    match packed_str_idx(";repeat;space;round;no-repeat;", tok) {
+        0 => .Some(RepeatStyle.Repeat)
+        1 => .Some(RepeatStyle.Space)
+        2 => .Some(RepeatStyle.Round)
+        3 => .Some(RepeatStyle.NoRepeat)
         _ => .None
+    }
+}
+
+priv fn css_background_repeat(val: str) -> Option<BackgroundRepeat> {
+    let toks = css_split_ws_tokens(val.trim())
+    if toks.len() == 1 {
+        let t0 = toks[0]
+        match packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;space;round;", t0) {
+            0 => .Some(BackgroundRepeat.Repeat)
+            1 => .Some(BackgroundRepeat.RepeatX)
+            2 => .Some(BackgroundRepeat.RepeatY)
+            3 => .Some(BackgroundRepeat.NoRepeat)
+            4 => .Some(BackgroundRepeat.Space)
+            5 => .Some(BackgroundRepeat.Round)
+            _ => .None
+        }
+    } else if toks.len() == 2 {
+        let .Some(rx) = css_repeat_style_kw(toks[0]) else { return .None }
+        let .Some(ry) = css_repeat_style_kw(toks[1]) else { return .None }
+        .Some(BackgroundRepeat.from_axes(rx, ry))
+    } else {
+        .None
     }
 }
 
@@ -8127,14 +8440,26 @@ priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx
         }
         let parts = css_split_top_level(layer, '/')
         let box_count: u8 = 0u8
+        let rep_count: u8 = 0u8
+        let rep_x_kw = RepeatStyle.Repeat
         for side in 0..parts.len() {
             let coords = ""
             for tok in css_split_ws_tokens(parts[side]) {
                 let tl = std.text.ascii_lower_str(tok)
                 if tl.starts_with("url(") {
                     img.url = css_extract_url(tok, false)
+                } else if css_repeat_style_kw(tl) is .Some(rs) {
+                    if rep_count == 0u8 {
+                        rep_x_kw = rs
+                        img.repeat = BackgroundRepeat.from_axes(rs, rs)
+                        rep_count = 1u8
+                    } else if rep_count == 1u8 {
+                        img.repeat = BackgroundRepeat.from_axes(rep_x_kw, rs)
+                        rep_count = 2u8
+                    }
                 } else if css_background_repeat(tl) is .Some(rep) {
                     img.repeat = rep
+                    rep_count = 2u8
                 } else if tl.starts_with("conic-gradient(") || tl.starts_with("repeating-conic-gradient(") {
                     if css_parse_conic_gradient_with_current(tok, style.color, ctx) is .Some(cg) {
                         img.conic_gradient = .Some(move cg)
@@ -8673,7 +8998,7 @@ priv fn css_track_4side_pos_exprs(mut exprs: Vec<PositionExpr>, prefix: str, val
     css_set_pos_expr(mut exprs, p_l, toks[i3], ctx)
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;inset;inset-inline;inset-block;font-variant-ligatures;grid-template;grid;place-content;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;color-scheme;-webkit-line-clamp;line-clamp;-webkit-box-orient;list-style-image;accent-color;font-stretch;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;inset;inset-inline;inset-block;font-variant-ligatures;grid-template;grid;place-content;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;color-scheme;-webkit-line-clamp;line-clamp;-webkit-box-orient;list-style-image;accent-color;font-stretch;translate;rotate;scale;overflow-clip-margin;filter;mix-blend-mode;will-change;contain;"
 
 const CSS_DEFERRED_LEN_PROPS: str = ";top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin-top;margin-right;margin-bottom;margin-left;padding-top;padding-right;padding-bottom;padding-left;flex-basis;"
 
@@ -8956,7 +9281,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         36 | 37 | 38 => { css_apply_background_longhand(mut style, pid, val, ctx); true }
         40 => { style.box_shadows = css_parse_box_shadows(val, style.color, ctx); true }
         41 => { style.transforms = css_parse_transforms(val, ctx); true }
-        42 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.transform_origin = TransformOrigin { x: ox, y: oy }; true }
+        42 => { style.transform_origin = css_parse_transform_origin(val, ctx); true }
         43 => {
             if v_lower == "currentcolor" { style.color = parent.color; true }
             else if css_parse_color_with_current(val, parent.color) is .Some(c) { style.color = c; true }
@@ -9758,6 +10083,110 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 style.font_stretch = st
                 true
             } else { false }
+        }
+        174 => {
+            if css_parse_translate_prop(val, ctx) is .Some(tr) {
+                style.translate_prop = tr
+                true
+            } else { false }
+        }
+        175 => {
+            if css_parse_rotate_prop(val) is .Some(rt) {
+                style.rotate_prop = rt
+                true
+            } else { false }
+        }
+        176 => {
+            if css_parse_scale_prop(val) is .Some(sc) {
+                style.scale_prop = sc
+                true
+            } else { false }
+        }
+        177 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let box_v = BackgroundOrigin.PaddingBox
+            let len_v = 0.0
+            let has_box = false
+            let has_len = false
+            for tok in toks {
+                let tl = std.text.ascii_lower_str(tok)
+                if css_parse_bg_origin(tl) is .Some(bo) {
+                    if has_box { return false }
+                    box_v = bo
+                    has_box = true
+                } else if css_pt(tok, ctx) is .Some(v) {
+                    if has_len || v < 0.0 { return false }
+                    len_v = v
+                    has_len = true
+                } else {
+                    return false
+                }
+            }
+            if !has_box && !has_len { return false }
+            style.overflow_clip_margin = len_v
+            style.overflow_clip_margin_box = box_v
+            true
+        }
+        178 => {
+            if css_parse_filters(val, style.color, ctx) is .Some(fs) {
+                style.filters = fs
+                true
+            } else { false }
+        }
+        179 => {
+            if css_parse_blend_mode(v_lower) is .Some(bm) {
+                style.mix_blend_mode = bm
+                true
+            } else { false }
+        }
+        180 => {
+            if v_lower == "auto" {
+                style.will_change_sc = false
+                style.will_change_fixed_cb = false
+                true
+            } else {
+                let parts = css_split_top_level(v_lower, ',')
+                if parts.is_empty() { return false }
+                let sc = false
+                let fcb = false
+                for p in parts {
+                    let kw = p.trim()
+                    if kw.is_empty() { return false }
+                    if packed_str_has(";transform;perspective;filter;backdrop-filter;translate;rotate;scale;offset-path;", kw) {
+                        sc = true
+                        fcb = true
+                    } else if packed_str_has(";opacity;clip-path;isolation;mix-blend-mode;z-index;mask;mask-image;contain;position;", kw) {
+                        sc = true
+                    }
+                }
+                style.will_change_sc = sc
+                style.will_change_fixed_cb = fcb
+                true
+            }
+        }
+        181 => {
+            let toks = css_split_ws_tokens(v_lower)
+            if toks.is_empty() { return false }
+            if toks.len() == 1 && toks[0] == "none" {
+                style.contain_paint = false
+                style.contain_layout = false
+                return true
+            }
+            let cp = false
+            let cl = false
+            for tk in toks {
+                match packed_str_idx(";strict;content;paint;layout;size;inline-size;style;", tk) {
+                    0 | 1 => { cp = true; cl = true }
+                    2 => { cp = true }
+                    3 => { cl = true }
+                    4 | 5 | 6 => {}
+                    _ => return false
+                }
+            }
+            style.contain_paint = cp
+            style.contain_layout = cl
+            true
         }
         _ => false
     }

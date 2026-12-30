@@ -137,7 +137,11 @@ priv struct PendingAbs {
 }
 
 priv fn is_fixed_cb_style(s: ComputedStyle) -> bool {
-    !s.transforms.is_empty()
+    s.has_any_transform()
+        || !s.filters.is_empty()
+        || s.contain_paint
+        || s.contain_layout
+        || s.will_change_fixed_cb
 }
 
 priv fn is_abs_cb_style(s: ComputedStyle) -> bool {
@@ -932,13 +936,78 @@ priv fn expand_cell_box_height(mut state: LayoutState, mut fonts: FontRegistry, 
     } else {
         cell_valign_shift(va, extra_h)
     }
+    let cell_edges = state.edges.edges[cell_box.edges_id.to_u64()]
+    let new_pad_y = cell_box.rect.y + cell_edges.border.top
+    let new_pad_h = std.f64.max(0.0, cell_box.rect.h + extra_h - cell_edges.border.top - cell_edges.border.bottom)
     for child in mut cell_box.children {
         let csid = child.style_id.to_u64()
         let is_abs = csid < state.styled.pool.styles.len()
-            && state.styled.pool.styles[csid].position == Position.Absolute
+            && (state.styled.pool.styles[csid].position == Position.Absolute
+                || state.styled.pool.styles[csid].position == Position.Fixed)
         if is_abs {
             let cs = state.styled.pool.styles[csid]
-            if cs.top.is_auto() && !cs.bottom.is_auto() {
+            let has_pct_v = length_has_pct(cs.top)
+                || length_has_pct(cs.bottom)
+                || length_has_pct(cs.height)
+                || length_has_pct(cs.min_height)
+                || length_has_pct(cs.max_height)
+            if cs.top.is_auto() && cs.bottom.is_auto() {
+                if has_pct_v {
+                    let ce = state.edges.edges[child.edges_id.to_u64()]
+                    let v_chrome_c = ce.padding.top + ce.padding.bottom + ce.border.top + ce.border.bottom
+                    let new_h = if !cs.height.is_auto() {
+                        if cs.height.resolve_opt(new_pad_h) is .Some(h_raw) {
+                            clamp_content_height(cs, to_content_h(cs, h_raw, ce.padding, ce.border), new_pad_h, ce.padding, ce.border) + v_chrome_c
+                        } else {
+                            child.rect.h
+                        }
+                    } else {
+                        let cur_ch = std.f64.max(0.0, child.rect.h - v_chrome_c)
+                        clamp_content_height(cs, cur_ch, new_pad_h, ce.padding, ce.border) + v_chrome_c
+                    }
+                    if std.f64.abs(new_h - child.rect.h) > 0.01 {
+                        stretch_box_height(mut state, mut fonts, mut child, new_h)
+                    }
+                }
+                if v_shift > 0.0 {
+                    shift_box_tree(mut state, mut child, 0.0, v_shift)
+                }
+            } else if has_pct_v {
+                let ce = state.edges.edges[child.edges_id.to_u64()]
+                let v_chrome_c = ce.padding.top + ce.padding.bottom + ce.border.top + ce.border.bottom
+                let mt_auto = cs.margin_top.is_auto()
+                let mb_auto = cs.margin_bottom.is_auto()
+                let mt = if mt_auto { 0.0 } else { ce.margin.top }
+                let mb = if mb_auto { 0.0 } else { ce.margin.bottom }
+                let new_h = if !cs.height.is_auto() {
+                    if cs.height.resolve_opt(new_pad_h) is .Some(h_raw) {
+                        clamp_content_height(cs, to_content_h(cs, h_raw, ce.padding, ce.border), new_pad_h, ce.padding, ce.border) + v_chrome_c
+                    } else {
+                        child.rect.h
+                    }
+                } else if !cs.top.is_auto() && !cs.bottom.is_auto() {
+                    let t_v = cs.top.resolve(new_pad_h)
+                    let b_v = cs.bottom.resolve(new_pad_h)
+                    let raw_ch = std.f64.max(0.0, new_pad_h - t_v - b_v - mt - mb - v_chrome_c)
+                    clamp_content_height(cs, raw_ch, new_pad_h, ce.padding, ce.border) + v_chrome_c
+                } else if length_has_pct(cs.min_height) || length_has_pct(cs.max_height) {
+                    let cur_ch = std.f64.max(0.0, child.rect.h - v_chrome_c)
+                    clamp_content_height(cs, cur_ch, new_pad_h, ce.padding, ce.border) + v_chrome_c
+                } else {
+                    child.rect.h
+                }
+                if std.f64.abs(new_h - child.rect.h) > 0.01 {
+                    stretch_box_height(mut state, mut fonts, mut child, new_h)
+                }
+                let target_y = resolve_abs_y(
+                    cs.top, cs.bottom, mt_auto, mb_auto, mt, mb,
+                    new_pad_y, new_pad_h, child.rect.h, false, 0.0, 0.0,
+                )
+                let dy = target_y - child.rect.y
+                if std.f64.abs(dy) > 0.001 {
+                    shift_box_tree(mut state, mut child, 0.0, dy)
+                }
+            } else if cs.top.is_auto() && !cs.bottom.is_auto() {
                 shift_box_tree(mut state, mut child, 0.0, extra_h)
             } else if !cs.top.is_auto() && !cs.bottom.is_auto() {
                 if cs.height.is_auto() {
@@ -8603,7 +8672,7 @@ priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href
 // an overflow-clipped container. Descendants may extend outside their box.
 priv fn outside_position_clip(b: LayoutBox, clip: Rect, state: LayoutState, fonts: FontRegistry, depth: u32) -> bool {
     let st = state.styled.pool.styles[b.style_id.to_u64()]
-    if depth >= MAX_LAYOUT_DEPTH || !st.transforms.is_empty() || !st.box_shadows.is_empty() || st.outline.width > 0.0 {
+    if depth >= MAX_LAYOUT_DEPTH || st.has_any_transform() || !st.box_shadows.is_empty() || st.outline.width > 0.0 {
         return false
     }
     let r = b.rect
@@ -9122,7 +9191,7 @@ priv fn mc_can_split_block(b: LayoutBox, styles: [ComputedStyle]) -> bool {
     }
     let st = styles[b.style_id.to_u64()]
     if st.column_span_all || st.break_inside == BreakValue.Avoid
-        || !st.transforms.is_empty() || st.overflow != Overflow.Visible
+        || st.has_any_transform() || st.overflow != Overflow.Visible
     {
         return false
     }

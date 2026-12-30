@@ -1503,6 +1503,7 @@ test "rounded overflow clips the padding box after painting the border" {
     let child = false
     for cmd in out.pages[0].commands {
         if cmd is DrawCommand.StrokeRect { width, .. } && width == 3.0 { border = true }
+        if cmd is DrawCommand.DrawPath { path } && path.fill_color == .Some(Color.rgb(0, 0, 255)) && path.fill_rule == FillRule.EvenOdd { border = true }
         if cmd is DrawCommand.ClipRect { rect, radii } && rect.w == 60.0 && radii.tl == 6.0 {
             assert border
             clipped = true
@@ -3459,4 +3460,159 @@ test "paginate r2 wave4 table border-spacing fit and first tbody row break-befor
     assert pt_page_contains_text(o17.pages[0], "THDR")
     assert pt_page_contains_text(o17.pages[0], "TR1")
     assert pt_page_contains_text(o17.pages[0], "TR2")
+}
+
+test "r2 wave5 paint transforms clip-path filter blend borders stacking order" {
+    // R2-PNT-01 & R2-PNT-02: individual transforms + skew(ax, ay) matrix
+    let o_tr = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:100px;height:80px;background:#2563eb;transform:skew(30deg, 25deg);"></div>
+      <div style="width:80px;height:50px;background:#e11d48;translate:30px 15px;rotate:30deg;scale:1.5 0.75;"></div>
+    """, RenderOptions.default())
+    let saw_skew_mat = false
+    let saw_ind_mat = false
+    for cmd in o_tr.pages[0].commands {
+        if cmd is DrawCommand.Transform { matrix } {
+            if std.f64.abs(matrix.a - 1.0) < 0.01 && std.f64.abs(matrix.d - 1.0) < 0.01 && matrix.b > 0.4 && matrix.c > 0.5 {
+                saw_skew_mat = true
+            }
+            if std.f64.abs(matrix.a - 1.299) < 0.05 && std.f64.abs(matrix.d - 0.6495) < 0.05 {
+                saw_ind_mat = true
+            }
+        }
+    }
+    assert saw_skew_mat
+    assert saw_ind_mat
+
+    // R2-PNT-05, R2-PNT-06, R2-PNT-07: circle % diagonal, clip-path padding-box, overflow-clip-margin
+    let o_cp = pt_run_paginate("""
+      <style>@page { size: 320px 320px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:260px;height:90px;background:#e11d48;clip-path:circle(40% at 50% 50%);"></div>
+      <div style="width:120px;height:100px;border:15px solid #000;padding:15px;box-sizing:border-box;background:#2563eb;clip-path:padding-box;"></div>
+      <div style="width:120px;height:100px;overflow:clip;overflow-clip-margin:20px;border:2px solid #000;box-sizing:border-box;">
+        <div style="width:200px;height:160px;background:#e11d48;"></div>
+      </div>
+    """, RenderOptions.default())
+    let saw_pb_clip = false
+    let saw_ocm_clip = false
+    for cmd in o_cp.pages[0].commands {
+        if cmd is DrawCommand.ClipRect { rect, .. } {
+            // padding-box of 120x100 with 15px border = 90x70 px = 67.5x52.5 pt
+            if std.f64.abs(rect.w - 67.5) < 0.5 && std.f64.abs(rect.h - 52.5) < 0.5 { saw_pb_clip = true }
+            // overflow-clip-margin 20px around 116x96 padding-box = 156x136 px = 117x102 pt
+            if std.f64.abs(rect.w - 117.0) < 0.5 && std.f64.abs(rect.h - 102.0) < 0.5 { saw_ocm_clip = true }
+        }
+    }
+    assert saw_pb_clip
+    assert saw_ocm_clip
+
+    // R2-PNT-08 & R2-PNT-09: filter grayscale/brightness/opacity + mix-blend-mode
+    let o_fb = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:60px;height:60px;background:#ef4444;filter:brightness(0.5);"></div>
+      <div style="width:60px;height:60px;background:#3b82f6;mix-blend-mode:multiply;"></div>
+    """, RenderOptions.default())
+    let saw_darkened = false
+    let saw_blend = false
+    for cmd in o_fb.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color.r >= 118u8 && color.r <= 121u8 && color.g >= 33u8 && color.g <= 35u8 { saw_darkened = true }
+        }
+        if cmd is DrawCommand.BeginBlendGroup { blend_mode: BlendMode.Multiply, .. } { saw_blend = true }
+    }
+    assert saw_darkened
+    assert saw_blend
+
+    // R2-PNT-11, R2-PNT-12, R2-PNT-13: non-uniform inset bevel shading, double trapezoids, thick rounded ring
+    let o_bd = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:120px;height:60px;border-style:inset;border-color:#64748b;border-width:12px 6px;"></div>
+      <div style="width:120px;height:60px;border:20px solid #e11d48;border-radius:8px;"></div>
+    """, RenderOptions.default())
+    let saw_light_bevel = false
+    let saw_dark_bevel = false
+    let saw_evenodd_ring = false
+    let ref_dark = blink_bevel_dark(Color.rgb(100u8, 116u8, 139u8))
+    let ref_light = blink_bevel_light(Color.rgb(100u8, 116u8, 139u8))
+    for cmd in o_bd.pages[0].commands {
+        if cmd is DrawCommand.DrawPath { path } {
+            if path.fill_color == .Some(ref_dark) { saw_dark_bevel = true }
+            if path.fill_color == .Some(ref_light) { saw_light_bevel = true }
+            if path.fill_rule == FillRule.EvenOdd && path.fill_color == .Some(Color.rgb(225u8, 29u8, 72u8)) {
+                saw_evenodd_ring = true
+            }
+        }
+    }
+    assert saw_dark_bevel && saw_light_bevel && saw_evenodd_ring
+
+    // R2-STK-01: hoisted float inside position:relative preserves intermediate overflow:hidden clip
+    let o_s1 = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="position:relative;width:200px;height:150px;">
+        <div style="overflow:hidden;width:80px;height:80px;">
+          <div style="float:left;width:160px;height:120px;background:#e11d48;"></div>
+        </div>
+      </div>
+    """, RenderOptions.default())
+    let clip_depth: i32 = 0
+    let float_clipped = false
+    for cmd in o_s1.pages[0].commands {
+        match cmd {
+            DrawCommand.ClipRect { rect, .. } => {
+                if std.f64.abs(rect.w - 60.0) < 0.5 && std.f64.abs(rect.h - 60.0) < 0.5 { clip_depth += 1 }
+            }
+            DrawCommand.RestoreState => { if clip_depth > 0 { clip_depth -= 1 } }
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(225u8, 29u8, 72u8) && clip_depth > 0 { float_clipped = true }
+            }
+            _ => {}
+        }
+    }
+    assert float_clipped
+
+    // R2-STK-02: CSS 2.1 Appendix E — block bg -> float -> inline-block
+    let o_s2 = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="position:relative;width:260px;">
+        <div style="float:left;width:130px;height:110px;background:#facc15;"></div>
+        <div style="background:#2563eb;height:110px;">
+          <span style="display:inline-block;width:110px;height:50px;background:#e11d48;"></span>
+        </div>
+      </div>
+    """, RenderOptions.default())
+    let idx_blue: i32 = -1
+    let idx_yellow: i32 = -1
+    let idx_red: i32 = -1
+    let ci: i32 = 0
+    for cmd in o_s2.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(37u8, 99u8, 235u8) && idx_blue < 0 { idx_blue = ci }
+            if color == Color.rgb(250u8, 204u8, 21u8) && idx_yellow < 0 { idx_yellow = ci }
+            if color == Color.rgb(225u8, 29u8, 72u8) && idx_red < 0 { idx_red = ci }
+        }
+        ci += 1
+    }
+    assert idx_blue >= 0 && idx_yellow > idx_blue && idx_red > idx_yellow
+
+    // R2-STK-03: position:relative collapsed <td> paints bg BEFORE collapsed borders
+    let o_s3 = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <table style="border-collapse:collapse;width:200px;">
+        <tr>
+          <td style="position:relative;width:100px;height:80px;border:10px solid #0f172a;background:#facc15;"></td>
+          <td style="width:100px;height:80px;border:10px solid #0f172a;background:#e2e8f0;"></td>
+        </tr>
+      </table>
+    """, RenderOptions.default())
+    let idx_td_bg: i32 = -1
+    let idx_bdr: i32 = -1
+    let bi: i32 = 0
+    for cmd in o_s3.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(250u8, 204u8, 21u8) && idx_td_bg < 0 { idx_td_bg = bi }
+            if color == Color.rgb(15u8, 23u8, 42u8) { idx_bdr = bi }
+        }
+        bi += 1
+    }
+    assert idx_td_bg >= 0 && idx_bdr > idx_td_bg
 }
