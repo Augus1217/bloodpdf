@@ -1793,12 +1793,12 @@ priv fn svg_compute_element_local_bbox(
     Rect.zero()
 }
 
-priv fn svg_has_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
-    if depth > 12 || dom.nodes[node_id.to_u64()].kind != NodeKind.Element { return false }
+priv fn svg_has_text(dom: DomTree, node_id: u32, styled: StyledTree, depth: u32) -> bool {
+    if depth > 12 || dom.nodes[node_id.to_u64()].kind != NodeKind.Element || svg_node_is_display_none(dom, node_id, styled) { return false }
     if svg_lower_ascii(dom.node_tag(node_id)) == "text" { return true }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
-        if svg_has_text(dom, cid, depth + 1) { return true }
+        if svg_has_text(dom, cid, styled, depth + 1) { return true }
         cid = dom.next_sibling(cid)
     }
     false
@@ -2920,6 +2920,9 @@ priv fn svg_render_element(
                 if name == "mask-type" { is_alpha = svg_lower_ascii(value.trim()) == "alpha" }
             }
             let ubbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
+            // The size of text isn't known here. Without a size of its own, or without shapes to take it
+            // from, the mask then isn't cut off.
+            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_has_text(dom, node_id, styled, 0)
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
                 let y = svg_attr_len_opt(dom, mask_nid, "y", vb_h, st.font_size) ?? (-0.1 * vb_h)
@@ -2931,10 +2934,10 @@ priv fn svg_render_element(
                 let fy = if svg_get_attr_ci(dom, mask_nid, "y") is .Some(v) { svg_parse_grad_coord(v, -0.1) } else { -0.1 }
                 let fw = if svg_get_attr_ci(dom, mask_nid, "width") is .Some(v) { svg_parse_grad_coord(v, 1.2) } else { 1.2 }
                 let fh = if svg_get_attr_ci(dom, mask_nid, "height") is .Some(v) { svg_parse_grad_coord(v, 1.2) } else { 1.2 }
+                let has_size = svg_get_attr_ci(dom, mask_nid, "width").is_some() || svg_get_attr_ci(dom, mask_nid, "height").is_some()
+                if fw <= 0.0 || fh <= 0.0 || (has_size && ubbox.w > 0.0 && ubbox.h > 0.0) { unsized = false }
                 (ubbox.x + fx * ubbox.w, ubbox.y + fy * ubbox.h, fw * ubbox.w, fh * ubbox.h)
             }
-            // The size of text isn't known here, so a mask on it keeps its full content.
-            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_has_text(dom, node_id, 0)
             if !unsized && (mw <= 1.0e-9 || mh <= 1.0e-9) {
                 if pushed_clip { cmds.push(DrawCommand.RestoreState) }
                 return
