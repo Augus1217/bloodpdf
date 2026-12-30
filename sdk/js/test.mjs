@@ -3574,6 +3574,14 @@ async function main() {
     }
   });
 
+  await test('Package exports: every target and its types are published', async () => {
+    const pkg = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8'));
+    for (const target of Object.values(pkg.exports).flatMap((entry) => Object.values(entry))) {
+      assert.ok(pkg.files.includes(target.slice(2)), `${target} is missing from "files"`);
+    }
+    assert.equal(pkg.exports['./bloodpdf.wasm'].types, './bloodpdf.wasm.d.ts');
+  });
+
   await test('Bundler hygiene: sdk/js/index.mjs has no static repo-only ../../dist/bloodpdf.wasm URL literal (Turbopack/Vite)', async () => {
     const sdkSrc = readFileSync(join(repoRoot, 'sdk', 'js', 'index.mjs'), 'utf8');
     assert.ok(
