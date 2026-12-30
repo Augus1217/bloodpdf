@@ -891,6 +891,9 @@ class Engine:
                             weight=f.get("weight", 400),
                             italic=f.get("style", f.get("italic", False)),
                         )
+                    # After the per-call fonts, which win when both have the same family.
+                    for fam, ttf_bytes, w, it in self._registered_fonts:
+                        self._register_font_on_handle(handle, fam, ttf_bytes, weight=w, italic=it)
                     for img_name, img_bytes in self._registered_images:
                         self._register_image_on_handle(handle, img_name, img_bytes)
                     for att in self._registered_attachments:
