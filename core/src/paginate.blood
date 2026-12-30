@@ -7830,18 +7830,15 @@ priv fn paint_background_tile(mut cmds: Vec<DrawCommand>, tile: BackgroundTile, 
         let bottom = origin.y + origin.h
         let tw = if std.f64.abs(x + draw_w - right) < 0.01 { blink_snap_px_pt(right) - sx_pos } else { blink_snap_px_pt(draw_w) }
         let th = if std.f64.abs(y + draw_h - bottom) < 0.01 { blink_snap_px_pt(bottom) - sy_pos } else { blink_snap_px_pt(draw_h) }
-        let sc_x = if tw > 0.0 && tile.width > 0.0 { tw / tile.width } else { 1.0 }
-        let sc_y = if th > 0.0 && tile.height > 0.0 { th / tile.height } else { 1.0 }
         // SVG images with default preserveAspectRatio="xMidYMid meet" scale uniformly and center
-        // inside non-uniformly rounded tiles (e.g. background-repeat: round).
-        let matrix = if std.f64.abs(sc_x - sc_y) > 0.02 {
-            let s = std.f64.min(sc_x, sc_y)
-            let dx = (tw - tile.width * s) * 0.5
-            let dy = (th - tile.height * s) * 0.5
-            Matrix2D { a: s, b: 0.0, c: 0.0, d: s, e: sx_pos + dx, f: sy_pos + dy }
-        } else {
-            Matrix2D { a: sc_x, b: 0.0, c: 0.0, d: sc_y, e: sx_pos, f: sy_pos }
-        }
+        // inside non-uniformly rounded tiles (e.g. background-repeat: round). Pixel snapping then
+        // stretches the finished tile, by up to a pixel on each axis.
+        let s = std.f64.min(draw_w / tile.width, draw_h / tile.height)
+        let snap_x = if tw > 0.0 { tw / draw_w } else { 1.0 }
+        let snap_y = if th > 0.0 { th / draw_h } else { 1.0 }
+        let dx = (draw_w - tile.width * s) * 0.5
+        let dy = (draw_h - tile.height * s) * 0.5
+        let matrix = Matrix2D { a: s * snap_x, b: 0.0, c: 0.0, d: s * snap_y, e: sx_pos + dx * snap_x, f: sy_pos + dy * snap_y }
         cmds.push(DrawCommand.Transform { matrix })
         for cmd in tile.commands { cmds.push(cmd.clone()) }
         cmds.push(DrawCommand.RestoreState)
@@ -7958,6 +7955,16 @@ priv fn inset_background_rect(rect: Rect, edges: EdgeValues) -> Rect {
     }
 }
 
+priv fn visible_background_rect(style: ComputedStyle, clip: Rect, padding_box: Rect) -> Rect {
+    let x0 = if style.border_left.style == BorderStyle.Solid && style.border_left.color.a == 255u8 { std.f64.max(clip.x, padding_box.x) } else { clip.x }
+    let y0 = if style.border_top.style == BorderStyle.Solid && style.border_top.color.a == 255u8 { std.f64.max(clip.y, padding_box.y) } else { clip.y }
+    let clip_x1 = clip.x + clip.w
+    let clip_y1 = clip.y + clip.h
+    let x1 = if style.border_right.style == BorderStyle.Solid && style.border_right.color.a == 255u8 { std.f64.min(clip_x1, padding_box.x + padding_box.w) } else { clip_x1 }
+    let y1 = if style.border_bottom.style == BorderStyle.Solid && style.border_bottom.color.a == 255u8 { std.f64.min(clip_y1, padding_box.y + padding_box.h) } else { clip_y1 }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
 priv fn paint_all_background_layers(
     mut cmds: Vec<DrawCommand>,
     style: ComputedStyle,
@@ -8024,6 +8031,14 @@ priv fn paint_all_background_layers(
             }
         }
         if clip_r.w <= 0.0 || clip_r.h <= 0.0 { continue }
+        // Tiles that would only repeat under an opaque border are never seen. A collapsed border
+        // may lose to its neighbor, and a legend leaves a gap in the border of its fieldset.
+        let has_gap = has_ex && extras[extra_id.to_u64()].fieldset_legend_gap_x1 > extras[extra_id.to_u64()].fieldset_legend_gap_x0
+        let seen_r = if is_canvas || has_gap || clip_mode != BackgroundClip.BorderBox || style.border_collapse == BorderCollapse.Collapse {
+            clip_r
+        } else {
+            visible_background_rect(style, clip_r, snap_rect_px(inset_background_rect(box_paint_raw, edges.border)))
+        }
 
         let (rx_s, ry_s) = rep.axes()
 
@@ -8036,16 +8051,17 @@ priv fn paint_all_background_layers(
             let tile = ex.background_tiles[tidx]
             if tile.width <= 0.0 || tile.height <= 0.0 { continue }
             let (w, h) = compute_bg_round_dims(rep, sz, origin.w, origin.h, tile.width, tile.height)
-            let (x0, step_x, rx) = compute_bg_axis_tiling(rx_s, origin.x, origin.w, clip_r.x, w, pos.x)
-            let (y, step_y, ry) = compute_bg_axis_tiling(ry_s, origin.y, origin.h, clip_r.y, h, pos.y)
-            if x0 + w <= clip_r.x + 0.01 || y + h <= clip_r.y + 0.01 { continue }
+            let (x0, step_x, rx) = compute_bg_axis_tiling(rx_s, origin.x, origin.w, seen_r.x, w, pos.x)
+            let (y, step_y, ry) = compute_bg_axis_tiling(ry_s, origin.y, origin.h, seen_r.y, h, pos.y)
+            if x0 + w <= seen_r.x + 0.01 || y + h <= seen_r.y + 0.01
+                || x0 >= seen_r.x + seen_r.w - 0.01 || y >= seen_r.y + seen_r.h - 0.01 { continue }
             cmds.push(DrawCommand.SaveState)
             cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
             let guard: u32 = 0
-            while y < clip_r.y + clip_r.h - 0.01 && guard < 256 {
+            while y < seen_r.y + seen_r.h - 0.01 && guard < 256 {
                 let x = x0
-                if x >= clip_r.x + clip_r.w - 0.01 { break }
-                while x < clip_r.x + clip_r.w - 0.01 && guard < 256 {
+                if x >= seen_r.x + seen_r.w - 0.01 { break }
+                while x < seen_r.x + seen_r.w - 0.01 && guard < 256 {
                     paint_background_tile(mut cmds, tile, origin, x, y, w, h)
                     guard += 1
                     if !rx { break }
@@ -8085,21 +8101,22 @@ priv fn paint_all_background_layers(
                 let (x0, step_x, rx) = if is_stitched_full {
                     (raw_x0, w, false)
                 } else {
-                    compute_bg_axis_tiling(rx_s, g_origin.x, g_origin.w, clip_r.x, w, pos.x)
+                    compute_bg_axis_tiling(rx_s, g_origin.x, g_origin.w, seen_r.x, w, pos.x)
                 }
                 let (y, step_y, ry) = if is_stitched_full {
                     (raw_y0, h, false)
                 } else {
-                    compute_bg_axis_tiling(ry_s, g_origin.y, g_origin.h, clip_r.y, h, pos.y)
+                    compute_bg_axis_tiling(ry_s, g_origin.y, g_origin.h, seen_r.y, h, pos.y)
                 }
-                if x0 + w <= clip_r.x + 0.01 || y + h <= clip_r.y + 0.01 { continue }
+                if x0 + w <= seen_r.x + 0.01 || y + h <= seen_r.y + 0.01
+                    || x0 >= seen_r.x + seen_r.w - 0.01 || y >= seen_r.y + seen_r.h - 0.01 { continue }
                 cmds.push(DrawCommand.SaveState)
                 cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
                 let guard: u32 = 0
-                while y < clip_r.y + clip_r.h - 0.01 && guard < 256 {
+                while y < seen_r.y + seen_r.h - 0.01 && guard < 256 {
                     let x = x0
-                    if x >= clip_r.x + clip_r.w - 0.01 { break }
-                    while x < clip_r.x + clip_r.w - 0.01 && guard < 256 {
+                    if x >= seen_r.x + seen_r.w - 0.01 { break }
+                    while x < seen_r.x + seen_r.w - 0.01 && guard < 256 {
                         let tr = Rect { x, y, w, h }
                         if lin_opt is .Some(g) {
                             cmds.push(DrawCommand.FillLinearGradient { rect: tr, radii: CornerRadii.zero(), gradient: g.clone() })
