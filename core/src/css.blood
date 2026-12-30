@@ -4760,10 +4760,11 @@ priv fn css_parent_needs_is_wrap(parent_sel: str) -> bool {
 
 priv const CSS_MAX_NESTED_SEL_LEN: u64 = 4096
 priv const CSS_MAX_NESTED_SEL_COUNT: u64 = 256
+priv const CSS_MAX_NESTED_RULES_PER_BLOCK: u64 = 4096
 priv const CSS_MAX_GRID_TRACKS: u64 = 256
 priv const CSS_MAX_FILTER_OPS: u64 = 32
 priv const CSS_MAX_DROP_SHADOW_OPS: u32 = 8u32
-priv const CSS_SEL_MATCH_BUDGET: u32 = 4096u32
+priv const CSS_SEL_MATCH_BUDGET: u32 = 32768u32
 
 priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
     let c = child_sel.trim()
@@ -4920,6 +4921,7 @@ priv fn css_parse_rule_body_with_nesting(
     vw_pt: f64,
     vh_pt: f64,
     depth: u32,
+    rules_limit: u64,
     mut rules: Vec<CssRule>,
     mut page_rules: Vec<PageRule>,
     mut font_faces: Vec<FontFaceRule>,
@@ -4929,7 +4931,7 @@ priv fn css_parse_rule_body_with_nesting(
     mut layer_order: Vec<str>,
     mut next_layer: u32,
 ) {
-    if depth > 64 {
+    if depth > 64 || rules.len() >= rules_limit {
         return
     }
     // Fast path: if no '{' in body, it's purely plain declarations
@@ -5013,6 +5015,7 @@ priv fn css_parse_rule_body_with_nesting(
                             vw_pt,
                             vh_pt,
                             depth + 1,
+                            rules_limit,
                             mut rules,
                             mut page_rules,
                             mut font_faces,
@@ -5034,6 +5037,7 @@ priv fn css_parse_rule_body_with_nesting(
                             vw_pt,
                             vh_pt,
                             depth + 1,
+                            rules_limit,
                             mut rules,
                             mut page_rules,
                             mut font_faces,
@@ -5057,6 +5061,7 @@ priv fn css_parse_rule_body_with_nesting(
                             vw_pt,
                             vh_pt,
                             depth + 1,
+                            rules_limit,
                             mut rules,
                             mut page_rules,
                             mut font_faces,
@@ -5092,7 +5097,7 @@ priv fn css_parse_rule_body_with_nesting(
                         }
                     }
                 }
-                if !combined.is_empty() {
+                if !combined.is_empty() && rules.len() < rules_limit {
                     css_parse_rule_body_with_nesting(
                         combined,
                         sub_body,
@@ -5102,6 +5107,7 @@ priv fn css_parse_rule_body_with_nesting(
                         vw_pt,
                         vh_pt,
                         depth + 1,
+                        rules_limit,
                         mut rules,
                         mut page_rules,
                         mut font_faces,
@@ -5117,9 +5123,12 @@ priv fn css_parse_rule_body_with_nesting(
             plain_buf.push_str(css_slice(decl_body, seg_start, i))
             plain_buf.push_byte(';')
         }
+        if rules.len() >= rules_limit {
+            return
+        }
     }
 
-    if plain_buf.len() > 0 {
+    if plain_buf.len() > 0 && rules.len() < rules_limit {
         let plain_decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
         css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), mut rules, mut next_order)
     }
@@ -5287,6 +5296,7 @@ priv fn css_parse_block_into(
             }
         }
         if !clean_sels.is_empty() {
+            let rules_limit = rules.len() + CSS_MAX_NESTED_RULES_PER_BLOCK
             css_parse_rule_body_with_nesting(
                 clean_sels,
                 decl_body,
@@ -5296,6 +5306,7 @@ priv fn css_parse_block_into(
                 vw_pt,
                 vh_pt,
                 depth + 1,
+                rules_limit,
                 mut rules,
                 mut page_rules,
                 mut font_faces,
@@ -5788,15 +5799,34 @@ priv fn css_parse_has_list(raw: str, depth: u32) -> Option<Vec<CssRelativeSelect
         }
         let .Some(sel) = css_parse_complex_selector_depth(rest, depth + 1) else { return .None }
         if sel.pseudo_elem != CssPseudoElem.None { return .None }
-        // CSS Selectors 4: nested :has() inside :has() is invalid.
-        for ci in 0..sel.compounds.len() {
-            for pi in 0..sel.compounds[ci].pseudos.len() {
-                if sel.compounds[ci].pseudos[pi] is CssPseudoClass.Has { .. } { return .None }
-            }
-        }
+        // CSS Selectors 4 §4.3: nested :has() anywhere inside :has() (including via :is/:where/:not/:nth-child) is invalid.
+        if css_complex_sel_contains_has(sel, 0) { return .None }
         out.push(CssRelativeSelector { lead, sel })
     }
     .Some(out)
+}
+
+priv fn css_complex_sel_contains_has(sel: CssComplexSelector, depth: u32) -> bool {
+    if depth > 32u32 { return true }
+    for ci in 0..sel.compounds.len() {
+        for pi in 0..sel.compounds[ci].pseudos.len() {
+            match sel.compounds[ci].pseudos[pi] {
+                CssPseudoClass.Has { .. } => return true
+                CssPseudoClass.Not { sels } | CssPseudoClass.Is { sels } | CssPseudoClass.Where { sels } => {
+                    for si in 0..sels.len() {
+                        if css_complex_sel_contains_has(sels[si], depth + 1u32) { return true }
+                    }
+                }
+                CssPseudoClass.NthChild { of_sels, .. } | CssPseudoClass.NthLastChild { of_sels, .. } => {
+                    for si in 0..of_sels.len() {
+                        if css_complex_sel_contains_has(of_sels[si], depth + 1u32) { return true }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 priv fn css_parse_compound_depth(s: str, mut pos: u64, depth: u32) -> Option<CssCompoundSelector> {
@@ -6518,9 +6548,19 @@ priv fn css_node_is_empty(tree: DomTree, node_id: u32) -> bool {
     true
 }
 
-priv fn css_matches_any_sel(tree: DomTree, dom: CssDomIndex, node_id: u32, sels: [CssComplexSelector], depth: u64) -> bool {
+priv fn css_matches_any_sel(
+    tree: DomTree,
+    dom: CssDomIndex,
+    node_id: u32,
+    sels: [CssComplexSelector],
+    depth: u64,
+    mut budget: u32,
+) -> bool {
     for si in 0..sels.len() {
-        if css_matches_complex_depth(tree, dom, node_id, sels[si], depth + 1) {
+        if budget == 0u32 {
+            return false
+        }
+        if css_matches_complex_depth_budget(tree, dom, node_id, sels[si], depth + 1, mut budget) {
             return true
         }
     }
@@ -6539,10 +6579,10 @@ priv fn css_match_rel_descendant(
     if depth > CSS_MAX_SEL_DEPTH || budget == 0u32 { return false }
     let cid = tree.nodes[root_id.to_u64()].first_child
     while cid != DOM_NONE && budget > 0u32 {
-        budget -= 1u32
         let cn = tree.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Element {
-            if css_matches_compound(tree, dom, cid, sel.compounds[comp_idx], depth + 1) {
+            budget -= 1u32
+            if css_matches_compound(tree, dom, cid, sel.compounds[comp_idx], depth + 1, mut budget) {
                 if comp_idx + 1 == sel.compounds.len() {
                     return true
                 }
@@ -6578,10 +6618,10 @@ priv fn css_match_rel_step(
         CssCombinator.Child => {
             let cid = tree.nodes[cur_id.to_u64()].first_child
             while cid != DOM_NONE && budget > 0u32 {
-                budget -= 1u32
                 let cn = tree.nodes[cid.to_u64()]
                 if cn.kind == NodeKind.Element {
-                    if css_matches_compound(tree, dom, cid, sel.compounds[comp_idx], depth + 1) {
+                    budget -= 1u32
+                    if css_matches_compound(tree, dom, cid, sel.compounds[comp_idx], depth + 1, mut budget) {
                         if last || css_match_rel_step(tree, dom, cid, sel.combinators[comp_idx], sel, comp_idx + 1, depth + 1, mut budget) {
                             return true
                         }
@@ -6598,7 +6638,7 @@ priv fn css_match_rel_step(
                 sib = tree.nodes[sib.to_u64()].next_sibling
             }
             if sib == DOM_NONE { return false }
-            if css_matches_compound(tree, dom, sib, sel.compounds[comp_idx], depth + 1) {
+            if css_matches_compound(tree, dom, sib, sel.compounds[comp_idx], depth + 1, mut budget) {
                 return last || css_match_rel_step(tree, dom, sib, sel.combinators[comp_idx], sel, comp_idx + 1, depth + 1, mut budget)
             }
             false
@@ -6606,10 +6646,10 @@ priv fn css_match_rel_step(
         CssCombinator.GeneralSibling => {
             let sib = tree.nodes[cur_id.to_u64()].next_sibling
             while sib != DOM_NONE && budget > 0u32 {
-                budget -= 1u32
                 let sn = tree.nodes[sib.to_u64()]
                 if sn.kind == NodeKind.Element {
-                    if css_matches_compound(tree, dom, sib, sel.compounds[comp_idx], depth + 1) {
+                    budget -= 1u32
+                    if css_matches_compound(tree, dom, sib, sel.compounds[comp_idx], depth + 1, mut budget) {
                         if last || css_match_rel_step(tree, dom, sib, sel.combinators[comp_idx], sel, comp_idx + 1, depth + 1, mut budget) {
                             return true
                         }
@@ -6699,8 +6739,15 @@ priv fn css_is_node_read_write(tree: DomTree, node_id: u32) -> bool {
     false
 }
 
-priv fn css_matches_compound(tree: DomTree, dom: CssDomIndex, node_id: u32, comp: CssCompoundSelector, depth: u64) -> bool {
-    if depth > CSS_MAX_SEL_DEPTH {
+priv fn css_matches_compound(
+    tree: DomTree,
+    dom: CssDomIndex,
+    node_id: u32,
+    comp: CssCompoundSelector,
+    depth: u64,
+    mut budget: u32,
+) -> bool {
+    if depth > CSS_MAX_SEL_DEPTH || budget == 0u32 {
         return false
     }
     let idx = node_id.to_u64()
@@ -6725,11 +6772,18 @@ priv fn css_matches_compound(tree: DomTree, dom: CssDomIndex, node_id: u32, comp
             return false
         }
     }
-    comp.pseudos.is_empty() || css_matches_pseudos(tree, dom, node_id, comp.pseudos.view_of(), depth)
+    comp.pseudos.is_empty() || css_matches_pseudos(tree, dom, node_id, comp.pseudos.view_of(), depth, mut budget)
 }
 
 @inline(never)
-priv fn css_matches_pseudos(tree: DomTree, dom: CssDomIndex, node_id: u32, pseudos: [CssPseudoClass], depth: u64) -> bool {
+priv fn css_matches_pseudos(
+    tree: DomTree,
+    dom: CssDomIndex,
+    node_id: u32,
+    pseudos: [CssPseudoClass],
+    depth: u64,
+    mut budget: u32,
+) -> bool {
     let idx = node_id.to_u64()
     for pi in 0..pseudos.len() {
         let ok = match pseudos[pi] {
@@ -6742,7 +6796,7 @@ priv fn css_matches_pseudos(tree: DomTree, dom: CssDomIndex, node_id: u32, pseud
             CssPseudoClass.NthChild { a, b, of_sels } => {
                 if of_sels.is_empty() {
                     idx < dom.elem_index.len() && dom.elem_index[idx] > 0 && css_matches_an_plus_b(dom.elem_index[idx], a, b)
-                } else if !css_matches_any_sel(tree, dom, node_id, of_sels.view_of(), depth) {
+                } else if !css_matches_any_sel(tree, dom, node_id, of_sels.view_of(), depth, mut budget) {
                     false
                 } else {
                     let par = tree.nodes[idx].parent
@@ -6751,13 +6805,13 @@ priv fn css_matches_pseudos(tree: DomTree, dom: CssDomIndex, node_id: u32, pseud
                     } else {
                         let cnt: u32 = 0
                         let sib = tree.nodes[par.to_u64()].first_child
-                        while sib != DOM_NONE {
+                        while sib != DOM_NONE && budget > 0u32 {
                             if tree.nodes[sib.to_u64()].kind == NodeKind.Element {
                                 if sib == node_id {
                                     cnt += 1
                                     break
                                 }
-                                if css_matches_any_sel(tree, dom, sib, of_sels.view_of(), depth) {
+                                if css_matches_any_sel(tree, dom, sib, of_sels.view_of(), depth, mut budget) {
                                     cnt += 1
                                 }
                             }
@@ -6775,14 +6829,14 @@ priv fn css_matches_pseudos(tree: DomTree, dom: CssDomIndex, node_id: u32, pseud
                         let from_end = dom.elem_count[idx] - dom.elem_index[idx] + 1
                         css_matches_an_plus_b(from_end, a, b)
                     }
-                } else if !css_matches_any_sel(tree, dom, node_id, of_sels.view_of(), depth) {
+                } else if !css_matches_any_sel(tree, dom, node_id, of_sels.view_of(), depth, mut budget) {
                     false
                 } else {
                     let cnt: u32 = 1
                     let sib = tree.nodes[idx].next_sibling
-                    while sib != DOM_NONE {
+                    while sib != DOM_NONE && budget > 0u32 {
                         if tree.nodes[sib.to_u64()].kind == NodeKind.Element {
-                            if css_matches_any_sel(tree, dom, sib, of_sels.view_of(), depth) {
+                            if css_matches_any_sel(tree, dom, sib, of_sels.view_of(), depth, mut budget) {
                                 cnt += 1
                             }
                         }
@@ -6843,12 +6897,12 @@ priv fn css_matches_pseudos(tree: DomTree, dom: CssDomIndex, node_id: u32, pseud
                 }
                 matched_lang
             }
-            CssPseudoClass.Not { sels } => !css_matches_any_sel(tree, dom, node_id, sels.view_of(), depth)
-            CssPseudoClass.Is { sels } | CssPseudoClass.Where { sels } => css_matches_any_sel(tree, dom, node_id, sels.view_of(), depth)
+            CssPseudoClass.Not { sels } => !css_matches_any_sel(tree, dom, node_id, sels.view_of(), depth, mut budget)
+            CssPseudoClass.Is { sels } | CssPseudoClass.Where { sels } => css_matches_any_sel(tree, dom, node_id, sels.view_of(), depth, mut budget)
             CssPseudoClass.Has { sels } => {
                 for si in 0..sels.len() {
-                    let has_budget: u32 = CSS_SEL_MATCH_BUDGET
-                    if css_match_rel_step(tree, dom, node_id, sels[si].lead, sels[si].sel, 0, depth + 1, mut has_budget) {
+                    if budget == 0u32 { break false }
+                    if css_match_rel_step(tree, dom, node_id, sels[si].lead, sels[si].sel, 0, depth + 1, mut budget) {
                         break true
                     }
                 } else {
@@ -6893,9 +6947,9 @@ priv fn css_matches_complex_prefix(
             let cur = tree.nodes[node_id.to_u64()].parent
             let stop_on_match_fail = next_comp == 0 || sel.combinators[next_comp - 1] == CssCombinator.Descendant
             while cur != DOM_NONE && budget > 0u32 {
-                budget -= 1u32
                 if tree.nodes[cur.to_u64()].kind == NodeKind.Element {
-                    if css_matches_compound(tree, dom, cur, sel.compounds[next_comp], depth + 1) {
+                    budget -= 1u32
+                    if css_matches_compound(tree, dom, cur, sel.compounds[next_comp], depth + 1, mut budget) {
                         if css_matches_complex_prefix(tree, dom, cur, sel, next_comp, depth + 1, mut budget) {
                             return true
                         }
@@ -6928,7 +6982,7 @@ priv fn css_matches_complex_prefix(
             let stop_on_match_fail = next_comp == 0 || sel.combinators[next_comp - 1] != CssCombinator.AdjacentSibling
             while cur != DOM_NONE && budget > 0u32 {
                 budget -= 1u32
-                if css_matches_compound(tree, dom, cur, sel.compounds[next_comp], depth + 1) {
+                if css_matches_compound(tree, dom, cur, sel.compounds[next_comp], depth + 1, mut budget) {
                     if css_matches_complex_prefix(tree, dom, cur, sel, next_comp, depth + 1, mut budget) {
                         return true
                     }
@@ -6956,22 +7010,33 @@ priv fn css_matches_complex_at(
         return false
     }
     budget -= 1u32
-    if !css_matches_compound(tree, dom, node_id, sel.compounds[comp_idx], depth) {
+    if !css_matches_compound(tree, dom, node_id, sel.compounds[comp_idx], depth, mut budget) {
         return false
     }
     css_matches_complex_prefix(tree, dom, node_id, sel, comp_idx, depth, mut budget)
 }
 
-priv fn css_matches_complex_depth(tree: DomTree, dom: CssDomIndex, node_id: u32, sel: CssComplexSelector, depth: u64) -> bool {
-    if sel.compounds.is_empty() || depth > CSS_MAX_SEL_DEPTH {
+priv fn css_matches_complex_depth_budget(
+    tree: DomTree,
+    dom: CssDomIndex,
+    node_id: u32,
+    sel: CssComplexSelector,
+    depth: u64,
+    mut budget: u32,
+) -> bool {
+    if sel.compounds.is_empty() || depth > CSS_MAX_SEL_DEPTH || budget == 0u32 {
         return false
     }
     let idx = node_id.to_u64()
     if idx >= dom.own_bits.len() || (sel.own_bits & ~dom.own_bits[idx]) != 0u64 || (sel.above_bits & ~dom.above_bits[idx]) != 0u64 {
         return false
     }
-    let budget: u32 = CSS_SEL_MATCH_BUDGET
     css_matches_complex_at(tree, dom, node_id, sel, sel.compounds.len() - 1, depth, mut budget)
+}
+
+priv fn css_matches_complex_depth(tree: DomTree, dom: CssDomIndex, node_id: u32, sel: CssComplexSelector, depth: u64) -> bool {
+    let budget: u32 = CSS_SEL_MATCH_BUDGET
+    css_matches_complex_depth_budget(tree, dom, node_id, sel, depth, mut budget)
 }
 
 priv fn css_matches_complex(tree: DomTree, dom: CssDomIndex, node_id: u32, sel: CssComplexSelector) -> bool {

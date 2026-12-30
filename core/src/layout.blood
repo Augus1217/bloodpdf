@@ -126,6 +126,7 @@ pub struct RunningPageContext {
     node_style: Vec<u32>
     before_styles: Map<u32, u32>
     after_styles: Map<u32, u32>
+    target_pages: Map<str, u32>
     viewport_w: f64
     viewport_h: f64
     initial_cb: Rect
@@ -1915,13 +1916,13 @@ priv fn eval_target_token(mut state: LayoutState, tok: ContentToken, node_id: u3
                 TargetTextMode.Before => {
                     if state.styled.before_style_id(tid) is .Some(bsid) {
                         let bs = state.styled.pool.styles[bsid.to_u64()].clone()
-                        eval_pseudo_content_ro(state, bs, bs.content.view_of(), tid)
+                        eval_target_pseudo_content(state, bs, bs.content.view_of(), tid)
                     } else { "" }
                 }
                 TargetTextMode.After => {
                     if state.styled.after_style_id(tid) is .Some(asid) {
                         let a_s = state.styled.pool.styles[asid.to_u64()].clone()
-                        eval_pseudo_content_ro(state, a_s, a_s.content.view_of(), tid)
+                        eval_target_pseudo_content(state, a_s, a_s.content.view_of(), tid)
                     } else { "" }
                 }
                 TargetTextMode.FirstLetter => {
@@ -1937,6 +1938,48 @@ priv fn eval_target_token(mut state: LayoutState, tok: ContentToken, node_id: u3
         }
         _ => ""
     }
+}
+
+// Evaluates a target element's ::before/::after `content` using the target node's own counter stack.
+priv fn eval_target_pseudo_content(state: LayoutState, ps: ComputedStyle, tokens: [ContentToken], tid: u32) -> str {
+    let out = ""
+    let qd = state.quote_depth
+    for i in 0..tokens.len() {
+        match tokens[i] {
+            ContentToken.Text { value } => out.push(value)
+            ContentToken.Attr { name } => {
+                if state.dom.node_get_attr(tid, name) is .Some(v) {
+                    out.push(v)
+                }
+            }
+            ContentToken.Counter { name, style } => {
+                let vals = eval_target_counter_stack_at(state.dom, state.styled, tid, name)
+                let v = if !vals.is_empty() { vals[vals.len() - 1u64] } else { 0 }
+                out.push(format_counter_value(style, v))
+            }
+            ContentToken.Counters { name, separator, style } => {
+                let vals = eval_target_counter_stack_at(state.dom, state.styled, tid, name)
+                for k in 0..vals.len() {
+                    if k > 0u64 { out.push(separator) }
+                    out.push(format_counter_value(style, vals[k]))
+                }
+            }
+            ContentToken.OpenQuote => {
+                out.push(resolve_quote_str(ps, qd, true))
+                qd = qd + 1u32
+            }
+            ContentToken.CloseQuote => {
+                if qd > 0u32 { qd = qd - 1u32 }
+                out.push(resolve_quote_str(ps, qd, false))
+            }
+            ContentToken.NoOpenQuote => qd = qd + 1u32
+            ContentToken.NoCloseQuote => {
+                if qd > 0u32 { qd = qd - 1u32 }
+            }
+            _ => ()
+        }
+    }
+    out
 }
 
 // counter(page) and counter(pages) inside a running element, laid out for a page.
@@ -5765,6 +5808,35 @@ priv fn running_max_line_w(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool,
     best
 }
 
+priv fn box_min_content_x(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
+    if depth >= 32u32 { return 1.0e18 }
+    if b.kind == BoxKind.TextLine {
+        let cr = box_content_rect(b, edge_pool, extras)
+        return cr.x
+    }
+    let best = 1.0e18
+    if b.children.is_empty() && b.run_len > 0u16 {
+        let rs = b.run_start.to_u64()
+        let rl = b.run_len.to_u64()
+        for ri in 0..rl {
+            let rx = runs.run_x(rs + ri)
+            if rx < best { best = rx }
+        }
+    }
+    for i in 0..b.children.len() {
+        let cx = box_min_content_x(b.children[i], edge_pool, runs, extras, depth + 1u32)
+        if cx < best { best = cx }
+    }
+    best
+}
+
+priv fn shift_box_contents_x(mut state: LayoutState, mut b: LayoutBox, dx: f64) -> () {
+    if std.f64.abs(dx) <= 0.001 { return }
+    let orig_x = b.rect.x
+    shift_box_tree(mut state, mut b, dx, 0.0)
+    b.rect.x = orig_x
+}
+
 priv fn footnote_max_line_w(b: LayoutBox, edge_pool: EdgePool, extras: [LayoutExtra], depth: u32) -> f64 {
     if depth >= 32u32 { return 0.0 }
     if b.kind == BoxKind.TextLine {
@@ -5895,6 +5967,11 @@ priv fn layout_footnote_entry(
             let fe = state.edges.edges[fn_box.edges_id.to_u64()]
             let tight_w = max_lw + fe.padding.left + fe.padding.right + fe.border.left + fe.border.right
             if tight_w < fn_box.rect.w {
+                let content_left = fn_box.rect.x + fe.border.left + fe.padding.left
+                let min_x = box_min_content_x(fn_box, state.edges, state.runs, state.extras.view_of(), 0u32)
+                if min_x < 1.0e15 && min_x > content_left + 0.01 {
+                    shift_box_contents_x(mut state, mut fn_box, content_left - min_x)
+                }
                 fn_box.rect.w = tight_w
             }
         }
@@ -6005,6 +6082,11 @@ priv fn layout_running_box(
             let re = state.edges.edges[rbox.edges_id.to_u64()]
             let tight_w = max_lw + re.padding.left + re.padding.right + re.border.left + re.border.right
             if tight_w < rbox.rect.w {
+                let content_left = rbox.rect.x + re.border.left + re.padding.left
+                let min_x = box_min_content_x(rbox, state.edges, state.runs, state.extras.view_of(), 0u32)
+                if min_x < 1.0e15 && min_x > content_left + 0.01 {
+                    shift_box_contents_x(mut state, mut rbox, content_left - min_x)
+                }
                 rbox.rect.w = tight_w
             }
         }
@@ -15450,7 +15532,9 @@ priv fn expand_grid_auto_repeats(
                 rti = rti + 1u64
             }
             for _ in 0..auto_rep_cnt {
+                if out_tracks.len() >= 256u64 { break }
                 for ri in run_start..rti {
+                    if out_tracks.len() >= 256u64 { break }
                     let concrete = raw_tracks[ri]
                     concrete.repeat_auto_fill = false
                     concrete.repeat_auto_fit = false
@@ -15459,6 +15543,7 @@ priv fn expand_grid_auto_repeats(
                 }
             }
         } else {
+            if out_tracks.len() >= 256u64 { break }
             out_tracks.push(tr)
             out_autofit.push(false)
             rti = rti + 1u64
@@ -15515,10 +15600,11 @@ priv fn grid_ensure_cols(
     explicit_cols: u64,
     grid_auto_cols: [GridTrackSize],
 ) -> u64 {
-    if needed_cols <= col_tracks.len() {
+    let capped_needed = if needed_cols > 256u64 { 256u64 } else { needed_cols }
+    if capped_needed <= col_tracks.len() {
         return col_tracks.len()
     }
-    while col_tracks.len() < needed_cols {
+    while col_tracks.len() < capped_needed {
         let signed_idx = col_tracks.len().to_i64() - col_offset.to_i64()
         let new_tr = grid_auto_track_for_signed_idx(signed_idx, explicit_cols, grid_auto_cols)
         col_tracks.push(new_tr)
@@ -15526,7 +15612,8 @@ priv fn grid_ensure_cols(
     }
     let nc = col_tracks.len()
     let rows_cap = std.num.max(num_rows, col_flow_rows)
-    let new_occ: Vec<bool> = Vec.filled<bool>(rows_cap * nc, false)
+    let raw_cells = if nc > 0u64 && rows_cap > 65536u64 / nc { 65536u64 } else { rows_cap * nc }
+    let new_occ: Vec<bool> = Vec.filled<bool>(raw_cells, false)
     for pi in 0..placed.len() {
         grid_mark_occ(mut new_occ, nc, placed[pi].row, placed[pi].col, placed[pi].row_span, placed[pi].col_span)
     }
@@ -15582,32 +15669,39 @@ priv fn grid_placement_is_explicit(pl: GridPlacement) -> bool {
     pl.start != 0 || pl.end != 0 || !pl.start_name.is_empty() || !pl.end_name.is_empty()
 }
 
+priv fn grid_clamp_signed_line(idx: i64) -> i64 {
+    if idx < -256 { -256 } else if idx > 256 { 256 } else { idx }
+}
+
 priv fn grid_resolve_axis_signed(
     pl: GridPlacement,
     explicit_count: u64,
     line_names: [Vec<str>],
 ) -> (i64, u64) {
-    let span = std.num.max(1u64, pl.span.to_u64())
+    let raw_span = std.num.max(1u64, pl.span.to_u64())
+    let span = if raw_span > 256u64 { 256u64 } else { raw_span }
     let has_start = pl.start != 0 || !pl.start_name.is_empty()
     let has_end = pl.end != 0 || !pl.end_name.is_empty()
     if has_start && has_end {
-        let s_idx = grid_resolve_line_signed(pl.start, pl.start_name, explicit_count, line_names)
-        let e_idx = grid_resolve_line_signed(pl.end, pl.end_name, explicit_count, line_names)
+        let s_idx = grid_clamp_signed_line(grid_resolve_line_signed(pl.start, pl.start_name, explicit_count, line_names))
+        let e_idx = grid_clamp_signed_line(grid_resolve_line_signed(pl.end, pl.end_name, explicit_count, line_names))
         if s_idx == e_idx {
             return (s_idx, 1u64)
         } else if s_idx < e_idx {
-            return (s_idx, (e_idx - s_idx).to_u64())
+            let d = (e_idx - s_idx).to_u64()
+            return (s_idx, if d > 256u64 { 256u64 } else { d })
         } else {
-            return (e_idx, (s_idx - e_idx).to_u64())
+            let d = (s_idx - e_idx).to_u64()
+            return (e_idx, if d > 256u64 { 256u64 } else { d })
         }
     }
     if has_start {
-        let s_idx = grid_resolve_line_signed(pl.start, pl.start_name, explicit_count, line_names)
+        let s_idx = grid_clamp_signed_line(grid_resolve_line_signed(pl.start, pl.start_name, explicit_count, line_names))
         return (s_idx, span)
     }
     if has_end {
-        let e_idx = grid_resolve_line_signed(pl.end, pl.end_name, explicit_count, line_names)
-        return (e_idx - span.to_i64(), span)
+        let e_idx = grid_clamp_signed_line(grid_resolve_line_signed(pl.end, pl.end_name, explicit_count, line_names))
+        return (grid_clamp_signed_line(e_idx - span.to_i64()), span)
     }
     (0, span)
 }
@@ -15740,7 +15834,8 @@ priv fn grid_cell_free(occ: [bool], num_cols: u64, r: u64, c: u64, rs: u64, cs: 
 }
 
 priv fn grid_mark_occ(mut occ: Vec<bool>, num_cols: u64, r: u64, c: u64, rs: u64, cs: u64) -> () {
-    let needed = (r + rs) * num_cols
+    let raw_needed = if num_cols > 0u64 && r + rs > 65536u64 / num_cols { 65536u64 } else { (r + rs) * num_cols }
+    let needed = if raw_needed > 65536u64 { 65536u64 } else { raw_needed }
     if occ.len() < needed {
         occ.reserve(needed - occ.len())
         while occ.len() < needed {
@@ -22492,6 +22587,7 @@ priv fn layout_document_impl(
             node_style: state.styled.node_style.clone()
             before_styles: state.styled.before_styles.clone()
             after_styles: state.styled.after_styles.clone()
+            target_pages: state.target_pages.clone()
             viewport_w
             viewport_h
             initial_cb: state.initial_cb
@@ -22599,6 +22695,7 @@ pub fn relayout_running_element(
     state.images = std.mem.take(mut ctx.images)
     state.image_cache = std.mem.replace(mut ctx.image_cache, Map.new<str, u32>())
     state.initial_cb = ctx.initial_cb
+    state.target_pages = ctx.target_pages.clone()
     state.counters = ctx.entries[ei].counters.clone()
     state.counter_depth = ctx.entries[ei].counter_depth
     state.quote_depth = ctx.entries[ei].quote_depth
