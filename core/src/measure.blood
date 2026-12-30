@@ -196,6 +196,7 @@ priv fn content_extent(
     // In a scroll container the end padding and the margins of the content count too.
     let scrolls = is_scroll_container(st)
     let pad = edges.edges[b.edges_id.to_u64()].padding
+    let content_box = box_content_rect(b, edges, extras)
     for i in b.run_start.to_u64()..(b.run_start.to_u64() + b.run_len.to_u64()) {
         let style = runs.get_run_style(runs.run_chunks[i >> TEXT_RUN_CHUNK_SHIFT][i & TEXT_RUN_CHUNK_MASK].run_style_idx)
         let ascent = fonts.ascent_pt(style.font_id.to_u32(), style.font_size.to_f64())
@@ -207,6 +208,12 @@ priv fn content_extent(
             bottom: runs.run_y(i) - fonts.descent_pt(style.font_id.to_u32(), style.font_size.to_f64())
         }
         area = Extent.join(area, text)
+        if i == b.run_start.to_u64() && is_line_in_box(b, x, content_box) {
+            let lh = resolve_line_height_for_font(fonts, style.font_id.to_u32(), st)
+            let (lead, _) = blink_leading_space(fonts.is_truetype(style.font_id.to_u32()), lh, ascent, text.bottom - runs.run_y(i))
+            let line = Extent.of(Rect { x, y: text.top - lead, w: runs.run_width(i), h: lh })
+            area = Extent.join(area, if scrolls { line.grow(pad) } else { line })
+        }
     }
     if depth >= MAX_PAGINATE_DEPTH { return area }
     if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_content is .Some(r) {
@@ -216,7 +223,6 @@ priv fn content_extent(
     if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_culled is .Some(r) {
         area = Extent.join(area, Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h }))
     }
-    let content_box = box_content_rect(b, edges, extras)
     // Next to text a float takes no room of its own. A grid takes the room of its tracks.
     let has_lines = b.run_len > 0u16 || for ch in b.children {
         if ch.kind == BoxKind.TextLine { break true }
@@ -237,6 +243,12 @@ priv fn content_extent(
         }
     }
     area
+}
+
+// A single line of plain text is kept in the box itself, without a line box. List markers are too,
+// but next to the content.
+priv fn is_line_in_box(b: LayoutBox, x: f64, content: Rect) -> bool {
+    b.kind == BoxKind.Block && b.children.is_empty() && x > content.x - 0.01 && x < content.x + content.w + 0.01
 }
 
 priv fn line_text_rect(line: LayoutBox, edges: EdgePool, extras: [LayoutExtra]) -> Rect {
