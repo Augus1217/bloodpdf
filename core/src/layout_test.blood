@@ -6284,3 +6284,77 @@ test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     assert lt_approx(lt_must_id(lo, "block").rect.h, 12.0, 0.1)
     assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }
+
+
+priv fn lt_ps_run_x(b: LayoutBox, lo: LayoutOutput, text: str) -> f64 {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri) == text {
+            return lo.run_pool.materialize(rs + ri).x
+        }
+    }
+    for i in 0..b.children.len() {
+        let x = lt_ps_run_x(b.children[i], lo, text)
+        if x >= 0.0 { return x }
+    }
+    -1.0
+}
+
+test "layout text ::before / ::after keep their box: inline-block size, block edges, float" {
+    let lo = lt_run_layout("""
+    <style>body{margin:0;font-size:10pt}
+      #ib::before{content:"I";display:inline-block;width:50pt;padding:0 5pt;border-left:2pt solid red}
+      #bl::before{content:"N";display:block;padding:6pt 12pt;border:3pt solid blue;margin-bottom:4pt}
+      #fl::after{content:"F";float:right;width:30pt;padding:2pt}
+      #fb::before{content:"L";float:left;width:40pt;height:30pt}
+      #im::before{content:"M";margin-right:20pt}
+      td{padding:0}
+      #cell::before{content:"S";display:inline-block;padding:0 15pt}
+    </style>
+    <p id="ib">X</p>
+    <div id="bl">Y</div>
+    <p id="fl">Z</p>
+    <div id="fb"><div id="fbc">W</div></div>
+    <p id="im">V</p>
+    <table><tr><td id="cell">U</td></tr></table>
+    """, 300.0, 600.0)
+    // inline-block: border 2pt (snapped to 1.5pt) + 5 + 50 + 5 before the text after it
+    let ib = lt_must_id(lo, "ib")
+    assert lt_approx(lt_ps_run_x(ib, lo, "I"), 6.5, 0.5)
+    assert lt_approx(lt_ps_run_x(ib, lo, "X"), 61.5, 0.5)
+    // block: its text inside its border and padding, the element's text after its margin
+    let bl = lt_must_id(lo, "bl")
+    assert lt_approx(lt_ps_run_x(bl, lo, "N"), 15.0, 0.5)
+    assert lt_approx(lt_ps_run_x(bl, lo, "Y"), 0.0, 0.5)
+    assert bl.rect.h > 6.0 + 6.0 + 3.0 + 3.0 + 4.0 + 10.0
+    // float right: at the right edge (300 - 2 - 30 - 2 + 2)
+    let fl = lt_must_id(lo, "fl")
+    assert lt_approx(lt_ps_run_x(fl, lo, "F"), 268.0, 0.5)
+    // float left before a block child: the child's line flows beside it
+    let fbc = lt_must_id(lo, "fbc")
+    assert lt_approx(lt_ps_run_x(fbc, lo, "W"), 40.0, 0.5)
+    // inline text pseudo keeps its inline margin
+    let im = lt_must_id(lo, "im")
+    assert lt_ps_run_x(im, lo, "V") >= 20.0 + lt_ps_run_x(im, lo, "M")
+    // a table cell's width counts the inline-block's padding: one line, U after S + 30pt
+    let cell = lt_must_id(lo, "cell")
+    assert lt_ps_run_x(cell, lo, "U") >= lt_ps_run_x(cell, lo, "S") + 15.0
+    assert lt_approx(lt_ps_run_y_count(cell, lo), 1.0, 0.1)
+}
+
+priv fn lt_ps_run_y_count(b: LayoutBox, lo: LayoutOutput) -> f64 {
+    let ys: Vec<f64> = []
+    lt_ps_collect_ys(b, lo, mut ys)
+    ys.len().to_f64()
+}
+
+priv fn lt_ps_collect_ys(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let y = lo.run_pool.materialize(rs + ri).y
+        let seen = false
+        for k in 0..ys.len() { if lt_approx(ys[k], y, 3.0) { seen = true } }
+        if !seen { ys.push(y) }
+    }
+    for i in 0..b.children.len() { lt_ps_collect_ys(b.children[i], lo, mut ys) }
+}

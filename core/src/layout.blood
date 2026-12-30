@@ -1729,6 +1729,119 @@ priv fn build_empty_pseudo_box(mut state: LayoutState, mut fonts: FontRegistry, 
     b
 }
 
+// Whether a ::before / ::after with text is laid out as a box of its own, like an element with
+// its style: an inline-block, inline-flex or inline-grid one (an atomic inline), or a block-level
+// one in normal flow. Its width, height, min/max sizes, padding, border and margins then apply.
+priv fn pseudo_text_is_inline_box(ps: ComputedStyle) -> bool {
+    ps.display == Display.InlineBlock || ps.display == Display.InlineFlex || ps.display == Display.InlineGrid
+}
+
+// Whether a block-level ::before / ::after has a size, padding, border, margins or a
+// background of its own (without them, its text as lines of the parent is the same box).
+priv fn pseudo_box_has_edges_or_size(ps: ComputedStyle) -> bool {
+    pseudo_box_has_visual(ps)
+        || inline_has_chrome_w(ps, 1000.0)
+        || !ps.width.is_auto()
+        || !ps.height.is_auto()
+        || (!ps.margin_top.is_auto() && ps.margin_top.resolve(1000.0) != 0.0)
+        || (!ps.margin_bottom.is_auto() && ps.margin_bottom.resolve(1000.0) != 0.0)
+}
+
+priv fn pseudo_text_is_block_box(ps: ComputedStyle) -> bool {
+    ps.display == Display.Block
+        || ps.display == Display.FlowRoot
+        || ps.display == Display.ListItem
+        || ps.display == Display.Flex
+        || ps.display == Display.Grid
+}
+
+// The box of an in-flow ::before / ::after with text `txt` (see pseudo_text_is_inline_box):
+// build_text_pseudo_box lays the text out as the box's lines, inside its padding and border.
+// `shrink` sizes an auto width to fit the text (inline-blocks and floats), otherwise it fills
+// `avail_w` (blocks). An auto height is the height of the lines.
+priv fn build_flow_pseudo_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    ps_id: u32,
+    node_id: u32,
+    txt: str,
+    href: str,
+    avail_w: f64,
+    avail_h: f64,
+    shrink: bool,
+    is_block: bool,
+) -> LayoutBox {
+    let ps = state.styled.pool.styles[ps_id.to_u64()]
+    let forced_w: Option<f64> = if !shrink && ps.width.resolve_opt(avail_w).is_none() {
+        let pad = resolve_padding(ps, avail_w)
+        let border = resolve_border(ps)
+        let margin = resolve_margin(ps, avail_w)
+        let h_chrome = pad.left + pad.right + border.left + border.right
+        let cw = clamp_content_width(ps, std.f64.max(0.0, avail_w - margin.left - margin.right - h_chrome), avail_w, pad, border)
+        .Some(cw + h_chrome)
+    } else {
+        .None
+    }
+    let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
+    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, tag_id, txt, avail_w, avail_h, href, forced_w, .None)
+    if !is_block {
+        b.kind = BoxKind.InlineBlock
+    }
+    b
+}
+
+// The inline atom of an atomic inline ::before / ::after box `pb` (build_empty_pseudo_box or
+// build_text_pseudo_box): on the baseline of its last line, like an inline-block element, or
+// on its bottom margin edge when it has no line or clips its overflow.
+priv fn push_pseudo_box_atom(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut atoms: Vec<InlineAtom>,
+    move pb: LayoutBox,
+    ps_id: u32,
+    parent_sid: u32,
+    href: str,
+) -> () {
+    let pbm = box_margin(pb, state.edges)
+    let tw = pb.rect.w + pbm.left + pbm.right
+    let th = pb.rect.h + pbm.top + pbm.bottom
+    let ps = state.styled.pool.styles[ps_id.to_u64()]
+    let ov_visible = ps.overflow == Overflow.Visible && ps.overflow_x == Overflow.Visible && ps.overflow_y == Overflow.Visible
+    let base_off = if !ov_visible {
+        th
+    } else if inline_block_last_baseline(pb, state.edges, state.runs, state.extras.view_of(), state.styled.pool.styles.view_of(), 0u32) is .Some(bl) {
+        std.f64.clamp(pbm.top + (bl - pb.rect.y), 0.0, th)
+    } else {
+        th
+    }
+    let fid = fonts.resolve(ps.font_family, ps.font_weight, ps.font_style)
+    let pctx = parent_font_ctx_of(fonts, state.styled.pool.styles[parent_sid.to_u64()])
+    atoms.push(InlineAtom {
+        kind: InlineAtomKind.AtomicBox { box: Box.new(move pb), baseline_offset: base_off }
+        props: extract_inline_props(ps)
+        span_style_id: STYLE_NONE
+        dec_style_id: STYLE_NONE
+        font_id: fid
+        width: tw
+        ascent: base_off
+        descent: th - base_off
+        line_height: th
+        css_line_height: resolve_line_height_for_font(fonts, fid, ps)
+        parent_font_size: pctx.font_size
+        parent_ascent: pctx.ascent
+        parent_descent: pctx.descent
+        parent_x_height: pctx.x_height
+        link_href: href.clone()
+        has_span_chrome: false
+        span_pad_left: 0.0
+        span_pad_right: 0.0
+        span_pad_top: 0.0
+        span_pad_bottom: 0.0
+        rel_dx: 0.0
+        rel_dy: 0.0
+    })
+}
+
 priv fn parse_attr_length_pt(dom: DomTree, node_id: u32, name: str) -> Option<f64> {
     let .Some(raw) = dom.node_get_attr(node_id, name) else {
         return .None
@@ -2688,7 +2801,21 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
             // Use the live counters so counter() text has a real width
             // (an empty counter made items too narrow and wrapped early).
             let txt = eval_pseudo_content_ro(state, ps, ps.content.view_of(), node_id)
-            return measure_text_intrinsic(fonts, txt, ps)
+            // A box of its own (inline-block, block or float): its size, padding, border and
+            // margins count, as for an element
+            if pseudo_text_is_inline_box(ps) || pseudo_text_is_block_box(ps) || ps.float != FloatKind.None {
+                return measure_generated_item(fonts, ps, txt)
+            }
+            let iw = measure_text_intrinsic(fonts, txt, ps)
+            if txt.is_empty() {
+                return iw
+            }
+            // An inline one: its horizontal padding, border and margins around the text
+            let pad = resolve_padding(ps, 0.0)
+            let border = resolve_border(ps)
+            let margin = resolve_margin(ps, 0.0)
+            let around = pad.left + pad.right + border.left + border.right + margin.left + margin.right
+            return IntrinsicWidths { min_w: std.f64.max(0.0, iw.min_w + around), max_w: std.f64.max(0.0, iw.max_w + around) }
         }
     }
     IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
@@ -4519,7 +4646,9 @@ priv enum InlineAtomKind {
     OpenInline { rec: Box<OpenInlineRec> }
     CloseInline { span_id: u32, pad_r: f64, mar_r: f64, pad_l: f64, mar_l: f64, clone_dec: bool, is_rtl: bool }
     AtomicBox { box: Box<LayoutBox>, baseline_offset: f64 }
-    Float { node_id: u32, float_kind: FloatKind, clear_kind: ClearKind, href: str }
+    // A floated child element, or (ps_sid != STYLE_NONE) a floated ::before / ::after of element
+    // node_id with style ps_sid and text ps_text
+    Float { node_id: u32, float_kind: FloatKind, clear_kind: ClearKind, href: str, ps_sid: u32, ps_text: str }
 }
 
 priv struct InlineAtom {
@@ -5670,7 +5799,22 @@ priv fn push_inline_pseudo_atoms(
                 return
             }
             let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
-            if !txt.is_empty() {
+            if ps.float != FloatKind.None && (!txt.is_empty() || pseudo_box_has_visual(ps)) {
+                let ps_fl = state.styled.pool.styles[parent_sid.to_u64()]
+                let fid_fl = fonts.resolve(ps_fl.font_family, ps_fl.font_weight, ps_fl.font_style)
+                push_plain_atom(
+                    mut atoms,
+                    InlineAtomKind.Float { node_id, float_kind: ps.float, clear_kind: ps.clear, href: href.clone(), ps_sid, ps_text: txt },
+                    extract_inline_props(ps_fl),
+                    fid_fl, 0.0, 0.0, 0.0, 0.0, href,
+                )
+                return
+            }
+            if !txt.is_empty() && pseudo_text_is_inline_box(ps) {
+                let pb = build_flow_pseudo_box(mut state, mut fonts, ps_sid, node_id, txt, href, avail_w, avail_h, true, false)
+                push_pseudo_box_atom(mut state, mut fonts, mut atoms, move pb, ps_sid, parent_sid, href)
+                cap_word_start = true
+            } else if !txt.is_empty() {
                 let ps_chrome = inline_has_chrome_w(ps, avail_w)
                 let rec_opt: Option<OpenInlineRec> = if ps_chrome {
                     .Some(push_open_inline_chrome(mut state, fonts, mut atoms, ps_sid, parent_sid, avail_w, href))
@@ -6293,7 +6437,7 @@ priv fn collect_inline_atoms_inner(
         let fid_fl = fonts.resolve(ps_fl.font_family, ps_fl.font_weight, ps_fl.font_style)
         push_plain_atom(
             mut atoms,
-            InlineAtomKind.Float { node_id, float_kind: fl_kind, clear_kind: fl_clear, href: inherited_href.clone() },
+            InlineAtomKind.Float { node_id, float_kind: fl_kind, clear_kind: fl_clear, href: inherited_href.clone(), ps_sid: STYLE_NONE, ps_text: "" },
             extract_inline_props(ps_fl),
             fid_fl, 0.0, 0.0, 0.0, 0.0, inherited_href,
         )
@@ -7727,12 +7871,14 @@ priv fn layout_inline_atoms_with_mut_floats(
             let a_idx = pending_rem ?? (variant + src_pos)
             let a = src_atoms[a_idx]
             if !from_rem {
-                if a.kind is InlineAtomKind.Float { node_id: fl_cid, float_kind: fl_k, clear_kind: fl_cl, href: fl_href } {
+                if a.kind is InlineAtomKind.Float { node_id: fl_cid, float_kind: fl_k, clear_kind: fl_cl, href: fl_href, ps_sid: fl_ps, ps_text: fl_txt } {
                     if src_pos >= placed_float_until {
                         placed_float_until = src_pos + 1u64
-                        let (fl_box, flm, fl_outer_w, fl_outer_h) = build_float_box(
-                            mut state, mut fonts, fl_cid, max_width, child_avail_h, fl_href,
-                        )
+                        let (fl_box, flm, fl_outer_w, fl_outer_h) = if fl_ps != STYLE_NONE {
+                            build_float_pseudo_box(mut state, mut fonts, fl_ps, fl_cid, fl_txt, fl_href, max_width, child_avail_h)
+                        } else {
+                            build_float_box(mut state, mut fonts, fl_cid, max_width, child_avail_h, fl_href)
+                        }
                         let has_line_content = for ci in line_start..placed.len() {
                             match src_atoms[placed[ci]].kind {
                                 InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak => {}
@@ -10571,7 +10717,7 @@ priv fn layout_block_pseudo_elem(
     mut cursor_y: f64,
     mut pending_inline: Vec<InlineAtom>,
     mut children_boxes: Vec<LayoutBox>,
-    active_floats: [FloatExclusion],
+    mut active_floats: Vec<FloatExclusion>,
 ) -> () {
     if queue_abs_pseudo(mut state, ps_sid, node_id, href) {
         return
@@ -10592,8 +10738,38 @@ priv fn layout_block_pseudo_elem(
         return
     }
     let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
+    if ps.float != FloatKind.None && (!txt.is_empty() || has_vis) {
+        // A float: after inline content, on the line it fits (as a float atom, like a floated
+        // child element); otherwise placed at once, so later lines and blocks flow around it.
+        if has_meaningful_inline_atoms(pending_inline.view_of()) {
+            let f_st = state.styled.pool.styles[parent_sid.to_u64()]
+            let fid = fonts.resolve(f_st.font_family, f_st.font_weight, f_st.font_style)
+            push_plain_atom(
+                mut pending_inline,
+                InlineAtomKind.Float { node_id, float_kind: ps.float, clear_kind: ps.clear, href: href.clone(), ps_sid, ps_text: txt },
+                extract_inline_props(f_st),
+                fid, 0.0, 0.0, 0.0, 0.0, href,
+            )
+        } else {
+            let (fl_box, flm, _, _) = build_float_pseudo_box(mut state, mut fonts, ps_sid, node_id, txt, href, flow_w, child_avail_h)
+            let cb_rtl = state.styled.pool.styles[parent_sid.to_u64()].direction == Direction.Rtl
+            place_float_box(
+                mut state, move fl_box, flm, ps.float, ps.clear, content_x, flow_w,
+                -1.0, cb_rtl, cursor_y, mut active_floats, mut children_boxes,
+            )
+        }
+        return
+    }
     if is_inline_level_display(ps_disp) {
-        if !txt.is_empty() {
+        if !txt.is_empty() && pseudo_text_is_inline_box(ps) {
+            let pb = build_flow_pseudo_box(mut state, mut fonts, ps_sid, node_id, txt, href, flow_w, child_avail_h, true, false)
+            push_pseudo_box_atom(mut state, mut fonts, mut pending_inline, move pb, ps_sid, parent_sid, href)
+        } else if !txt.is_empty() && has_chrome {
+            // Its padding, border, background and inline margins, like an inline element
+            let rec = push_open_inline_chrome(mut state, fonts, mut pending_inline, ps_sid, parent_sid, flow_w, href)
+            push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, false)
+            push_close_inline_chrome(mut pending_inline, rec)
+        } else if !txt.is_empty() {
             push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, has_chrome)
         } else if has_vis {
             let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, false)
@@ -10607,15 +10783,23 @@ priv fn layout_block_pseudo_elem(
                 extract_inline_props(ps2), fid, tw, th, 0.0, th, href,
             )
         }
+    } else if !txt.is_empty() && pseudo_text_is_block_box(ps) && pseudo_box_has_edges_or_size(ps) {
+        // A block with its own size, padding, border or margins: a box holding the text
+        flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats.view_of(), mut children_boxes)
+        let pb = build_flow_pseudo_box(mut state, mut fonts, ps_sid, node_id, txt, href, flow_w, child_avail_h, false, true)
+        let pbm = box_margin(pb, state.edges)
+        shift_box_tree(mut state, mut pb, content_x + pbm.left - pb.rect.x, cursor_y + pbm.top - pb.rect.y)
+        cursor_y = cursor_y + pbm.top + pb.rect.h + pbm.bottom
+        children_boxes.push(move pb)
     } else if !txt.is_empty() {
-        flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
+        flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats.view_of(), mut children_boxes)
         let p_atoms: Vec<InlineAtom> = []
         push_block_text_atoms(mut p_atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, false)
         let (plines, ph) = layout_inline_atoms_with_floats(mut state, mut fonts, move p_atoms, content_x, cursor_y, flow_w, ps_sid, active_floats)
         for lb in move plines { children_boxes.push(move lb) }
         cursor_y = cursor_y + ph
     } else if has_vis {
-        flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
+        flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats.view_of(), mut children_boxes)
         let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, true)
         let pbm = box_margin(pb, state.edges)
         shift_box_tree(mut state, mut pb, content_x + pbm.left - pb.rect.x, cursor_y + pbm.top - pb.rect.y)
@@ -10653,6 +10837,25 @@ priv fn build_float_box(
         cfw + h_chrome
     }
     let fl_box = layout_element(mut state, mut fonts, cid, flow_w, child_avail_h, href, .Some(fl_w))
+    let flm = box_margin(fl_box, state.edges)
+    let fl_outer_w = fl_box.rect.w + flm.left + flm.right
+    let fl_outer_h = fl_box.rect.h + flm.top + flm.bottom
+    (move fl_box, flm, fl_outer_w, fl_outer_h)
+}
+
+// build_float_box for a floated ::before / ::after with style ps_id: a shrink-to-fit block box
+// holding its text (or an empty one with its size, padding and border).
+priv fn build_float_pseudo_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    ps_id: u32,
+    node_id: u32,
+    txt: str,
+    href: str,
+    flow_w: f64,
+    child_avail_h: f64,
+) -> (LayoutBox, EdgeValues, f64, f64) {
+    let fl_box = build_flow_pseudo_box(mut state, mut fonts, ps_id, node_id, txt, href, flow_w, child_avail_h, true, true)
     let flm = box_margin(fl_box, state.edges)
     let fl_outer_w = fl_box.rect.w + flm.left + flm.right
     let fl_outer_h = fl_box.rect.h + flm.top + flm.bottom
@@ -11656,7 +11859,7 @@ priv fn layout_block_push_pseudo_by_id(
     mut cursor_y: f64,
     mut pending_inline: Vec<InlineAtom>,
     mut children_boxes: Vec<LayoutBox>,
-    active_floats: [FloatExclusion],
+    mut active_floats: Vec<FloatExclusion>,
 ) -> () {
     let ps_sid_opt = if is_before {
         if state.active_footnote_marker_node == node_id && state.active_footnote_marker_sid != STYLE_NONE {
@@ -11682,7 +11885,7 @@ priv fn layout_block_push_pseudo_by_id(
         layout_block_pseudo_elem(
             mut state, mut fonts, ps_sid, node_id, parent_sid, href,
             content_x, flow_w, child_avail_h, mut cursor_y, mut pending_inline, mut children_boxes,
-            active_floats,
+            mut active_floats,
         )
     }
 }
@@ -12636,7 +12839,7 @@ priv fn push_block_frame_or_leaf(
     if setup.has_before {
         layout_block_push_pseudo_by_id(
             mut state, mut fonts, node_id, true, href, setup.content_x, setup.flow_w, setup.child_avail_h,
-            mut cursor_y, mut pending_inline, mut children_boxes, active_floats.view_of(),
+            mut cursor_y, mut pending_inline, mut children_boxes, mut active_floats,
         )
     }
 
@@ -13238,7 +13441,7 @@ priv fn layout_block_handle_oof_or_float(
             let fid = fonts.resolve(f_st.font_family, f_st.font_weight, f_st.font_style)
             push_plain_atom(
                 mut frame.pending_inline,
-                InlineAtomKind.Float { node_id: cid, float_kind: cs_float, clear_kind: cs_clear, href: href.clone() },
+                InlineAtomKind.Float { node_id: cid, float_kind: cs_float, clear_kind: cs_clear, href: href.clone(), ps_sid: STYLE_NONE, ps_text: "" },
                 extract_inline_props(f_st),
                 fid, 0.0, 0.0, 0.0, 0.0, href,
             )
@@ -13860,7 +14063,7 @@ priv fn layout_block_push_into(
         if frame.setup.has_after {
             layout_block_push_pseudo_by_id(
                 mut state, mut fonts, frame.node_id, false, frame.href, frame.setup.content_x, frame.setup.flow_w, frame.setup.child_avail_h,
-                mut frame.cursor_y, mut frame.pending_inline, mut frame.children_boxes, frame.active_floats.view_of(),
+                mut frame.cursor_y, mut frame.pending_inline, mut frame.children_boxes, mut frame.active_floats,
             )
         }
 
