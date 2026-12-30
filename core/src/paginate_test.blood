@@ -2450,6 +2450,34 @@ test "gh52 80-row table inside display table wrapper splits across 2 pages with 
     assert pt_page_contains_text(out3.pages[1], "Nested-60")
 }
 
+test "a framed line beside a float paints its background and border once" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    .f{width:100px;border:1px solid #000;outline:2px solid #00f;background:#ffc;box-shadow:0 4px rgba(255,0,0,.5)}</style>
+    <div class="f">FRAMED</div><span style="float:right">FLOAT</span>
+    """, RenderOptions.default())
+    let backgrounds: u32 = 0u32
+    let borders: u32 = 0u32
+    let outlines: u32 = 0u32
+    let shadows: u32 = 0u32
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(255, 255, 204) { backgrounds += 1u32 }
+                if color.r == 255u8 && color.g == 0u8 { shadows += 1u32 }
+            }
+            DrawCommand.StrokeRect { color, .. } => {
+                if color == Color.rgb(0, 0, 0) { borders += 1u32 }
+                if color == Color.rgb(0, 0, 255) { outlines += 1u32 }
+            }
+            _ => ()
+        }
+    }
+    assert backgrounds == 1u32 && borders == 1u32
+    assert outlines == 1u32 && shadows == 1u32
+    assert pt_page_count_matching_runs(out.pages[0], "FRAMED") == 1u32
+}
+
 test "gh41 absolute child of earlier td paints after later tr background and text" {
     let html = """
     <table style="width: 100%; margin-top: 40px">
@@ -2643,6 +2671,37 @@ test "a split flow root keeps its last child's bottom margin" {
     assert pt_approx(next.y - end.y, 32.0, 0.1)
 }
 
+test "a cover rounded up to whole pages hides a fixed footer on its last page" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    footer{position:fixed;left:0;bottom:0}
+    .cover{position:relative;z-index:1;display:grid;background:#ccf;height:calc-size(auto,round(up,size - .5px,300px))}
+    .text{position:relative;overflow:clip;align-self:start}.text div{height:340px}</style>
+    <footer>FOOTER</footer><div class="cover"><div class="text"><div>COVER</div></div></div><p>BODY</p>
+    """, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    for i in 0..2u64 {
+        let footer_at: Option<u64> = .None
+        let cover_at: Option<u64> = .None
+        let cover_bottom = 0.0
+        for ci in 0..out.pages[i].commands.len() {
+            match out.pages[i].commands[ci] {
+                DrawCommand.DrawText { run } => if run.text.contains("FOOTER") { footer_at = .Some(ci) }
+                DrawCommand.FillRect { rect, color, .. } => if color == Color.rgb(204, 204, 255) {
+                    cover_at = .Some(ci)
+                    cover_bottom = rect.y + rect.h
+                }
+                _ => ()
+            }
+        }
+        let .Some(footer) = footer_at else { assert false; return }
+        let .Some(cover) = cover_at else { assert false; return }
+        assert cover > footer
+        assert pt_approx(cover_bottom, 225.0, 0.8)
+    }
+    assert pt_page_contains_text(out.pages[2], "BODY") && pt_page_contains_text(out.pages[2], "FOOTER")
+}
+
 test "a nested clipped grid cannot capture a sibling on reused pages" {
     let out = pt_run_paginate("""
     <style>
@@ -2668,6 +2727,33 @@ test "a nested clipped grid cannot capture a sibling on reused pages" {
     }
     assert left && clipped
     assert pt_page_contains_text(out.pages[1], "Right")
+}
+
+test "a framed table under a repeated header is framed down to the page end" {
+    let rows = ""
+    for i in 1..10u32 { rows = "${rows}<tr><td>ROW${i}</td></tr>" }
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    table{border-spacing:0;width:100%}td{padding:0;height:30px}th{padding:0;height:40px}
+    .framed{border:1px solid #000;-webkit-box-decoration-break:clone;box-decoration-break:clone}</style>
+    <table><thead><tr><th>HEAD</th></tr></thead><tbody><tr><td><table class="framed">${rows}</table></td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Seven rows fit below the header; the frame closes at the bottom margin, as in Chrome.
+    assert pt_page_contains_text(out.pages[0], "ROW7") && pt_page_contains_text(out.pages[1], "ROW8")
+    let bottoms = [210.0f64, 91.5]
+    for i in 0..2u64 {
+        assert pt_page_count_matching_runs(out.pages[i], "HEAD") == 1u32
+        let frames: u32 = 0u32
+        for cmd in out.pages[i].commands {
+            if cmd is DrawCommand.StrokeRect { rect, width, .. } {
+                frames += 1u32
+                assert pt_approx(rect.y - width * 0.5, 45.0, 0.8)
+                assert pt_approx(rect.y + rect.h + width * 0.5, bottoms[i], 0.8)
+            }
+        }
+        assert frames == 1u32
+    }
 }
 
 test "a repeated heading follows the first two lines of an oversized row onto a fresh page" {
@@ -3522,6 +3608,22 @@ test "gh82 paginate @top-left font shorthand matches @top-right longhands" {
     assert left.font_id == right.font_id
     assert pt_approx(left.font_size, 8.0, 0.01)
     assert pt_approx(right.font_size, 8.0, 0.01)
+}
+
+test "an inline-block with a large negative margin keeps its text on the baseline" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}span{display:inline-block}</style>
+    <div>A<span style="margin-top:40px;margin-bottom:-50px">B</span></div><div>C</div>
+    <div><span style="margin-top:-30px">D</span></div><div>E</div>
+    """, RenderOptions.default())
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "A") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[0], "B") else { assert false; return }
+    let .Some(c) = pt_page_find_text_run(out.pages[0], "C") else { assert false; return }
+    let .Some(d) = pt_page_find_text_run(out.pages[0], "D") else { assert false; return }
+    let .Some(e) = pt_page_find_text_run(out.pages[0], "E") else { assert false; return }
+    assert pt_approx(a.y, b.y, 0.01)
+    // 40px above the first line, then lines of 20px, as in Chrome.
+    assert pt_approx(c.y - a.y, 15.0, 0.1) && pt_approx(d.y - c.y, 15.0, 0.1) && pt_approx(e.y - d.y, 15.0, 0.1)
 }
 
 test "gh79 print scale lays out content at 1/scale and scales inside unscaled page margins" {

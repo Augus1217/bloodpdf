@@ -381,6 +381,86 @@ class BloodPdfPythonTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 engine.render_detailed(html, scale=True)  # type: ignore[arg-type]
 
+    def test_failed_render_does_not_leak_attachments_or_templates_across_calls(self) -> None:
+        html = "<p>Clean tenant</p>"
+        with bloodpdf.Engine() as engine:
+            baseline = engine.render(html)
+
+            # 1. Lone surrogate in second attachment must not leak first attachment onto shared handle
+            with self.assertRaises(UnicodeEncodeError):
+                engine.render(
+                    html,
+                    attachments=[
+                        bloodpdf.PdfAttachment(name="secret.txt", data=b"TOP-SECRET"),
+                        bloodpdf.PdfAttachment(name="bad\ud800.txt", data=b"x"),
+                    ],
+                )
+            after_att = engine.render(html)
+            self.assertEqual(after_att, baseline)
+            self.assertNotIn(b"/EmbeddedFiles", after_att)
+            self.assertNotIn(b"secret.txt", after_att)
+
+            # 2. Lone surrogate in lang / creation_date must not leak header/footer templates
+            with self.assertRaises(UnicodeEncodeError):
+                engine.render(
+                    html,
+                    header_template='<div style="font-size:9pt">LEAKED-HEADER</div>',
+                    footer_template='<div style="font-size:9pt">LEAKED-FOOTER</div>',
+                    lang="en\ud800",
+                )
+            self.assertEqual(engine.render(html), baseline)
+
+            with self.assertRaises(UnicodeEncodeError):
+                engine.render(
+                    html,
+                    header_template='<div style="font-size:9pt">LEAKED-HEADER-2</div>',
+                    creation_date="2026\ud800",
+                )
+            self.assertEqual(engine.render(html), baseline)
+
+            # 3. Persistent attachment is preserved while a mid-loop per-call registration failure is cleaned up
+            engine.register_attachment("persistent.txt", b"KEEP-ME")
+            with_persistent = engine.render(html)
+            self.assertIn(b"persistent.txt", with_persistent)
+
+            orig_reg = engine._register_attachment_on_handle
+            calls = {"n": 0}
+
+            def fail_on_second(handle: int, att: tuple[bytes, bytes, bytes, int, bytes]) -> int:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise bloodpdf.BloodPdfError("simulated mid-loop failure", code=-99)
+                return orig_reg(handle, att)
+
+            with mock.patch.object(engine, "_register_attachment_on_handle", side_effect=fail_on_second):
+                with self.assertRaises(bloodpdf.BloodPdfError):
+                    engine.render(
+                        html,
+                        attachments=[
+                            bloodpdf.PdfAttachment(name="ephemeral.txt", data=b"NO-LEAK"),
+                            bloodpdf.PdfAttachment(name="second.txt", data=b"FAIL"),
+                        ],
+                    )
+            after_mid_fail = engine.render(html)
+            self.assertEqual(after_mid_fail, with_persistent)
+            self.assertIn(b"persistent.txt", after_mid_fail)
+            self.assertNotIn(b"ephemeral.txt", after_mid_fail)
+
+            # 4. Failure after set_page_templates still resets one-shot templates before next call
+            engine.clear_attachments()
+            orig_doc_opts = engine._funcs["bloodpdf_set_document_options"]
+            try:
+                engine._funcs["bloodpdf_set_document_options"] = lambda *args: -7
+                with self.assertRaises(bloodpdf.BloodPdfError):
+                    engine.render(
+                        html,
+                        header_template='<div style="font-size:9pt">SHOULD-NOT-LEAK</div>',
+                        lang="en-US",
+                    )
+            finally:
+                engine._funcs["bloodpdf_set_document_options"] = orig_doc_opts
+            self.assertEqual(engine.render(html), baseline)
+
 
 if __name__ == "__main__":
     unittest.main()
