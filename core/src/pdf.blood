@@ -4435,6 +4435,55 @@ priv fn write_xref_and_trailer_at(
     out.push_str("\n%%EOF\n")
 }
 
+priv fn is_safe_pdf_link_uri(url: str) -> bool {
+    let scheme = std.bytes.Bytes.new()
+    let started = false
+    let first_slash = false
+    let has_colon = false
+    for i in 0..url.len() {
+        let ch = url.byte(i)
+        // Per WHATWG URL parsing, ignore leading whitespace/controls and strip ASCII tab/CR/LF inside the scheme.
+        if !started && ch <= 32u8 {
+            continue
+        }
+        if ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            continue
+        }
+        if !started {
+            started = true
+            if ch == 47u8 || ch == 92u8 { // '/', '\\' -> reject network-path/UNC prefixes (//, \\, /\, \/)
+                first_slash = true
+                continue
+            }
+            if ch == 63u8 || ch == 35u8 { // '?', '#' -> relative reference
+                return true
+            }
+        } else if first_slash {
+            return ch != 47u8 && ch != 92u8
+        }
+        if ch == 58u8 { // ':'
+            has_colon = true
+            break
+        }
+        if ch == 47u8 || ch == 63u8 || ch == 35u8 { // '/', '?', '#' -> relative reference
+            return true
+        }
+        if ch >= 65u8 && ch <= 90u8 {
+            scheme.push_byte(ch + 32u8)
+        } else {
+            scheme.push_byte(ch)
+        }
+    }
+    if !started {
+        return false
+    }
+    if first_slash || !has_colon {
+        return true
+    }
+    let s = std.text.from_utf8_lossy(scheme.view_of())
+    s == "http" || s == "https" || s == "mailto" || s == "tel" || s == "ftp"
+}
+
 priv fn emit_page_links(
     mut w: PdfWriter,
     tags: TagTree,
@@ -4447,6 +4496,9 @@ priv fn emit_page_links(
     let annot_ids: Vec<u32> = Vec.with_capacity<u32>(links.len())
     for l_idx in 0..links.len() {
         let link = links[l_idx]
+        if link.target is LinkTarget.Uri { url } && !is_safe_pdf_link_uri(url) {
+            continue
+        }
         let x1 = link.rect.x
         let y1 = page_height - link.rect.y - link.rect.h
         let x2 = link.rect.x + link.rect.w
