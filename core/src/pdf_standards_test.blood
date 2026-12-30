@@ -441,3 +441,59 @@ test "build_cmyk_icc_profile produces valid ICC v2.1 CMYK profile and PDF/A atta
     assert engine_test_bytes_contains_ascii(pdf.view_of(), "/Decode [1 0 1 0 1 0 1 0]")
     assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/ColorSpace /DeviceCMYK")
 }
+
+test "ARIA roles, AccName 1.2 precedence (aria-labelledby > aria-label > alt > title), HeadingLevel, and presentation conflict match Blink" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNwaGA48B8ABcUCgFiWOssAAAAASUVORK5CYII="
+    let html = """
+    <!doctype html><html lang="en"><head><title>ARIA Blink Precedence</title></head><body>
+    <span id="l1" style="display:none">Primary</span>
+    <span id="l2" aria-hidden="true">Label</span>
+    <div role="heading" aria-level="1">Main ARIA Title</div>
+    <div role="heading">Default Level Two</div>
+    <div role="unknown-role note">Fallback Token Role</div>
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" aria-labelledby="l1 l2" aria-label="Secondary" alt="NativeAlt" title="Tooltip">
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" role="presentation" aria-label="ConflictBeatsPresentation" alt="">
+    <div role="table">
+      <div role="rowgroup">
+        <div role="row"><div role="columnheader">Col</div><div role="rowheader">Row</div></div>
+        <div role="row"><div role="cell" aria-colspan="2">SpanCell</div></div>
+      </div>
+    </div>
+    <table role="presentation"><tr><td>LayoutCell</td></tr></table>
+    <a href="https://example.com" role="presentation" aria-label="Download Invoice">PDF</a>
+    <math><mi>x</mi></math>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfUa1
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+
+    // Blink HeadingLevel: aria-level="1" -> H1, role="heading" without aria-level -> H2
+    assert engine_test_bytes_contains_ascii(pdf, "/S /H1 ")
+    assert engine_test_bytes_contains_ascii(pdf, "/S /H2 ")
+    // Token-list fallback: role="unknown-role note" -> Note
+    assert engine_test_bytes_contains_ascii(pdf, "/S /Note ")
+    // AccName 1.2: aria-labelledby ("Primary Label" from display:none + aria-hidden) beats aria-label & alt & title
+    assert engine_test_bytes_contains_ascii(pdf, "/Alt (Primary Label)")
+    assert !engine_test_bytes_contains_ascii(pdf, "/Alt (Secondary)")
+    // Presentation conflict resolution: aria-label on role="presentation" img overrides presentation
+    assert engine_test_bytes_contains_ascii(pdf, "/Alt (ConflictBeatsPresentation)")
+    // ARIA table roles, implicit scopes & aria-colspan
+    assert engine_test_count_ascii(pdf, "/S /Table ") == 1u64
+    assert engine_test_bytes_contains_ascii(pdf, "/Scope /Column")
+    assert engine_test_bytes_contains_ascii(pdf, "/Scope /Row")
+    assert engine_test_bytes_contains_ascii(pdf, "/ColSpan 2")
+    // Presentation table strips owned TR/TD (only 2 TR from ARIA table, 0 from layout table)
+    assert engine_test_count_ascii(pdf, "/S /TR ") == 2u64
+    // Focusable <a href role="presentation" aria-label="..."> ignores presentation -> Link + /Alt
+    assert engine_test_bytes_contains_ascii(pdf, "/S /Link ")
+    assert engine_test_bytes_contains_ascii(pdf, "/Alt (Download Invoice)")
+    // Native <math> -> Formula
+    assert engine_test_bytes_contains_ascii(pdf, "/S /Formula ")
+    // Zero accessibility warnings (valid lang, title, H1->H2, all figures have alt!)
+    for w in res.warnings {
+        assert !w.contains("missing document") && !w.contains("heading hierarchy") && !w.contains("missing alt text")
+    }
+}
