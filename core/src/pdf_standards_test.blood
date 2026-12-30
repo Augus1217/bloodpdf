@@ -172,3 +172,251 @@ test "PDF/UA-1 auto-enables tagging, defaults title and lang, and emits pdfuaid:
         assert engine_test_bytes_contains_ascii(pdf, needle)
     }
 }
+
+test "forbid_std14 forces embedded TTF fallback for monospace, serif, SVG Courier and MathML" {
+    let ttf = font_test_build_synthetic_ttf()
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput { family: "TestSans", weight: 400u16, style: FontStyle.Normal, data: ttf.clone() })?
+    } catch { PdfError { .. } => 0u32 }
+    assert fid == 14u32
+
+    // Without forbid_std14, explicit monospace / Courier resolves to Standard-14 Courier (8)
+    assert reg.resolve(["monospace"], 400u16, FontStyle.Normal) == 8u32
+    assert reg.resolve(["Courier"], 400u16, FontStyle.Normal) == 8u32
+
+    // With forbid_std14, every unresolved family falls back to registered embedded TTF (>= 14)
+    reg.set_forbid_std14(true)
+    assert reg.resolve(["monospace"], 400u16, FontStyle.Normal) == 14u32
+    assert reg.resolve(["Courier"], 700u16, FontStyle.Normal) == 14u32
+    assert reg.resolve(["Georgia", "serif"], 400u16, FontStyle.Italic) == 14u32
+    assert reg.resolve(["Times-Roman"], 400u16, FontStyle.Normal) == 14u32
+    assert reg.resolve(["Symbol"], 400u16, FontStyle.Normal) == 14u32
+
+    // End-to-end PDF/A-2b render with 1 registered TTF never emits unembedded /Subtype /Type1
+    let html = """
+    <!doctype html><html lang="en"><head><title>Single Font</title></head><body>
+    <p>A <code>B</code> <span style="font-family: Georgia, serif">C</span></p>
+    <svg width="40" height="20"><text x="2" y="12" font-family="Courier" font-size="10">D</text></svg>
+    <math><mfrac><mi>A</mi><mi>B</mi></mfrac></math>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfA2b
+    opts.fonts = [FontInput { family: "TestSans", weight: 400u16, style: FontStyle.Normal, data: move ttf }]
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "/FontFile2 ")
+    assert !engine_test_bytes_contains_ascii(pdf, "/Subtype /Type1")
+    for w in res.warnings {
+        assert !w.starts_with("pdf_standard requires embedded TrueType fonts")
+    }
+}
+
+test "Factur-X / ZUGFeRD / XRechnung detection and PDF/A-3 XMP extension schema" {
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:factur-x.eu:1p0:minimum</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "MINIMUM"
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:factur-x.eu:1p0:basicwl</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "BASIC WL"
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:cen.eu:en16931:2017#compliant#urn:factur-x.eu:1p0:basic</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "BASIC"
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:cen.eu:en16931:2017</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "EN 16931"
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:ferd:CrossIndustryDocument:invoice:1p0:comfort</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "EN 16931"
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "EXTENDED"
+    assert detect_facturx_conformance_level(std.bytes.of_str(
+        "<GuidelineSpecifiedDocumentContextParameter><ID>urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0</ID></GuidelineSpecifiedDocumentContextParameter>"
+    ).view_of()) == "XRECHNUNG"
+    assert detect_facturx_conformance_level(std.bytes.of_str("<CrossIndustryInvoice/>").view_of()) == "EN 16931"
+
+    let fx_xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">
+      <ram:GuidelineSpecifiedDocumentContextParameter>
+        <ram:ID>urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended</ram:ID>
+      </ram:GuidelineSpecifiedDocumentContextParameter>
+    </rsm:CrossIndustryInvoice>
+    """
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfA3b
+    opts.attachments = [PdfAttachment {
+        name: "factur-x.xml"
+        mime_type: "text/xml"
+        description: "Factur-X Invoice"
+        relationship: AfRelationship.Alternative
+        bytes: std.bytes.of_str(fx_xml)
+    }]
+    let res = render_html_to_pdf("<html lang='en'><head><title>Inv</title></head><body><p>OK</p></body></html>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    for needle in [
+        "xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\"",
+        "xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\"",
+        "xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\"",
+        "<pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>",
+        "<pdfaSchema:prefix>fx</pdfaSchema:prefix>",
+        "<pdfaProperty:name>DocumentFileName</pdfaProperty:name>",
+        "<pdfaProperty:name>DocumentType</pdfaProperty:name>",
+        "<pdfaProperty:name>Version</pdfaProperty:name>",
+        "<pdfaProperty:name>ConformanceLevel</pdfaProperty:name>",
+        "<fx:DocumentType>INVOICE</fx:DocumentType>",
+        "<fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>",
+        "<fx:Version>1.0</fx:Version>",
+        "<fx:ConformanceLevel>EXTENDED</fx:ConformanceLevel>",
+    ] {
+        assert engine_test_bytes_contains_ascii(pdf, needle)
+    }
+
+    // Non-invoice attachment does NOT emit Factur-X schema
+    let opts2 = RenderOptions.default()
+    opts2.compress = false
+    opts2.pdf_standard = PdfStandard.PdfA3b
+    opts2.attachments = [PdfAttachment {
+        name: "readme.txt"
+        mime_type: "text/plain"
+        description: "Readme"
+        relationship: AfRelationship.Supplement
+        bytes: std.bytes.of_str("plain text")
+    }]
+    let res2 = render_html_to_pdf("<p>Plain</p>", opts2)
+    assert !engine_test_bytes_contains_ascii(res2.pdf_bytes.view_of(), "pdfaExtension:schemas")
+}
+
+test "PDF/UA-1 normalizes skipped and non-H1-starting heading levels without mutating plain tagged PDFs" {
+    let html_skip = "<html lang='en'><head><title>H</title></head><body><h1>One</h1><h3>Skipped</h3><h1>Again</h1><h4>Also Skipped</h4></body></html>"
+    let html_h3 = "<html lang='en'><head><title>H</title></head><body><h3>Starts Three</h3><h5>Five</h5></body></html>"
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfUa1
+
+    let r1 = render_html_to_pdf(html_skip, opts)
+    let p1 = r1.pdf_bytes.view_of()
+    assert engine_test_count_ascii(p1, "/S /H1 ") == 2u64
+    assert engine_test_count_ascii(p1, "/S /H2 ") == 2u64
+    assert engine_test_count_ascii(p1, "/S /H3 ") == 0u64
+    assert engine_test_count_ascii(p1, "/S /H4 ") == 0u64
+
+    let r2 = render_html_to_pdf(html_h3, opts)
+    let p2 = r2.pdf_bytes.view_of()
+    assert engine_test_count_ascii(p2, "/S /H1 ") == 1u64
+    assert engine_test_count_ascii(p2, "/S /H2 ") == 1u64
+    assert engine_test_count_ascii(p2, "/S /H3 ") == 0u64
+    assert engine_test_count_ascii(p2, "/S /H5 ") == 0u64
+
+    // Plain --tagged without PDF/UA or PDF/A-2a/3a keeps original heading tags
+    let plain = RenderOptions.default()
+    plain.compress = false
+    plain.tagged = true
+    let rp = render_html_to_pdf(html_h3, plain)
+    assert engine_test_count_ascii(rp.pdf_bytes.view_of(), "/S /H3 ") == 1u64
+}
+
+test "PDF/UA-1 marks ClipText (7 Tr) runs, decorative images, table scope=both, and synced keywords" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNwaGA48B8ABcUCgFiWOssAAAAASUVORK5CYII="
+    let html = """
+    <!doctype html><html lang="en"><head>
+    <title>UA1 Polish</title>
+    <meta name="keywords" content="PDF/UA, ZUGFeRD &amp; Factur-X">
+    <style>.clip { background: linear-gradient(90deg, red, blue); background-clip: text; color: transparent; }</style>
+    </head><body>
+    <div class="clip">CLIPPED</div>
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" alt="">
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" role="presentation" alt="ignored">
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" aria-hidden="true">
+    <img src="data:image/png;base64,$png_b64" width="16" height="16">
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" alt="Meaningful">
+    <table><tr><th scope="both">All</th><th scope="row" rowspan="2">Row</th><th colspan="2">Cols</th></tr>
+    <tr><td>A</td><td>B</td><td>C</td></tr></table>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfUa1
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+
+    // ClipText 7 Tr is wrapped inside marked content (BDC)
+    assert engine_test_bytes_contains_ascii(pdf, "BT\n7 Tr\n/Span << /MCID ")
+    // Only the 2 non-decorative images become /S /Figure (one with /Alt (Image), one with /Alt (Meaningful))
+    assert engine_test_count_ascii(pdf, "/S /Figure ") == 2u64
+    assert engine_test_bytes_contains_ascii(pdf, "/Alt (Image)")
+    assert engine_test_bytes_contains_ascii(pdf, "/Alt (Meaningful)")
+    // Table attributes: /Scope /Both, /Scope /Row, /Scope /Column (default for bare TH), /RowSpan 2, /ColSpan 2
+    assert engine_test_bytes_contains_ascii(pdf, "/Scope /Both")
+    assert engine_test_bytes_contains_ascii(pdf, "/Scope /Row")
+    assert engine_test_bytes_contains_ascii(pdf, "/Scope /Column")
+    assert engine_test_bytes_contains_ascii(pdf, "/RowSpan 2")
+    assert engine_test_bytes_contains_ascii(pdf, "/ColSpan 2")
+    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.4.0
+    assert engine_test_bytes_contains_ascii(pdf, "/Keywords (PDF/UA, ZUGFeRD & Factur-X)")
+    assert engine_test_bytes_contains_ascii(pdf, "<pdf:Keywords>PDF/UA, ZUGFeRD &amp; Factur-X</pdf:Keywords>")
+    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.4.0)")
+    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.4.0</xmp:CreatorTool>")
+}
+
+test "build_cmyk_icc_profile produces valid ICC v2.1 CMYK profile and PDF/A attaches it to DeviceCMYK images" {
+    let icc = build_cmyk_icc_profile()
+    assert icc.len() >= 5000u64
+    assert (icc.len() & 3u64) == 0u64
+    let sz = (icc[0].to_u64() << 24u64) | (icc[1].to_u64() << 16u64) | (icc[2].to_u64() << 8u64) | icc[3].to_u64()
+    assert sz == icc.len()
+    // Version 2.1.0, class 'prtr', colorSpace 'CMYK', PCS 'XYZ ', sig 'acsp'
+    assert icc[8] == 2u8 && icc[9] == 0x10u8
+    assert icc[12] == 112u8 && icc[13] == 114u8 && icc[14] == 116u8 && icc[15] == 114u8
+    assert icc[16] == 67u8 && icc[17] == 77u8 && icc[18] == 89u8 && icc[19] == 75u8
+    assert icc[20] == 88u8 && icc[21] == 89u8 && icc[22] == 90u8 && icc[23] == 32u8
+    assert icc[36] == 97u8 && icc[37] == 99u8 && icc[38] == 115u8 && icc[39] == 112u8
+
+    let img = DecodedImage {
+        id: 1u32
+        width: 2u32
+        height: 2u32
+        format: ImageFormat.Jpeg
+        color_space: ImageColorSpace.DeviceCMYK
+        bits_per_component: 8u8
+        data: [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+        alpha: []
+        invert_cmyk: true
+    }
+    let page = CompressedPage {
+        width: 200.0
+        height: 200.0
+        has_preencoded: false
+        stream_bytes: []
+        stream_compressed: false
+        partial_zlib: PartialZlibState.none()
+        gs_alphas: []
+        fallback_commands: [DrawCommand.DrawImage { image_id: 1u32, rect: Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0 } }]
+        links: []
+    }
+    let cfg = PdfStandardConfig.default()
+    cfg.standard = PdfStandard.PdfA3b
+    let pdf = try {
+        write_pdf_with_tags(
+            TagTree { nodes: [], lang: "" },
+            move cfg,
+            DocumentMeta.default(),
+            [move page],
+            [],
+            [move img],
+            [],
+            false,
+        )?
+    } catch { PdfError { .. } => [] }
+    assert !pdf.is_empty()
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ColorSpace [/ICCBased ")
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/N 4")
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/Decode [1 0 1 0 1 0 1 0]")
+    assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/ColorSpace /DeviceCMYK")
+}

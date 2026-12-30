@@ -2819,6 +2819,7 @@ priv struct RegisteredTtf {
     has_emoji: bool = false
     color: bool = false
     forbid_notdef: bool = false
+    require_unicode: bool = false
     id: u32
     family_lower: str
     family_orig: str
@@ -2855,6 +2856,7 @@ pub struct FontRegistry {
     priv ttfs: Vec<RegisteredTtf>
     priv color_faces: Vec<ColorFace> = []
     priv missing_cps: Vec<u32>
+    priv forbid_std14: bool = false
 }
 
 pub fn is_default_ignorable_cp(cp: u32) -> bool {
@@ -3048,6 +3050,7 @@ pub fn FontRegistry.register_ttf(mut reg: FontRegistry, input: FontInput) -> u32
 }
 
 pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
+    reg.forbid_std14 = false
     for i in 0u64..14u64 {
         reg.std14_used[i] = false
     }
@@ -3064,6 +3067,7 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
     }
     for i in 0..reg.ttfs.len() {
         reg.ttfs[i].forbid_notdef = false
+        reg.ttfs[i].require_unicode = false
         if reg.ttfs[i].used || reg.ttfs[i].new_to_orig.len() > 1 {
             let m = Map.new<u32, u32>()
             m.insert(0u32, 0u32)
@@ -3234,6 +3238,7 @@ priv fn font_resolve_std14(family_lower: str, weight: u16, style: FontStyle) -> 
 
 pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, style: FontStyle) -> u32 {
     let tv = reg.ttfs.view_of()
+    let no_std14 = reg.forbid_std14 && !tv.is_empty()
 
     // 1. Check requested families in priority order against registered TTFs (zero-alloc)
     for i in 0..families.len() {
@@ -3252,7 +3257,10 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, 
                     return id
                 }
             }
-            return font_resolve_std14(font_clean_family_name(raw), weight, style)
+            if !no_std14 {
+                return font_resolve_std14(font_clean_family_name(raw), weight, style)
+            }
+            continue
         }
         // Exact family match against registered TTFs
         if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, 0u32) is .Some(id) {
@@ -3269,7 +3277,9 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, 
                     return id
                 }
             }
-            return font_resolve_std14(fam, weight, style)
+            if !no_std14 {
+                return font_resolve_std14(fam, weight, style)
+            }
         }
     }
 
@@ -5481,9 +5491,15 @@ priv fn font_assign_subset_orig_gid_w(mut entry: RegisteredTtf, orig_gid: u16, c
         }
     }
 
-    if new_gid != 0 && cp != 0 && cp != 0xE000u32 && !entry.mapped_gids[new_gid.to_u64()] {
-        entry.mapped_gids[new_gid.to_u64()] = true
-        entry.to_unicode.push(GlyphUnicodeEntry { gid: new_gid, codepoint: cp })
+    if new_gid != 0 && !entry.mapped_gids[new_gid.to_u64()] {
+        let valid_cp = cp != 0u32 && cp != 0xE000u32 && cp != 0xFEFFu32 && cp != 0xFFFEu32 && cp != 0xFFFFu32 && cp != COMPOSITE_ONLY_CP
+        if valid_cp {
+            entry.mapped_gids[new_gid.to_u64()] = true
+            entry.to_unicode.push(GlyphUnicodeEntry { gid: new_gid, codepoint: cp })
+        } else if entry.require_unicode {
+            entry.mapped_gids[new_gid.to_u64()] = true
+            entry.to_unicode.push(GlyphUnicodeEntry { gid: new_gid, codepoint: 0x200Bu32 })
+        }
     }
     entry.used = true
     new_gid
@@ -5998,6 +6014,16 @@ pub fn FontRegistry.set_forbid_notdef(mut reg: FontRegistry, enabled: bool) -> (
     for i in 0..reg.ttfs.len() {
         reg.ttfs[i].forbid_notdef = enabled
     }
+}
+
+pub fn FontRegistry.set_require_unicode(mut reg: FontRegistry, enabled: bool) -> () {
+    for i in 0..reg.ttfs.len() {
+        reg.ttfs[i].require_unicode = enabled
+    }
+}
+
+pub fn FontRegistry.set_forbid_std14(mut reg: FontRegistry, enabled: bool) -> () {
+    reg.forbid_std14 = enabled
 }
 
 pub fn FontRegistry.has_used_std14(reg: FontRegistry) -> bool {

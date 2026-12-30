@@ -541,19 +541,28 @@ priv fn pdf_add_image_stream_object(
     pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, data, false))
 }
 
-priv fn emit_image_xobject(mut w: PdfWriter, img: DecodedImage, compress: bool) -> u32 {
+priv fn push_image_color_space(mut b: std.bytes.Bytes, cs: ImageColorSpace, cmyk_icc_id: u32) -> () {
+    if cs == ImageColorSpace.DeviceCMYK && cmyk_icc_id != 0u32 {
+        b.push_str("[/ICCBased ")
+        b.push_u64(cmyk_icc_id.to_u64())
+        b.push_str(" 0 R]")
+    } else {
+        b.push_str(color_space_name(cs))
+    }
+}
+
+priv fn emit_image_xobject(mut w: PdfWriter, img: DecodedImage, compress: bool, cmyk_icc_id: u32) -> u32 {
     let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
-    let cs = color_space_name(img.color_space)
 
     match img.format {
         ImageFormat.Jpeg => {
-            let b = std.bytes.Bytes.with_capacity(img.data.len() + 224)
+            let b = std.bytes.Bytes.with_capacity(img.data.len() + 240)
             b.push_str("<< /Type /XObject /Subtype /Image /Width ")
             b.push_u64(img.width.to_u64())
             b.push_str(" /Height ")
             b.push_u64(img.height.to_u64())
             b.push_str(" /ColorSpace ")
-            b.push_str(cs)
+            push_image_color_space(mut b, img.color_space, cmyk_icc_id)
             b.push_str(" /BitsPerComponent ")
             b.push_u64(bpc)
             if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
@@ -596,7 +605,7 @@ priv fn emit_image_xobject(mut w: PdfWriter, img: DecodedImage, compress: bool) 
                 }
                 db.push_str(">]")
             } else {
-                db.push_str(cs)
+                push_image_color_space(mut db, img.color_space, cmyk_icc_id)
             }
             db.push_str(" /BitsPerComponent ")
             db.push_u64(bpc)
@@ -3067,9 +3076,14 @@ priv fn emit_draw_commands_range(
                 if !runs.is_empty() {
                     end_text_if_open(mut st, mut s)
                     s.push_str("BT\n7 Tr\n")
+                    let marked = tr.tagged && !tr.in_figure
                     for ri in 0..runs.len() {
                         let run = runs[ri]
                         if run.text.is_empty() && run.gids.is_empty() { continue }
+                        if marked {
+                            let owner = if run.color.is_transparent() { run.tag_id } else { 0u32 }
+                            begin_mark(mut tr, mut s, owner)
+                        }
                         s.push_str("/F")
                         s.push_u64(run.font_id.to_u64())
                         s.push_byte(32u8)
@@ -3119,6 +3133,7 @@ priv fn emit_draw_commands_range(
                             if run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
                         }
                         if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+                        if marked { s.push_str("EMC\n") }
                     }
                     s.push_str("0 Tr\nET\n")
                 }
@@ -3878,8 +3893,12 @@ priv fn build_info_dict_bytes(meta: DocumentMeta, pdf_date: str) -> Vec<u8> {
         info_b.push_str(" /Subject ")
         push_pdf_text_string(mut info_b, meta.subject)
     }
-    let creator = if !meta.creator.is_empty() { meta.creator } else { "bloodpdf 1.0.0" }
-    let producer = if !meta.producer.is_empty() { meta.producer } else { "bloodpdf 1.0.0 (Pure Blood)" }
+    if !meta.keywords.is_empty() {
+        info_b.push_str(" /Keywords ")
+        push_pdf_text_string(mut info_b, meta.keywords)
+    }
+    let creator = if !meta.creator.is_empty() { meta.creator } else { BLOODPDF_CREATOR }
+    let producer = if !meta.producer.is_empty() { meta.producer } else { BLOODPDF_PRODUCER }
     info_b.push_str(" /Creator ")
     push_pdf_text_string(mut info_b, creator)
     info_b.push_str(" /Producer ")
@@ -4503,10 +4522,21 @@ priv fn sw_emit_fonts_and_images(
     fb.push_str(" >>")
     pdf_set_object(mut sw.w, sw.font_dict_id, std.bytes.Bytes.into_vec(move fb))
 
+    let cmyk_icc_id: u32 = 0u32
+    if sw.std_cfg.standard.is_pdfa() {
+        for i in 0..images.len() {
+            if images[i].color_space == ImageColorSpace.DeviceCMYK {
+                cmyk_icc_id = emit_cmyk_icc_profile(mut sw.w, sw.compress)
+                sw_flush_objs(mut sw)
+                break
+            }
+        }
+    }
+
     let img_res_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     let img_obj_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     for i in 0..images.len() {
-        let obj_id = emit_image_xobject(mut sw.w, images[i], sw.compress)
+        let obj_id = emit_image_xobject(mut sw.w, images[i], sw.compress, cmyk_icc_id)
         img_res_ids.push(images[i].id)
         img_obj_ids.push(obj_id)
         sw_flush_objs(mut sw)
@@ -4557,7 +4587,8 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     let (iso_date, pdf_date) = normalize_pdf_dates(sw.std_cfg.creation_date)
 
     let metadata_id: u32 = if has_standard {
-        emit_xmp_metadata_stream(mut sw.w, eff_meta, sw.std_cfg.standard, iso_date)
+        let att_slice = if has_attachments { sw.std_cfg.attachments.view_of() } else { [] }
+        emit_xmp_metadata_stream(mut sw.w, eff_meta, sw.std_cfg.standard, iso_date, att_slice)
     } else {
         0u32
     }

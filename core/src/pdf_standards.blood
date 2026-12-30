@@ -310,6 +310,162 @@ priv fn icc_align4(n: u64) -> u64 {
     (n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
 }
 
+priv fn icc_make_lut8_tag(in_ch: u8, out_ch: u8, clut: [u8]) -> Vec<u8> {
+    let total = 48u64 + in_ch.to_u64() * 256u64 + clut.len() + out_ch.to_u64() * 256u64
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_str("mft1")
+    b.push_u32_be(0u32)
+    b.push_byte(in_ch)
+    b.push_byte(out_ch)
+    b.push_byte(2u8) // 2 grid points per input channel
+    b.push_byte(0u8)
+    // 3x3 identity matrix in s15Fixed16Number
+    b.push_u32_be(0x0001_0000u32); b.push_u32_be(0u32); b.push_u32_be(0u32)
+    b.push_u32_be(0u32); b.push_u32_be(0x0001_0000u32); b.push_u32_be(0u32)
+    b.push_u32_be(0u32); b.push_u32_be(0u32); b.push_u32_be(0x0001_0000u32)
+    // Input identity tables (256 bytes per input channel)
+    for _ in 0u64..in_ch.to_u64() {
+        for v in 0u64..256u64 {
+            b.push_byte(v.to_u8())
+        }
+    }
+    // CLUT
+    b.push_bytes(clut)
+    // Output identity tables (256 bytes per output channel)
+    for _ in 0u64..out_ch.to_u64() {
+        for v in 0u64..256u64 {
+            b.push_byte(v.to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn icc_xyz_to_lut8(v: f64) -> u8 {
+    let scaled = std.f64.clamp(std.f64.round(v * 128.0), 0.0, 255.0)
+    scaled.to_u8()
+}
+
+// Minimal valid ICC v2.1 CMYK Output ('prtr') profile for PDF/A DeviceCMYK images (ISO 19005-2/3 §6.2.4.3)
+pub fn build_cmyk_icc_profile() -> Vec<u8> {
+    let desc_data = icc_make_desc_tag("Generic CMYK Profile")
+    let cprt_data = icc_make_text_tag("Public Domain")
+    // D50 media white point
+    let wtpt_data = icc_make_xyz_tag(0x0000F6D6u32, 0x00010000u32, 0x0000D32Du32)
+
+    // A2B0: 4-in (CMYK) -> 3-out (D50 XYZ), 2^4 = 16 CLUT points * 3 = 48 bytes
+    let a2b_clut: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    for ci in 0u64..2u64 {
+        for mi in 0u64..2u64 {
+            for yi in 0u64..2u64 {
+                for ki in 0u64..2u64 {
+                    let r = ((1u64 - ci) * (1u64 - ki)).to_f64()
+                    let g = ((1u64 - mi) * (1u64 - ki)).to_f64()
+                    let b = ((1u64 - yi) * (1u64 - ki)).to_f64()
+                    let x = 0.4360747 * r + 0.3850649 * g + 0.1430804 * b
+                    let y = 0.2225045 * r + 0.7168786 * g + 0.0606169 * b
+                    let z = 0.0139322 * r + 0.0971045 * g + 0.7141733 * b
+                    a2b_clut.push(icc_xyz_to_lut8(x))
+                    a2b_clut.push(icc_xyz_to_lut8(y))
+                    a2b_clut.push(icc_xyz_to_lut8(z))
+                }
+            }
+        }
+    }
+    let a2b0_data = icc_make_lut8_tag(4u8, 3u8, a2b_clut.view_of())
+
+    // B2A0: 3-in (XYZ) -> 4-out (CMYK), 2^3 = 8 CLUT points * 4 = 32 bytes
+    let b2a_clut: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for xi in 0u64..2u64 {
+        for yi in 0u64..2u64 {
+            for zi in 0u64..2u64 {
+                if xi == 0u64 && yi == 0u64 && zi == 0u64 {
+                    b2a_clut.push(0u8); b2a_clut.push(0u8); b2a_clut.push(0u8); b2a_clut.push(255u8)
+                } else {
+                    b2a_clut.push(if xi == 0u64 { 255u8 } else { 0u8 })
+                    b2a_clut.push(if yi == 0u64 { 255u8 } else { 0u8 })
+                    b2a_clut.push(if zi == 0u64 { 255u8 } else { 0u8 })
+                    b2a_clut.push(0u8)
+                }
+            }
+        }
+    }
+    let b2a0_data = icc_make_lut8_tag(3u8, 4u8, b2a_clut.view_of())
+
+    // gamt: 3-in (XYZ) -> 1-out (gamut), 2^3 = 8 bytes (0 = in gamut)
+    let gamt_clut: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let gamt_data = icc_make_lut8_tag(3u8, 1u8, gamt_clut)
+
+    // Header (128) + Tag table (4 + 6*12 = 76) = 204
+    let off_desc = 204u64
+    let off_cprt = off_desc + icc_align4(desc_data.len())
+    let off_wtpt = off_cprt + icc_align4(cprt_data.len())
+    let off_a2b0 = off_wtpt + icc_align4(wtpt_data.len())
+    let off_b2a0 = off_a2b0 + icc_align4(a2b0_data.len())
+    let off_gamt = off_b2a0 + icc_align4(b2a0_data.len())
+    let total_size = off_gamt + icc_align4(gamt_data.len())
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_u32_be(total_size.to_u32())
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x0210_0000u32) // version 2.1.0
+    out.push_str("prtr")            // output device class
+    out.push_str("CMYK")            // 4-component CMYK color space
+    out.push_str("XYZ ")            // PCS
+    out.push_u16_be(2020u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_str("acsp")
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x0000F6D6u32)
+    out.push_u32_be(0x00010000u32)
+    out.push_u32_be(0x0000D32Du32)
+    out.push_u32_be(0u32)
+    for _ in 0u64..44u64 {
+        out.push_byte(0u8)
+    }
+
+    out.push_u32_be(6u32)
+    let tags_sig: [u32; 6] = [
+        icc_tag_u32(100u8, 101u8, 115u8, 99u8), // 'desc'
+        icc_tag_u32(99u8, 112u8, 114u8, 116u8), // 'cprt'
+        icc_tag_u32(119u8, 116u8, 112u8, 116u8), // 'wtpt'
+        icc_tag_u32(65u8, 50u8, 66u8, 48u8),    // 'A2B0'
+        icc_tag_u32(66u8, 50u8, 65u8, 48u8),    // 'B2A0'
+        icc_tag_u32(103u8, 97u8, 109u8, 116u8), // 'gamt'
+    ]
+    let tags_off: [u64; 6] = [off_desc, off_cprt, off_wtpt, off_a2b0, off_b2a0, off_gamt]
+    let tags_len: [u64; 6] = [
+        desc_data.len(), cprt_data.len(), wtpt_data.len(),
+        a2b0_data.len(), b2a0_data.len(), gamt_data.len(),
+    ]
+    for i in 0u64..6u64 {
+        out.push_u32_be(tags_sig[i])
+        out.push_u32_be(tags_off[i].to_u32())
+        out.push_u32_be(tags_len[i].to_u32())
+    }
+
+    let payloads: [Vec<u8>; 6] = [
+        move desc_data, move cprt_data, move wtpt_data,
+        move a2b0_data, move b2a0_data, move gamt_data,
+    ]
+    for i in 0u64..6u64 {
+        out.push_bytes(payloads[i].view_of())
+        while (out.len() & 3u64) != 0u64 {
+            out.push_byte(0u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 pub fn build_srgb_icc_profile() -> Vec<u8> {
     let desc_data = icc_make_desc_tag("sRGB IEC61966-2.1")
     let cprt_data = icc_make_text_tag("Public Domain")
@@ -438,15 +594,165 @@ priv fn push_xml_escaped(mut b: std.bytes.Bytes, s: str) -> () {
     }
 }
 
-pub fn build_xmp_metadata_packet(
+// ============================================================================
+// Factur-X 1.0 / ZUGFeRD 2.x / XRechnung Detection & XMP Extension Schema
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn bytes_find_ascii_icase(hay: [u8], needle: str, start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || start + nlen > hay.len() {
+        return .None
+    }
+    let limit = hay.len() - nlen
+    let i = start
+    while i <= limit {
+        let matched = for j in 0u64..nlen {
+            if ascii_lower_byte(hay[i + j]) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bytes_contains_ascii_icase(hay: [u8], needle: str) -> bool {
+    bytes_find_ascii_icase(hay, needle, 0u64).is_some()
+}
+
+priv fn attachment_basename_lower(name: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 { // '/' or '\\'
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() - start)
+    for i in start..name.len() {
+        out.push_byte(ascii_lower_byte(name.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+pub fn detect_facturx_conformance_level(xml: [u8]) -> str {
+    let region_start: u64 = 0u64
+    let region_end: u64 = xml.len()
+    if bytes_find_ascii_icase(xml, "GuidelineSpecifiedDocumentContextParameter", 0u64) is .Some(gs) {
+        region_start = gs
+        if bytes_find_ascii_icase(xml, "/GuidelineSpecifiedDocumentContextParameter", gs + 42u64) is .Some(ge) {
+            region_end = ge
+        }
+    }
+    let scope = xml[region_start..region_end]
+    // Order matters: XRechnung / BASIC / EXTENDED URNs also contain "en16931", and "basicwl" contains "basic".
+    if bytes_contains_ascii_icase(scope, "xrechnung") {
+        "XRECHNUNG"
+    } else if bytes_contains_ascii_icase(scope, ":minimum") {
+        "MINIMUM"
+    } else if bytes_contains_ascii_icase(scope, ":basicwl") {
+        "BASIC WL"
+    } else if bytes_contains_ascii_icase(scope, ":basic") {
+        "BASIC"
+    } else if bytes_contains_ascii_icase(scope, ":extended") {
+        "EXTENDED"
+    } else if bytes_contains_ascii_icase(scope, "en16931") || bytes_contains_ascii_icase(scope, ":comfort") {
+        "EN 16931"
+    } else {
+        "EN 16931"
+    }
+}
+
+pub fn detect_facturx_attachment(attachments: [PdfAttachment]) -> Option<(str, str)> {
+    for i in 0..attachments.len() {
+        let att = attachments[i]
+        let base = attachment_basename_lower(att.name)
+        let is_fx_name = base == "factur-x.xml" || base == "zugferd-invoice.xml" || base == "xrechnung.xml"
+        let is_cii_xml = bytes_contains_ascii_icase(att.bytes.view_of(), "CrossIndustryInvoice")
+        if is_fx_name || is_cii_xml {
+            let fname = if att.name.is_empty() { "factur-x.xml" } else { att.name.clone() }
+            let level = detect_facturx_conformance_level(att.bytes.view_of())
+            return .Some((fname, level))
+        }
+    }
+    .None
+}
+
+priv fn push_facturx_xmp_extension(mut b: std.bytes.Bytes, doc_filename: str, conformance_level: str) -> () {
+    b.push_str("  <rdf:Description rdf:about=\"\"\n")
+    b.push_str("   xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\"\n")
+    b.push_str("   xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\"\n")
+    b.push_str("   xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">\n")
+    b.push_str("   <pdfaExtension:schemas>\n")
+    b.push_str("    <rdf:Bag>\n")
+    b.push_str("     <rdf:li rdf:parseType=\"Resource\">\n")
+    b.push_str("      <pdfaSchema:schema>Factur-X PDFA Extension Schema</pdfaSchema:schema>\n")
+    b.push_str("      <pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>\n")
+    b.push_str("      <pdfaSchema:prefix>fx</pdfaSchema:prefix>\n")
+    b.push_str("      <pdfaSchema:property>\n")
+    b.push_str("       <rdf:Seq>\n")
+    b.push_str("        <rdf:li rdf:parseType=\"Resource\">\n")
+    b.push_str("         <pdfaProperty:name>DocumentFileName</pdfaProperty:name>\n")
+    b.push_str("         <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n")
+    b.push_str("         <pdfaProperty:category>external</pdfaProperty:category>\n")
+    b.push_str("         <pdfaProperty:description>The name of the embedded XML document</pdfaProperty:description>\n")
+    b.push_str("        </rdf:li>\n")
+    b.push_str("        <rdf:li rdf:parseType=\"Resource\">\n")
+    b.push_str("         <pdfaProperty:name>DocumentType</pdfaProperty:name>\n")
+    b.push_str("         <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n")
+    b.push_str("         <pdfaProperty:category>external</pdfaProperty:category>\n")
+    b.push_str("         <pdfaProperty:description>The type of the hybrid document in capital letters, e.g. INVOICE or ORDER</pdfaProperty:description>\n")
+    b.push_str("        </rdf:li>\n")
+    b.push_str("        <rdf:li rdf:parseType=\"Resource\">\n")
+    b.push_str("         <pdfaProperty:name>Version</pdfaProperty:name>\n")
+    b.push_str("         <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n")
+    b.push_str("         <pdfaProperty:category>external</pdfaProperty:category>\n")
+    b.push_str("         <pdfaProperty:description>The actual version of the standard applying to the embedded XML document</pdfaProperty:description>\n")
+    b.push_str("        </rdf:li>\n")
+    b.push_str("        <rdf:li rdf:parseType=\"Resource\">\n")
+    b.push_str("         <pdfaProperty:name>ConformanceLevel</pdfaProperty:name>\n")
+    b.push_str("         <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n")
+    b.push_str("         <pdfaProperty:category>external</pdfaProperty:category>\n")
+    b.push_str("         <pdfaProperty:description>The conformance level of the embedded XML document</pdfaProperty:description>\n")
+    b.push_str("        </rdf:li>\n")
+    b.push_str("       </rdf:Seq>\n")
+    b.push_str("      </pdfaSchema:property>\n")
+    b.push_str("     </rdf:li>\n")
+    b.push_str("    </rdf:Bag>\n")
+    b.push_str("   </pdfaExtension:schemas>\n")
+    b.push_str("  </rdf:Description>\n")
+    b.push_str("  <rdf:Description rdf:about=\"\"\n")
+    b.push_str("   xmlns:fx=\"urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#\">\n")
+    b.push_str("   <fx:DocumentType>INVOICE</fx:DocumentType>\n")
+    b.push_str("   <fx:DocumentFileName>")
+    push_xml_escaped(mut b, doc_filename)
+    b.push_str("</fx:DocumentFileName>\n")
+    b.push_str("   <fx:Version>1.0</fx:Version>\n")
+    b.push_str("   <fx:ConformanceLevel>")
+    push_xml_escaped(mut b, conformance_level)
+    b.push_str("</fx:ConformanceLevel>\n")
+    b.push_str("  </rdf:Description>\n")
+}
+
+pub fn build_xmp_metadata_packet_with_attachments(
     meta: DocumentMeta,
     standard: PdfStandard,
     iso_date: str,
+    attachments: [PdfAttachment],
 ) -> Vec<u8> {
-    let creator = if !meta.creator.is_empty() { meta.creator } else { "bloodpdf 1.0.0" }
-    let producer = if !meta.producer.is_empty() { meta.producer } else { "bloodpdf 1.0.0 (Pure Blood)" }
+    let creator = if !meta.creator.is_empty() { meta.creator } else { BLOODPDF_CREATOR }
+    let producer = if !meta.producer.is_empty() { meta.producer } else { BLOODPDF_PRODUCER }
 
-    let b = std.bytes.Bytes.with_capacity(1536u64)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
     // xpacket header with UTF-8 BOM (EF BB BF)
     b.push_str("<?xpacket begin=\"")
     b.push_byte(0xEFu8)
@@ -482,6 +788,11 @@ pub fn build_xmp_metadata_packet(
         push_xml_escaped(mut b, meta.subject)
         b.push_str("</rdf:li></rdf:Alt></dc:description>\n")
     }
+    if !meta.keywords.is_empty() {
+        b.push_str("   <pdf:Keywords>")
+        push_xml_escaped(mut b, meta.keywords)
+        b.push_str("</pdf:Keywords>\n")
+    }
 
     b.push_str("   <pdf:Producer>")
     push_xml_escaped(mut b, producer)
@@ -512,14 +823,30 @@ pub fn build_xmp_metadata_packet(
     }
 
     b.push_str("  </rdf:Description>\n")
+
+    if standard.is_pdfa3() {
+        if detect_facturx_attachment(attachments) is .Some((fx_name, fx_level)) {
+            push_facturx_xmp_extension(mut b, fx_name, fx_level)
+        }
+    }
+
     b.push_str(" </rdf:RDF>\n")
     b.push_str("</x:xmpmeta>\n")
     b.push_str("<?xpacket end=\"w\"?>")
     std.bytes.Bytes.into_vec(move b)
 }
 
+pub fn build_xmp_metadata_packet(
+    meta: DocumentMeta,
+    standard: PdfStandard,
+    iso_date: str,
+) -> Vec<u8> {
+    let empty: Vec<PdfAttachment> = []
+    build_xmp_metadata_packet_with_attachments(meta, standard, iso_date, empty.view_of())
+}
+
 // ============================================================================
-// PDF/A OutputIntent, XMP Stream & Embedded File Attachments (/AF)
+// PDF/A OutputIntent, CMYK ICC, XMP Stream & Embedded File Attachments (/AF)
 // ============================================================================
 
 priv fn emit_srgb_output_intent_icc(mut w: PdfWriter, compress: bool) -> u32 {
@@ -528,13 +855,20 @@ priv fn emit_srgb_output_intent_icc(mut w: PdfWriter, compress: bool) -> u32 {
     pdf_add_stream_object(mut w, dict.view_of(), icc_bytes.view_of(), compress)
 }
 
+priv fn emit_cmyk_icc_profile(mut w: PdfWriter, compress: bool) -> u32 {
+    let icc_bytes = build_cmyk_icc_profile()
+    let dict = std.bytes.of_str("/N 4")
+    pdf_add_stream_object(mut w, dict.view_of(), icc_bytes.view_of(), compress)
+}
+
 priv fn emit_xmp_metadata_stream(
     mut w: PdfWriter,
     meta: DocumentMeta,
     standard: PdfStandard,
     iso_date: str,
+    attachments: [PdfAttachment],
 ) -> u32 {
-    let xmp_bytes = build_xmp_metadata_packet(meta, standard, iso_date)
+    let xmp_bytes = build_xmp_metadata_packet_with_attachments(meta, standard, iso_date, attachments)
     let dict = std.bytes.of_str("/Type /Metadata /Subtype /XML")
     // ISO 19005-2 §6.6.2.2: XMP metadata stream SHALL NOT be compressed
     pdf_add_stream_object(mut w, dict.view_of(), xmp_bytes.view_of(), false)
