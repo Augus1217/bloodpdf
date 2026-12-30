@@ -1454,6 +1454,9 @@ priv fn counters_get(state: LayoutState, name: str) -> i32 {
 }
 
 priv fn counters_get_all(state: LayoutState, name: str) -> Vec<i32> {
+    if running_page_counter(state, name) is .Some(v) {
+        return [v]
+    }
     let out: Vec<i32> = []
     for i in 0..state.counters.len() {
         if state.counters[i].name == name {
@@ -1788,10 +1791,10 @@ priv fn eval_target_counter_stack_at(
         let (nid, phase) = work[top_idx]
         work.truncate(top_idx)
         if phase == 1u8 {
+            if scope_depth > 0u32 { scope_depth -= 1u32 }
             while !stack.is_empty() && stack[stack.len() - 1u64].0 > scope_depth {
                 let _ = try { stack.pop()? } catch { std.NotFound { .. } => break }
             }
-            if scope_depth > 0u32 { scope_depth -= 1u32 }
             continue
         }
         let nu = nid.to_u64()
@@ -5737,6 +5740,29 @@ priv fn find_footnote_marker_target(state: LayoutState, node_id: u32) -> u32 {
     if first_blk != DOM_NONE { first_blk } else { node_id }
 }
 
+priv fn running_max_line_w(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
+    if depth >= 32u32 { return 0.0 }
+    if b.kind == BoxKind.TextLine {
+        let cr = box_content_rect(b, edge_pool, extras)
+        return cr.w
+    }
+    let best = 0.0
+    if b.children.is_empty() && b.run_len > 0u16 {
+        let rs = b.run_start.to_u64()
+        let rl = b.run_len.to_u64()
+        let total_w = 0.0
+        for ri in 0..rl {
+            total_w = total_w + runs.run_width(rs + ri)
+        }
+        best = total_w
+    }
+    for i in 0..b.children.len() {
+        let cw = running_max_line_w(b.children[i], edge_pool, runs, extras, depth + 1u32)
+        if cw > best { best = cw }
+    }
+    best
+}
+
 priv fn footnote_max_line_w(b: LayoutBox, edge_pool: EdgePool, extras: [LayoutExtra], depth: u32) -> f64 {
     if depth >= 32u32 { return 0.0 }
     if b.kind == BoxKind.TextLine {
@@ -5947,6 +5973,13 @@ priv fn layout_running_box(
 ) -> LayoutBox {
     let body_st = state.styled.pool.styles[sid.to_u64()].clone()
     let auto_width = body_st.width.is_auto()
+    let shrink_running = auto_width
+        && body_st.display != Display.Flex
+        && body_st.display != Display.InlineFlex
+        && body_st.display != Display.Grid
+        && body_st.display != Display.InlineGrid
+        && body_st.display != Display.Table
+        && body_st.display != Display.InlineTable
     body_st.running_name = ""
     if body_st.display == Display.Inline {
         body_st.display = Display.Block
@@ -5964,8 +5997,8 @@ priv fn layout_running_box(
         shift_box_tree(mut state, mut rbox, -rbox.rect.x, -rbox.rect.y)
     }
     // Shrink auto-width running block to its natural line width so margin-box alignment works cleanly
-    if auto_width {
-        let max_lw = footnote_max_line_w(rbox, state.edges, state.extras.view_of(), 0u32)
+    if shrink_running {
+        let max_lw = running_max_line_w(rbox, state.edges, state.runs, state.extras.view_of(), 0u32)
         if max_lw > 0.0 {
             let re = state.edges.edges[rbox.edges_id.to_u64()]
             let tight_w = max_lw + re.padding.left + re.padding.right + re.border.left + re.border.right
@@ -7569,7 +7602,8 @@ priv fn layout_inline_atoms_with_mut_floats(
 
             // TXT-06: trigger overflow rewinding even when the overflowing atom itself is `nowrap`,
             // as long as a prior break opportunity exists on the line (`last_break_pos > line_start`)!
-            let overflows = cur_w + item_w + clone_end_w > line_limit + 0.01
+            let can_break_overflow = atom_allows_wrap || last_break_pos > line_start
+            let overflows = can_break_overflow && (cur_w + item_w + clone_end_w > line_limit + 0.01)
             if overflows && item_w > 0.0 {
                 placed.push(a_idx)
                 let kerning = placed_space_kerning(fonts, src_atoms.view_of(), placed[line_start..placed.len()])
@@ -7577,7 +7611,6 @@ priv fn layout_inline_atoms_with_mut_floats(
                 overflows = cur_w + item_w + kerning + clone_end_w > line_limit + 0.01
             }
             let should_check_overflow = overflows
-                && (atom_allows_wrap || last_break_pos > line_start)
 
             if should_check_overflow {
                 if atom_allows_wrap && cur_len > line_start
@@ -7837,7 +7870,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                             push_str_cps(mut p_cps, text)
                         }
                         InlineAtomKind.Tab { .. } => { p_cps.push(9u32) }
-                        InlineAtomKind.AtomicBox { .. } => { p_cps.push(0xFFFCu32) }
+                        InlineAtomKind.AtomicBox { .. } | InlineAtomKind.Leader { .. } => { p_cps.push(0xFFFCu32) }
                         _ => ()
                     }
                 }
@@ -9162,6 +9195,8 @@ priv fn emit_bidi_line_atoms(
                         est_w
                         rel_dx: run_rel_dx
                         rel_dy: run_rel_dy
+                        fn_call_id: a.footnote_id
+                        fn_marker_id: a.footnote_marker_id
                     }
                 }
             })
@@ -21376,7 +21411,12 @@ pub fn lazy_table_layout_eof_tail(
             if sib >= min_node_id && state.dom.nodes[sib.to_u64()].kind == NodeKind.Element {
                 let s_sid = state.styled.node_style_id(sib)
                 let s_st = state.styled.pool.styles[s_sid.to_u64()]
-                if s_st.display != Display.None && is_table_section(state.dom.node_tag_is(sib, "tfoot"), s_st.display, Display.TableFooterGroup) {
+                if s_st.display != Display.None && (
+                    state.dom.node_tag_is(sib, "tfoot")
+                    || s_st.display == Display.TableFooterGroup
+                    || state.dom.node_tag_is(sib, "tbody")
+                    || s_st.display == Display.TableRowGroup
+                ) {
                     let tr_ids: Vec<u32> = []
                     let rk = state.dom.first_child(sib)
                     while rk != DOM_NONE {
@@ -22367,6 +22407,8 @@ priv fn layout_document_impl(
             next.images = move state.images
             next.image_cache = move state.image_cache
             next.warnings = move state.warnings
+            next.target_pages = move state.target_pages
+            next.footnote_w_inset = state.footnote_w_inset
             state = move next
             root_box = layout_block_box_inner(
                 mut state, mut fonts, body_id, blink_ceil_px_pt(w / eff_scale), blink_ceil_px_pt(h / eff_scale), "", .None,
@@ -22776,6 +22818,7 @@ pub fn layout_document_with_pages(
         viewport_h,
         sheet,
         options,
+        move target_pages,
     )
 }
 
@@ -22806,6 +22849,9 @@ pub fn layout_document_with_pages_streaming_and_cache(
         move named_dims,
         true,
         options.scale,
+        false,
+        0.0,
+        move target_pages,
     )
 }
 
@@ -22833,6 +22879,7 @@ pub fn layout_document_with_pages_streaming(
         viewport_h,
         sheet,
         options,
+        move target_pages,
     )
 }
 

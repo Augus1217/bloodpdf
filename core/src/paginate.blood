@@ -1243,7 +1243,8 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     // Parallel grid and flex items can reach a page already created by another item.
     let next_idx = p.cur_page + 1u32
     let next_grp = if page_name == p.cur_page_name { p.page_group_index + 1u32 } else { 0u32 }
-    if next_idx.to_u64() == p.pages.len() {
+    let is_new_page = next_idx.to_u64() == p.pages.len()
+    if is_new_page {
         // Page rules select by name, side and first page, so later pages repeat (unless :nth() is used).
         let has_nth_rule = for pr in p.sheet.page_rules {
             if pr.has_nth { break true }
@@ -1266,7 +1267,7 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     p.cursor_y = p.continuation_top
     p.page_is_empty = true
     p.last_break_was_forced = false
-    if p.pages[next_idx.to_u64()].spec.reset_footnote_counter {
+    if is_new_page && p.pages[next_idx.to_u64()].spec.reset_footnote_counter {
         p.running_footnote_num = 0u32
     }
     if !p.deferred_footnotes.is_empty() {
@@ -1389,8 +1390,7 @@ priv fn Paginator.project_footnote_ids(
             }
             let fh = footnote_entry_outer_h(entry, p.edge_pool)
             let next_inner = fn_inner + fh
-            let next_total = v_chrome + next_inner
-            if ch.max_height is .Some(mh) && fn_cnt > 0u64 && next_total > mh + 0.5 {
+            if ch.max_height is .Some(mh) && fn_cnt > 0u64 && next_inner > mh + 0.5 {
                 // Deferred to next page
                 continue
             }
@@ -1434,7 +1434,7 @@ priv fn Paginator.project_slot_footnotes(
     }
 }
 
-priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page_idx: u32) -> () {
+priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page_idx: u32, is_deferred: bool = false) -> () {
     if p.footnotes.is_empty() || ids.is_empty() { return }
     let pg_u = page_idx.to_u64()
     if pg_u >= p.pages.len() { return }
@@ -1445,6 +1445,30 @@ priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page
         let fid = fid_u32.to_u64()
         if fid >= p.footnotes.len() { continue }
         if p.footnotes[fid].is_none() { continue }
+        // Assign footnote counter at the call site (BEFORE max-height deferral) so call & deferred
+        // marker numbers always stay synchronized even when @page { counter-reset: footnote } is active.
+        if !is_deferred {
+            p.running_footnote_num = p.running_footnote_num + 1u32
+            let eff_fn_num = p.running_footnote_num
+            if std.mem.take(mut p.footnotes[fid]) is .Some(entry) {
+                if eff_fn_num != entry.number {
+                    if entry.call_uses_footnote_counter && entry.call_run_idx != 0xFFFF_FFFFu32 {
+                        let s = entry.call_prefix.clone()
+                        s.push(format_counter_value(entry.call_counter_style, eff_fn_num.to_i32()))
+                        s.push(entry.call_suffix)
+                        p.pages[pg_u].footnote_renumbers.push((entry.call_run_idx, move s))
+                    }
+                    if entry.marker_uses_footnote_counter && entry.marker_run_idx != 0xFFFF_FFFFu32 {
+                        let s2 = entry.marker_prefix.clone()
+                        s2.push(format_counter_value(entry.marker_counter_style, eff_fn_num.to_i32()))
+                        s2.push(entry.marker_suffix)
+                        p.pages[pg_u].footnote_renumbers.push((entry.marker_run_idx, move s2))
+                    }
+                    entry.number = eff_fn_num
+                }
+                p.footnotes[fid] = .Some(move entry)
+            }
+        }
         let fh = if p.footnotes[fid] is .Some(e) { footnote_entry_outer_h(e, p.edge_pool) } else { 0.0 }
         let next_inner = p.pages[pg_u].footnote_inner_h + fh
         if ch.max_height is .Some(mh) && !p.pages[pg_u].footnotes.is_empty() && next_inner > mh + 0.5 {
@@ -1453,22 +1477,6 @@ priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page
         }
         if std.mem.take(mut p.footnotes[fid]) is .Some(entry) {
             p.pages[pg_u].footnote_count = p.pages[pg_u].footnote_count + 1u32
-            p.running_footnote_num = p.running_footnote_num + 1u32
-            let eff_fn_num = p.running_footnote_num
-            if eff_fn_num != entry.number {
-                if entry.call_uses_footnote_counter && entry.call_run_idx != 0xFFFF_FFFFu32 {
-                    let s = entry.call_prefix.clone()
-                    s.push(format_counter_value(entry.call_counter_style, eff_fn_num.to_i32()))
-                    s.push(entry.call_suffix)
-                    p.pages[pg_u].footnote_renumbers.push((entry.call_run_idx, move s))
-                }
-                if entry.marker_uses_footnote_counter && entry.marker_run_idx != 0xFFFF_FFFFu32 {
-                    let s2 = entry.marker_prefix.clone()
-                    s2.push(format_counter_value(entry.marker_counter_style, eff_fn_num.to_i32()))
-                    s2.push(entry.marker_suffix)
-                    p.pages[pg_u].footnote_renumbers.push((entry.marker_run_idx, move s2))
-                }
-            }
             p.pages[pg_u].footnote_inner_h = next_inner
             p.pages[pg_u].footnote_h = v_chrome + p.pages[pg_u].footnote_inner_h
             p.pages[pg_u].footnote_displays.push(entry.display)
@@ -1481,7 +1489,7 @@ priv fn Paginator.drain_deferred_footnotes(mut p: Paginator) -> () {
     if p.deferred_footnotes.is_empty() { return }
     let batch = std.mem.take(mut p.deferred_footnotes)
     let page_idx = p.cur_page
-    p.attach_footnote_ids_to_page(batch.view_of(), page_idx)
+    p.attach_footnote_ids_to_page(batch.view_of(), page_idx, true)
 }
 
 priv fn apply_footnote_renumbers(
@@ -1744,7 +1752,7 @@ priv fn collect_box_plain_text(b: LayoutBox, runs: TextRunPool, mut out: str) ->
     collect_box_plain_text_depth(b, runs, mut out, 0u32)
 }
 
-priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) -> () {
+priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, box_y: f64) -> () {
     let sid = b.style_id.to_u64()
     if p.style_pool.styles[sid].string_set.is_empty() {
         return
@@ -1820,7 +1828,7 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
         if op.content.is_empty() {
             val = box_txt.clone()
         }
-        let at_page_start = p.pages[pg_u].boxes.is_empty() && b.rect.y <= p.pages[pg_u].content_y + 1.0
+        let at_page_start = p.pages[pg_u].boxes.is_empty() && box_y <= p.pages[pg_u].content_y + 1.0
         if !str_pairs_contains(p.pages[pg_u].string_first.view_of(), op.name) {
             p.pages[pg_u].string_first.push((op.name.clone(), val.clone()))
         }
@@ -1865,7 +1873,7 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
     if depth >= MAX_PAGINATE_DEPTH {
         return
     }
-    record_box_string_sets(mut p, b, page_index)
+    record_box_string_sets(mut p, b, page_index, b.rect.y)
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
@@ -1929,7 +1937,7 @@ priv fn record_subtree_metadata(mut p: Paginator, b: LayoutBox, page_index: u32)
 }
 
 priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32, y_pos: f64) -> () {
-    record_box_string_sets(mut p, b, page_index)
+    record_box_string_sets(mut p, b, page_index, y_pos)
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
@@ -2102,27 +2110,11 @@ priv fn effective_break_after(b: LayoutBox, style_pool: StylePool, depth: u32) -
 }
 
 priv fn effective_margin_top(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> f64 {
-    let e = edge_pool.edges[b.edges_id.to_u64()]
-    let own_mt = e.margin.top
-    if depth >= 32u32 || b.children.is_empty() || b.run_len > 0u16
-        || e.border.top > 0.0 || e.padding.top > 0.0
-        || is_atomic_kind(b.kind) || is_table_box(b.kind)
-        || b.kind == BoxKind.Grid || b.kind == BoxKind.Flex
-    {
-        return own_mt
-    }
-    for i in 0..b.children.len() {
-        let c = b.children[i]
-        let cs = style_pool.styles[c.style_id.to_u64()]
-        if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.float != FloatKind.None {
-            continue
-        }
-        if c.kind == BoxKind.TextLine || c.kind == BoxKind.Inline {
-            return own_mt
-        }
-        return collapse_margins(own_mt, effective_margin_top(c, style_pool, edge_pool, depth + 1u32))
-    }
-    own_mt
+    // layout_block_box_inner already collapses a block's top margin with its collapsing
+    // first-child chain via top_margin_strut.sum() and stores the exact collapsed value in b's edges.
+    let _ = style_pool
+    let _ = depth
+    edge_pool.edges[b.edges_id.to_u64()].margin.top
 }
 
 priv fn subtree_has_forced_break_depth(b: LayoutBox, style_pool: StylePool, parent_page_name: str, depth: u32) -> bool {
@@ -2772,7 +2764,7 @@ priv fn place_float_parallel(
             } else if gap > 0.0 {
                 p.cursor_y = p.cursor_y + gap
             } else if gap < 0.0 {
-                p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
+                p.cursor_y = if p.cursor_y < 0.0 { p.cursor_y + gap } else { std.f64.max(0.0, p.cursor_y + gap) }
             }
         } else if is_first_at_p0 && p.cur_page == 0u32 && p.page_is_empty && gap > 0.0 && gap <= p.remaining_h() {
             p.cursor_y = p.cursor_y + gap
@@ -3164,7 +3156,7 @@ priv fn step_place_frame(
                     } else if gap > 0.0 {
                         p.cursor_y = p.cursor_y + gap
                     } else if gap < 0.0 {
-                        p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
+                        p.cursor_y = if p.cursor_y < 0.0 { p.cursor_y + gap } else { std.f64.max(0.0, p.cursor_y + gap) }
                     }
                 } else if i == 0u64 && p.cur_page == 0u32 && p.page_is_empty && gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
@@ -9934,16 +9926,23 @@ priv fn push_row_cell_tasks(
     depth: u32,
 ) -> () {
     let done: Vec<bool> = Vec.with_capacity<bool>(cells.len())
+    let allow_pre = true
     for i in 0..cells.len() {
         let c = cells[i]
         let st = style_pool.styles[c.style_id.to_u64()]
         let paint_r = snap_rect_px(c.rect)
         // Other cells keep their own paint group or need their text for the background.
-        let decorated = c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
+        // Once any cell in the row needs the isolated path (e.g. box-shadow), stop pre-painting
+        // later cells so their backgrounds don't paint behind an earlier cell's shadow.
+        let can_decorate = c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
             && (c.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
             && paint_r.w > 0.0 && paint_r.h > 0.0
             && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
             && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
+        if !can_decorate {
+            allow_pre = false
+        }
+        let decorated = allow_pre && can_decorate
         if decorated {
             let collapsed = st.border_collapse == BorderCollapse.Collapse
             let radii = clamp_radii_to_rect(st.border_radius, paint_r)
@@ -11268,7 +11267,7 @@ priv fn paginate_into_builders_impl(
                         } else if gap > 0.0 {
                             p.cursor_y = p.cursor_y + gap
                         } else if gap < 0.0 {
-                            p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
+                            p.cursor_y = if p.cursor_y < 0.0 { p.cursor_y + gap } else { std.f64.max(0.0, p.cursor_y + gap) }
                         }
                     }
                 } else {
@@ -11882,7 +11881,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                 if gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
                 } else if gap < 0.0 {
-                    p.cursor_y = std.f64.max(0.0, p.cursor_y + gap)
+                    p.cursor_y = if p.cursor_y < 0.0 { p.cursor_y + gap } else { std.f64.max(0.0, p.cursor_y + gap) }
                 }
             }
             prev_end_y = child.rect.y + child.rect.h

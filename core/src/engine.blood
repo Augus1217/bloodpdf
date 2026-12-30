@@ -283,16 +283,17 @@ priv fn render_dom_impl(
     let p3_dom_opt: Option<DomTree> = .None
     let p3_styled_opt: Option<StyledTree> = .None
     let p3_fonts_opt: Option<FontRegistry> = .None
+    let p3_sheet_opt: Option<Stylesheet> = .None
     if has_ptc {
         let p1_dom = dom.clone()
         let p1_styled = styled.clone()
         let p1_fonts = fonts.clone()
-        let p1_ext_imgs = ImageCache.new()
+        let p1_warnings: Vec<str> = []
         let p1_layout = layout_document_with_pages_and_cache(
             move p1_dom,
             move p1_styled,
             mut p1_fonts,
-            mut p1_ext_imgs,
+            mut ext_images,
             content_w,
             content_h,
             viewport_w,
@@ -301,7 +302,7 @@ priv fn render_dom_impl(
             options,
         )
         let p1_templates = PageTemplates.prepare(
-            options, meta.title, measure_first_page(sheet, options), mut p1_fonts, mut p1_ext_imgs, mut warnings,
+            options, meta.title, measure_first_page(sheet, options), mut p1_fonts, mut ext_images, mut p1_warnings,
         )
         let p1_paged = paginate_document_compressed(
             move p1_layout.root,
@@ -325,7 +326,9 @@ priv fn render_dom_impl(
         p3_dom_opt = .Some(dom.clone())
         p3_styled_opt = .Some(styled.clone())
         p3_fonts_opt = .Some(fonts.clone())
+        p3_sheet_opt = .Some(sheet.clone())
     }
+    let pre_pass2_warnings_len = warnings.len()
     let layout_out = layout_document_with_pages_and_cache(
         move dom,
         move styled,
@@ -368,14 +371,15 @@ priv fn render_dom_impl(
     )
     // Fixed-point Pass 3 convergence if TOC pagination shifted any anchor's page number between Pass 1 & Pass 2
     if has_ptc && !anchor_maps_equal(target_pages, paged.anchor_pages) {
-        if move p3_dom_opt is .Some(d3) && move p3_styled_opt is .Some(s3) && move p3_fonts_opt is .Some(f3) {
+        if move p3_dom_opt is .Some(d3) && move p3_styled_opt is .Some(s3) && move p3_fonts_opt is .Some(f3) && move p3_sheet_opt is .Some(sh3) {
             fonts = move f3
-            let p3_ext_imgs = ImageCache.new()
+            sheet = move sh3
+            warnings.truncate(pre_pass2_warnings_len)
             layout_out = layout_document_with_pages_and_cache(
                 move d3,
                 move s3,
                 mut fonts,
-                mut p3_ext_imgs,
+                mut ext_images,
                 content_w,
                 content_h,
                 viewport_w,
@@ -384,8 +388,12 @@ priv fn render_dom_impl(
                 options,
                 move paged.anchor_pages,
             )
+            for w in move layout_out.warnings {
+                warnings.push(move w)
+            }
+            prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
             templates = PageTemplates.prepare(
-                options, meta.title, measure_first_page(sheet, options), mut fonts, mut p3_ext_imgs, mut warnings,
+                options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
             )
             paged = paginate_document_compressed(
                 move layout_out.root,
@@ -403,6 +411,7 @@ priv fn render_dom_impl(
                 move layout_out.relayout_ctx,
                 move layout_out.footnotes,
                 move layout_out.running_elements,
+                move layout_out.running_pages,
             )
         }
     }
@@ -526,14 +535,36 @@ priv fn sr_process_batch(
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
         // The direct writer cannot allocate shading resources for deferred
-        // margin boxes. Leave the DOM intact only for those gradients.
+        // margin boxes or handle GCPM multi-pass features (footnotes, running elements, :nth()).
         for rule in sheet.page_rules {
+            if rule.has_nth || rule.footnote_area.is_some() || rule.reset_footnote_counter {
+                r.parser.disable_streaming()
+                return
+            }
             for mb in rule.margin_boxes {
+                for tok in mb.content {
+                    if tok is ContentToken.Element { .. } {
+                        r.parser.disable_streaming()
+                        return
+                    }
+                }
                 for layer in mb.backgrounds {
                     if !layer.gradient.is_empty() {
                         r.parser.disable_streaming()
                         return
                     }
+                }
+            }
+        }
+        // Also check CSS rules for float: footnote / position: running(...) / target-counter(..., page)
+        for rule in sheet.rules {
+            for decl in rule.declarations {
+                let dn = decl.property
+                if (dn == "float" && std.text.eq_ignore_ascii_case(decl.value.trim(), "footnote"))
+                    || (dn == "position" && std.text.ascii_lower_str(decl.value.trim()).starts_with("running("))
+                    || (dn == "content" && (decl.value.contains("target-counter") || decl.value.contains("target-text"))) {
+                    r.parser.disable_streaming()
+                    return
                 }
             }
         }
@@ -555,6 +586,16 @@ priv fn sr_process_batch(
             node_style: std.mem.take(mut css.node_style)
             before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+        }
+        let has_gcpm_styles = styled_has_page_target_counters(styled) || for st in styled.pool.styles {
+            if st.is_footnote || !st.running_name.is_empty() {
+                break true
+            }
+        } else { false }
+        if has_gcpm_styles {
+            r.parser.disable_streaming()
+            fonts.reset_render_state()
+            return
         }
         if r.options.tagged {
             r.tags = TagTree.new()

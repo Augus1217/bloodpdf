@@ -3713,6 +3713,55 @@ pub fn TextRunPool.shift_run(mut pool: TextRunPool, idx: u64, dx: f64, dy: f64) 
     }
 }
 
+priv fn span_table_upsert(mut spans: Vec<(u32, u32, u16)>, run_idx: u32, start: u32, len: u16) {
+    let lo: u64 = 0
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = spans[mid].0
+        if run_idx < k {
+            hi = mid
+        } else if run_idx > k {
+            lo = mid + 1
+        } else {
+            spans[mid] = (run_idx, start, len)
+            return
+        }
+    }
+    // Insert at `lo` preserving ascending `run_idx` order for binary search & truncate
+    let old_len = spans.len()
+    spans.push((run_idx, start, len))
+    let k = old_len
+    while k > lo {
+        spans[k] = spans[k - 1]
+        k -= 1
+    }
+    spans[lo] = (run_idx, start, len)
+}
+
+priv fn span_table_remove(mut spans: Vec<(u32, u32, u16)>, run_idx: u32) {
+    let lo: u64 = 0
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = spans[mid].0
+        if run_idx < k {
+            hi = mid
+        } else if run_idx > k {
+            lo = mid + 1
+        } else {
+            let n = spans.len()
+            let j = mid
+            while j + 1 < n {
+                spans[j] = spans[j + 1]
+                j += 1
+            }
+            spans.truncate(n - 1)
+            return
+        }
+    }
+}
+
 pub fn TextRunPool.replace_run_glyphs_from(mut pool: TextRunPool, dst_idx: u64, src_idx: u64) {
     if dst_idx >= pool.run_count || src_idx >= pool.run_count { return }
     let src = pool.get(src_idx)
@@ -3722,17 +3771,17 @@ pub fn TextRunPool.replace_run_glyphs_from(mut pool: TextRunPool, dst_idx: u64, 
     pool.run_chunks[ci][slot].gid_len = src.gid_len
     pool.run_chunks[ci][slot].kern_start = src.kern_start
     pool.run_chunks[ci][slot].width = src.width
-    if span_table_lookup(pool.text_spans.view_of(), src_idx.to_u32()) is .Some((sts, stl)) {
-        let dst32 = dst_idx.to_u32()
-        let updated = for si in 0..pool.text_spans.len() {
-            if pool.text_spans[si].0 == dst32 {
-                pool.text_spans[si] = (dst32, sts, stl)
-                break true
-            }
-        } else { false }
-        if !updated {
-            pool.text_spans.push((dst32, sts, stl))
-        }
+    let dst32 = dst_idx.to_u32()
+    let src32 = src_idx.to_u32()
+    if span_table_lookup(pool.text_spans.view_of(), src32) is .Some((sts, stl)) {
+        span_table_upsert(mut pool.text_spans, dst32, sts, stl)
+    } else {
+        span_table_remove(mut pool.text_spans, dst32)
+    }
+    if span_table_lookup(pool.mark_y_spans.view_of(), src32) is .Some((mys, myl)) {
+        span_table_upsert(mut pool.mark_y_spans, dst32, mys, myl)
+    } else {
+        span_table_remove(mut pool.mark_y_spans, dst32)
     }
 }
 

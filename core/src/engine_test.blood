@@ -1743,6 +1743,81 @@ test "engine CSS GCPM 3 oracle parity: lower-roman without suffix, named-page fo
     assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(\\(5\\))")
 }
 
+test "engine SWARM regression suite: :nth overflow, deferred footnote reset sync, shrink-to-fit target-counter, nested counter scope, running counters(), large table GCPM" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // 1. :nth(-n - 2147483647) must not overflow/crash; tab around `of` works; quoted `)` in leader() works
+    let r1 = render_html_to_pdf("""
+        <style>
+          @page :nth(-n - 2147483647) { margin: 0; }
+          @page :nth(1	of chap) { @top-right { content: "TAB-OF-OK"; font-size: 8pt; } }
+          .c { page: chap; }
+          .row::after { content: " " leader(") ") " 1"; }
+        </style>
+        <div class="c"><div class="row">L</div></div>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "(TAB-OF-OK)")
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "\\) ")
+
+    // 2. Deferred footnotes + @page { counter-reset: footnote } keeps call & deferred marker numbers synchronized
+    let r2 = render_html_to_pdf("""
+        <style>
+          @page { size: 360pt 180pt; margin: 24pt; counter-reset: footnote; @footnote { max-height: 18pt; } }
+          body { margin: 0; font: 10pt/14pt Helvetica; }
+          .fn { float: footnote; font-size: 8pt; line-height: 12pt; }
+          ::footnote-call { content: "[" counter(footnote) "]"; }
+          ::footnote-marker { content: counter(footnote) ": "; }
+        </style>
+        <p>P1<span class="fn">FN_A</span><span class="fn">FN_B</span><span class="fn">FN_C</span></p>
+    """, opts)
+    assert r2.page_count >= 3u32
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "(1: )")
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "(2: )")
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "(3: )")
+
+    // 3. Print shrink-to-fit reflow preserves target-counter(..., page) + nested target-counter scope pop + counters(page) in running element
+    let r3 = render_html_to_pdf("""
+        <style>
+          @page { size: 220pt 220pt; margin: 24pt; @bottom-center { content: element(ftr); } }
+          body { margin: 0; font: 10pt/14pt Helvetica; counter-reset: sec; }
+          .ftr { position: running(ftr); font-size: 8pt; }
+          .ftr::after { content: "PG=" counters(page, "."); }
+          .wide { white-space: nowrap; }
+          .ref::after { content: "P=" target-counter("#ch2", page) " S=" target-counter("#ch2", sec); }
+          .pb { break-before: page; }
+        </style>
+        <div class="ftr"></div>
+        <div class="wide">very-long-unbroken-nowrap-text-forcing-print-shrink-to-fit-reflow</div>
+        <div class="ref">Link </div>
+        <div style="counter-increment: sec">
+          <div style="counter-reset: sec 10"><span style="counter-increment: sec"></span></div>
+        </div>
+        <div class="pb"><h2 id="ch2" style="counter-increment: sec">Ch2</h2></div>
+    """, opts)
+    assert r3.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "P=2 S=2)")
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "(PG=1)")
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "(PG=2)")
+
+    // 4. Large 150-row table + GCPM footnotes & running header cleanly falls back from streaming and renders both
+    let rows = ""
+    for i in 0..150 { rows.push("<tr><td>Row $i</td></tr>") }
+    let r4 = render_html_to_pdf("""
+        <style>
+          @page { size: A5; margin: 36pt; @top-center { content: element(rh); } }
+          .rh { position: running(rh); font-size: 8pt; }
+          .fn { float: footnote; font-size: 8pt; }
+        </style>
+        <div class="rh">STREAM-GCPM-HDR</div>
+        <p>Intro<span class="fn">STREAM-GCPM-FN</span></p>
+        <table><tbody>$rows</tbody></table>
+    """, opts)
+    assert r4.page_count >= 2u32
+    assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "(STREAM-GCPM-HDR)")
+    assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "(STREAM-GCPM-FN)")
+}
+
 
 
 

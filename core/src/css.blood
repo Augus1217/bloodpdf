@@ -3117,10 +3117,22 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
             i += 1
             let arg_start = i
             let depth: i32 = 1
+            let quote: u8 = 0u8
             while i < n && depth > 0 {
-                if t.byte(i) == '(' {
+                let ch = t.byte(i)
+                if quote != 0u8 {
+                    if ch == '\\' && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if ch == quote {
+                        quote = 0u8
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = ch
+                } else if ch == '(' {
                     depth += 1
-                } else if t.byte(i) == ')' {
+                } else if ch == ')' {
                     depth -= 1
                     if depth == 0 {
                         break
@@ -4130,10 +4142,32 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
                     let arg_l = std.text.ascii_lower_str(arg)
                     let ab_part = arg.clone()
                     let grp_part = ""
-                    let of_pos = std.text.find(arg_l, " of ") catch { NotFound => arg.len() }
-                    if of_pos < arg.len() {
-                        ab_part = css_slice(arg, 0u64, of_pos).trim()
-                        grp_part = css_slice(arg, of_pos + 4u64, arg.len()).trim()
+                    // Find "of" bounded by any CSS whitespace (space, tab, newline)
+                    let al_len = arg_l.len()
+                    let of_idx = al_len
+                    for oi in 1u64..al_len {
+                        if oi + 2u64 < al_len
+                            && css_is_space(arg_l.byte(oi - 1u64))
+                            && arg_l.byte(oi) == 'o'
+                            && arg_l.byte(oi + 1u64) == 'f'
+                            && css_is_space(arg_l.byte(oi + 2u64)) {
+                            of_idx = oi
+                            break
+                        }
+                    }
+                    if of_idx < al_len {
+                        ab_part = css_slice(arg, 0u64, of_idx).trim()
+                        grp_part = css_slice(arg, of_idx + 2u64, al_len).trim()
+                        let grp_bad = grp_part.is_empty() || for gi in 0..grp_part.len() {
+                            let gc = grp_part.byte(gi)
+                            if css_is_space(gc) || gc == '(' || gc == ')' {
+                                break true
+                            }
+                        } else { false }
+                        if grp_bad {
+                            valid = false
+                            break
+                        }
                     }
                     if css_parse_nth_child_arg(ab_part, 0u32) is .Some((na, nb, of_sels)) {
                         if of_sels.is_empty() {
@@ -9486,7 +9520,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         1 => {
             if v_lower.starts_with("running(") && v_lower.ends_with(")") {
                 let inner = css_slice(val.trim(), 8, val.trim().len() - 1).trim()
-                if !inner.is_empty() {
+                let inner_bad = inner.is_empty() || for ri in 0..inner.len() {
+                    let rc = inner.byte(ri)
+                    if css_is_space(rc) || rc == '(' || rc == ')' {
+                        break true
+                    }
+                } else { false }
+                if !inner_bad {
                     style.position = Position.Static
                     style.running_name = inner
                     return true
@@ -13115,14 +13155,17 @@ priv fn css_page_rule_mask(pr: PageRule) -> u8 {
 }
 
 priv fn css_matches_page_nth(page_num_1based: i32, a: i32, b: i32) -> bool {
-    if a == 0 {
-        return page_num_1based == b
+    let p64 = page_num_1based.to_i64()
+    let a64 = a.to_i64()
+    let b64 = b.to_i64()
+    if a64 == 0 {
+        return p64 == b64
     }
-    let diff = page_num_1based - b
-    if diff % a != 0 {
+    let diff = p64 - b64
+    if diff % a64 != 0 {
         return false
     }
-    (diff / a) >= 0
+    (diff / a64) >= 0
 }
 
 priv fn css_apply_page_cascade(
