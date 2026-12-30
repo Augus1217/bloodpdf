@@ -3149,6 +3149,8 @@ priv struct PlaceFrame {
     // The page and height held for the last child.
     held: (u32, f64)
     prev_child_end_y: f64
+    // The end margin of the flex item before. None for the first item, or if the margin is `auto`.
+    prev_end_margin: Option<f64>
     child_start_ys: Vec<f64>
     child_end_ys: Vec<f64>
     child_keep_hs: Vec<f64>
@@ -3359,10 +3361,22 @@ priv fn step_place_frame(
                     let rem = p.remaining_h()
                     if gap > rem + FIT_SLACK {
                         p.advance_page()
-                        // Of the space between flex items, the margins go on after the break. The gap does not.
+                        // Of the space between flex items, the margins go on after the break.
+                        // The gap and the space from `justify-content` between items do not.
                         if frame.flex_row_gap is .Some(row_gap) && frame.child_slots[i] is .Some(child) {
-                            let start_margin = p.edge_pool.edges[child.edges_id.to_u64()].margin.top
-                            let margins = if i == 0u64 { gap } else { gap - row_gap }
+                            let space = if i == 0u64 { gap } else { gap - row_gap }
+                            // Auto margins take all of the free space, so nothing is left to distribute.
+                            let is_auto = p.style_pool.styles[child.style_id.to_u64()].margin_top.is_auto()
+                            let start_margin = if is_auto {
+                                space - (frame.prev_end_margin ?? 0.0)
+                            } else {
+                                p.edge_pool.edges[child.edges_id.to_u64()].margin.top
+                            }
+                            let margins = if frame.prev_end_margin is .Some(m) {
+                                std.f64.min(space, m + start_margin)
+                            } else {
+                                space
+                            }
                             let kept = std.f64.max(margins - rem, std.f64.min(start_margin, gap - rem))
                             if kept > 0.0 {
                                 p.cursor_y = p.cursor_y + std.f64.min(kept, p.remaining_h())
@@ -3379,6 +3393,10 @@ priv fn step_place_frame(
                 }
             }
             frame.prev_child_end_y = c_rect_y + c_rect_h
+            if frame.flex_row_gap.is_some() && frame.child_slots[i] is .Some(child) {
+                let is_auto = p.style_pool.styles[child.style_id.to_u64()].margin_bottom.is_auto()
+                frame.prev_end_margin = if is_auto { .None } else { .Some(p.edge_pool.edges[child.edges_id.to_u64()].margin.bottom) }
+            }
         }
 
         // PAG-04, PAG-05, PAG-06: Full forward lookahead over break-after/break-before: avoid chains.
@@ -4006,6 +4024,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         cut_margins_before: p.cut_margins
         held: (p.cur_page, 0.0)
         prev_child_end_y: info.content_rect_y
+        prev_end_margin: .None
         child_start_ys: move child_start_ys
         child_end_ys: move child_end_ys
         child_keep_hs: move child_keep_hs
@@ -4173,7 +4192,7 @@ priv fn Paginator.place_text_block(
             slice_h = std.f64.max(slice_h, p.remaining_h() + p.pages[page_idx.to_u64()].held_h)
         }
         if remaining_height > FIT_SLACK {
-            slice_h = std.f64.max(slice_h, std.f64.min(remaining_height, rem))
+            slice_h = std.f64.max(slice_h, std.f64.min(remaining_height, p.remaining_h()))
             remaining_height = if is_last_slice { 0.0 } else { remaining_height - slice_h }
         }
         let slice_rect = Rect {
