@@ -5519,6 +5519,40 @@ priv fn truncate_run_with_ellipsis(
 }
 
 // TXT-05: Collapse consecutive collapsible whitespace across inline element boundaries (Blink InlineItemsBuilder)
+// Kerning between words and spaces that are drawn as one text run. Atoms are measured
+// apart, so their summed widths miss pairs such as "Y " that the intrinsic width has.
+priv fn placed_space_kerning(fonts: FontRegistry, atoms: [InlineAtom], placed: [u64]) -> f64 {
+    let total = 0.0
+    for i in 1..placed.len() {
+        let a = atoms[placed[i - 1u64]]
+        let b = atoms[placed[i]]
+        if a.font_id != b.font_id || a.span_style_id != b.span_style_id || a.props.font_size != b.props.font_size
+            || a.props.letter_spacing != b.props.letter_spacing { continue }
+        let (left, right) = match a.kind {
+            InlineAtomKind.Word { text } => {
+                if text.is_empty() || !(b.kind is InlineAtomKind.Space { .. }) { continue }
+                (text.byte(text.len() - 1u64), 32u8)
+            }
+            InlineAtomKind.Space { .. } => {
+                match b.kind {
+                    InlineAtomKind.Word { text: next } => {
+                        if next.is_empty() { continue }
+                        (32u8, next.byte(0u64))
+                    }
+                    _ => continue
+                }
+            }
+            _ => continue
+        }
+        if left >= 128u8 || right >= 128u8 { continue }
+        total += fonts.measure_pair_adjust(
+            a.font_id, left.to_u32(), right.to_u32(), a.props.font_size,
+            a.props.ligatures.enabled(a.props.letter_spacing),
+        )
+    }
+    total
+}
+
 priv fn normalize_cross_span_whitespace(move src: Vec<InlineAtom>) -> Vec<InlineAtom> {
     let out: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(src.len())
     let prev_coll_space = false
@@ -6711,7 +6745,14 @@ priv fn layout_inline_atoms_with_mut_floats(
 
             // TXT-06: trigger overflow rewinding even when the overflowing atom itself is `nowrap`,
             // as long as a prior break opportunity exists on the line (`last_break_pos > line_start`)!
-            let should_check_overflow = cur_w + item_w + clone_end_w > line_limit + 0.01
+            let overflows = cur_w + item_w + clone_end_w > line_limit + 0.01
+            if overflows && item_w > 0.0 {
+                placed.push(a_idx)
+                let kerning = placed_space_kerning(fonts, src_atoms.view_of(), placed[line_start..placed.len()])
+                let _ = placed.pop() catch { std.NotFound { .. } => a_idx }
+                overflows = cur_w + item_w + kerning + clone_end_w > line_limit + 0.01
+            }
+            let should_check_overflow = overflows
                 && (atom_allows_wrap || last_break_pos > line_start)
 
             if should_check_overflow {
