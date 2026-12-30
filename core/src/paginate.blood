@@ -2187,6 +2187,65 @@ priv fn children_are_text_lines(b: LayoutBox, count: u64) -> bool {
 // A page holds what overflows it by less than this (rounding of layout units).
 priv const FIT_SLACK: f64 = 0.02
 
+// Whether no more than the leading edges of the box fits in `avail`: neither its first lines
+// nor any part of the first box inside. Breaking there would leave an empty edge behind.
+priv fn starts_too_late(b: LayoutBox, avail: f64, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> bool {
+    if b.rect.h <= avail + FIT_SLACK || depth >= MAX_PAGINATE_DEPTH { return false }
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if is_atomic_kind(b.kind) || st.break_inside == BreakValue.Avoid { return true }
+    let is_flex = b.kind == BoxKind.Flex
+    if (b.kind != BoxKind.Block && !is_flex) || st.clone_decoration { return false }
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    let inset = e.border.top + e.padding.top
+    if b.children.is_empty() {
+        let first = if b.run_len > 0u16 { single_line_height(st) } else { e.border.bottom + e.padding.bottom }
+        return inset + first > avail + FIT_SLACK
+    }
+    // The page can also break in the space above a flex item, or above content that a float has pushed down.
+    // In a flex column, the start padding and border count as such space.
+    let is_row = is_flex_row(b, style_pool)
+    let edge = if is_row { inset } else if is_flex { 0.0 } else { inset + leading_margin(b.children[0], edge_pool, depth) }
+    if inset <= avail + FIT_SLACK && b.children[0].rect.y - b.rect.y > edge + FIT_SLACK {
+        return false
+    }
+    if all_children_are_text_lines(b) {
+        let last = b.children[std.num.min(b.children.len(), std.num.max(st.orphans.to_u64(), 1u64)) - 1u64]
+        return last.rect.y + last.rect.h - b.rect.y > avail + FIT_SLACK
+    }
+    if is_row && !has_definite_block_size(st) {
+        let end = b.rect.y
+        for ch in b.children { end = std.f64.max(end, ch.rect.y + ch.rect.h) }
+        // The items fit, but the end padding or border does not. There is no break between them.
+        if end - b.rect.y <= avail + FIT_SLACK { return true }
+    }
+    for i in 0..b.children.len() {
+        let ch = b.children[i]
+        let cst = style_pool.styles[ch.style_id.to_u64()]
+        if cst.position == Position.Absolute || cst.position == Position.Fixed { continue }
+        if cst.float != FloatKind.None { return false }
+        return starts_too_late(ch, avail - (ch.rect.y - b.rect.y), style_pool, edge_pool, depth + 1u32)
+    }
+    false
+}
+
+// The start margin of a box with those of the first boxes inside that collapse with it.
+priv fn leading_margin(b: LayoutBox, edge_pool: EdgePool, depth: u32) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    if b.kind != BoxKind.Block || b.children.is_empty() || e.border.top + e.padding.top > 0.0 || depth >= MAX_PAGINATE_DEPTH {
+        return e.margin.top
+    }
+    std.f64.max(e.margin.top, leading_margin(b.children[0], edge_pool, depth + 1u32))
+}
+
+priv fn is_flex_row(b: LayoutBox, style_pool: StylePool) -> bool {
+    let dir = style_pool.styles[b.style_id.to_u64()].flex_direction
+    b.kind == BoxKind.Flex && (dir == FlexDirection.Row || dir == FlexDirection.RowReverse)
+}
+
+priv fn single_line_height(st: ComputedStyle) -> f64 {
+    if st.line_height_is_mult { st.font_size * st.line_height } else { st.line_height }
+}
+
 priv fn min_keep_height_for_next(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, max_cap: f64) -> f64 {
     if style_pool.styles[b.style_id.to_u64()].break_inside == BreakValue.Avoid {
         return b.rect.h
@@ -3161,7 +3220,7 @@ priv fn step_place_frame(
                     } else if gap < 0.0 {
                         p.cursor_y = if p.cursor_y < 0.0 { p.cursor_y + gap } else { std.f64.max(0.0, p.cursor_y + gap) }
                     }
-                } else if i == 0u64 && p.cur_page == 0u32 && p.page_is_empty && gap > 0.0 && gap <= p.remaining_h() {
+                } else if i == 0u64 && p.page_is_empty && gap > 0.0 && gap <= p.remaining_h() {
                     p.cursor_y = p.cursor_y + gap
                 }
             }
@@ -3552,7 +3611,12 @@ priv fn Paginator.try_dispatch_or_push_frame(
 
     // PAG-10: break-inside: avoid on a block taller than remaining space MUST break
     // before the block on a non-empty page, even when taller than one full page.
-    if !has_forced && brk_inside == BreakValue.Avoid && !p.page_is_empty && box_h > rem + FIT_SLACK {
+    // So does a box of which only the edge would stay here, unless a fresh page has no more room.
+    let moves = !has_forced && !p.page_is_empty && box_h > rem + FIT_SLACK && (brk_inside == BreakValue.Avoid
+        || (slot is .Some(b) && !p.pages[p.cur_page.to_u64()].boxes.is_empty()
+            && starts_too_late(b, rem, p.style_pool, p.edge_pool, 0u32)
+            && !starts_too_late(b, page_h, p.style_pool, p.edge_pool, 0u32)))
+    if moves {
         p.advance_page()
         if maybe_relayout_slot_for_cur_page(mut p, mut slot, frames.view_of(), cur_frame_inset_opt, mut fonts, images) {
             if slot is .Some(b) {
