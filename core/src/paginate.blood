@@ -2262,11 +2262,17 @@ priv fn starts_too_late(b: LayoutBox, avail: f64, style_pool: StylePool, edge_po
     let is_plain_column = is_flex && !is_row && e.border.bottom + e.padding.bottom <= 0.0
     if ((is_row && !has_wrapped_lines(b, style_pool)) || is_plain_column) && !has_definite_block_size(st) {
         let end = b.rect.y
+        let margin_end = b.rect.y
         for ch in b.children {
-            if !is_out_of_flow(ch, style_pool) { end = std.f64.max(end, ch.rect.y + ch.rect.h) }
+            if is_out_of_flow(ch, style_pool) { continue }
+            let ch_end = ch.rect.y + ch.rect.h
+            end = std.f64.max(end, ch_end)
+            margin_end = std.f64.max(margin_end, ch_end + edge_pool.edges[ch.edges_id.to_u64()].margin.bottom)
         }
         // The items fit, but not the end of the row or the end margin of the column.
-        if end - b.rect.y <= avail + FIT_SLACK { return true }
+        // A box that is stretched to the height of its neighbours can break below its items instead.
+        let is_stretched = b.rect.h > margin_end - b.rect.y + e.padding.bottom + e.border.bottom + FIT_SLACK
+        if end - b.rect.y <= avail + FIT_SLACK && !is_stretched { return true }
     }
     if is_row {
         // The items of a row start side by side, so the row moves when one of them starts too late.
@@ -3118,7 +3124,7 @@ priv struct PlaceFrame {
     bot_inset: f64
     laid_h: f64
     has_explicit_h: bool
-    is_item: bool
+    is_sized_item: bool
     orphans: u64
     widows: u64
     draw_chrome: bool
@@ -3402,8 +3408,8 @@ priv fn step_place_frame(
             let rem_now = p.remaining_h() - p.footnote_growth(frame.child_slots[i])
             if c_rect_h <= rem_now + FIT_SLACK
                 && (c_rect_h + frame.trailing_margin + frame.bot_inset) > rem_now + FIT_SLACK
-                // The end margin inside a flex item can go on after the break.
-                && (!frame.is_item || c_rect_h + frame.trailing_margin <= rem_now + FIT_SLACK)
+                // The end margin inside a flex item can go on after the break, unless the item is a flex column.
+                && (!frame.is_sized_item || frame.flex_row_gap.is_some() || c_rect_h + frame.trailing_margin <= rem_now + FIT_SLACK)
             {
                 if frame.child_slots[i] is .Some(child) && can_break_inside(child, p.style_pool, 0u32) {
                     // Leave a little less room than the child needs (more than FIT_SLACK less).
@@ -3448,13 +3454,13 @@ priv fn Paginator.place_box_iterative(
     mut p: Paginator,
     mut root_slot: Option<LayoutBox>,
     root_x_offset: f64,
-    is_item: bool,
+    is_sized_item: bool,
     fixed_boxes: [LayoutBox],
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
     let frames: Vec<PlaceFrame> = []
-    if p.try_dispatch_or_push_frame(mut root_slot, root_x_offset, is_item, mut frames, .None, fixed_boxes, mut fonts, images) {
+    if p.try_dispatch_or_push_frame(mut root_slot, root_x_offset, is_sized_item, mut frames, .None, fixed_boxes, mut fonts, images) {
         while !frames.is_empty() {
             let pop_res: Option<PlaceFrame> = try {
                 .Some(frames.pop()?)
@@ -3484,7 +3490,7 @@ priv fn Paginator.place_box_iterative(
                 }
             }
             // Flexing has set the size of an item: what is left of it goes on after a break.
-            let keeps_height = frame.has_explicit_h || frame.is_item
+            let keeps_height = frame.has_explicit_h || frame.is_sized_item
             // The final child's margin has no following sibling to supply
             // its gap. Keep only the part inside the parent's content box.
             if !p.page_is_empty {
@@ -3596,8 +3602,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
     mut p: Paginator,
     mut slot: Option<LayoutBox>,
     x_offset: f64,
-    // Whether the box is a flex or grid item.
-    is_item: bool,
+    // Whether the box is a flex or grid item whose height the container has set.
+    is_sized_item: bool,
     mut frames: Vec<PlaceFrame>,
     cur_frame_inset_opt: Option<(f64, f64, bool)>,
     fixed_boxes: [LayoutBox],
@@ -3975,7 +3981,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         bot_inset: info.bot_inset
         laid_h: box_h
         has_explicit_h: box_has_explicit_h
-        is_item
+        is_sized_item
         flex_row_gap: if kind == BoxKind.Flex { .Some(row_gap) } else { .None }
         orphans: box_orphans
         widows: box_widows
@@ -5263,6 +5269,7 @@ priv fn place_parallel_band(
     mut p: Paginator,
     mut slots: Vec<Option<LayoutBox>>,
     order: [u64],
+    align_items: AlignItems,
     start_y: f64,
     x_offset: f64,
     fixed_boxes: [LayoutBox],
@@ -5305,8 +5312,12 @@ priv fn place_parallel_band(
         p.cursor_y = std.f64.max(0.0, target_y)
         p.page_is_empty = if target_pg == first { empty } else { target_y <= p.continuation_top + 0.5 }
         p.cur_page_committed = if target_pg == first { committed } else { false }
+        // Only stretching sets the height of an item. Other items end where their content does.
+        let st = p.style_pool.styles[item.style_id.to_u64()]
+        let is_stretched = flex_align_stretches(resolve_item_align(align_items, st.align_self))
+            && !st.margin_top.is_auto() && !st.margin_bottom.is_auto()
         let slot: Option<LayoutBox> = .Some(move item)
-        p.place_box_iterative(mut slot, x_offset, true, fixed_boxes, mut fonts, images)
+        p.place_box_iterative(mut slot, x_offset, is_stretched, fixed_boxes, mut fonts, images)
         if p.cur_page > last || (p.cur_page == last && p.cursor_y > bottom) {
             last = p.cur_page
             bottom = p.cursor_y
@@ -5467,6 +5478,7 @@ priv fn Paginator.place_banded_container(
         false
     }
     let container_avoid = p.style_pool.styles[box.style_id.to_u64()].break_inside == BreakValue.Avoid
+    let align_items = p.style_pool.styles[box.style_id.to_u64()].align_items
     let parallel = box.kind == BoxKind.Grid
         || box.rect.h > p.page_content_h() + FIT_SLACK
         || (!container_avoid && any_splittable_child && box.rect.h > p.remaining_h() + FIT_SLACK)
@@ -5613,7 +5625,7 @@ priv fn Paginator.place_banded_container(
         }
 
         if fragment {
-            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], band_start_y, x_offset, fixed_boxes, mut fonts, images)
+            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, band_start_y, x_offset, fixed_boxes, mut fonts, images)
         } else {
             let page_idx = p.cur_page
             let dx = p.page_origin_x() + x_offset
