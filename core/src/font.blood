@@ -2745,6 +2745,10 @@ priv fn font_push_hex4(mut out: std.bytes.Bytes, v: u16) {
 }
 
 pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
+    build_to_unicode_cmap_with_seqs(entries, [])
+}
+
+priv fn build_to_unicode_cmap_with_seqs(entries: [GlyphUnicodeEntry], seqs: [str]) -> str {
     // Sort by GID ascending for determinism and exclude invalid Unicode values
     let sorted: Vec<GlyphUnicodeEntry> = Vec.with_capacity<GlyphUnicodeEntry>(entries.len())
     for i in 0..entries.len() {
@@ -2780,23 +2784,42 @@ pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
             out.push_byte(60u8) // '<'
             font_push_hex4(mut out, e.gid)
             out.push_str("> <")
-            let (h1, h2): (u16, u16) = if e.codepoint == 0xFB01 { (0x0066u16, 0x0069u16) }
-                else if e.codepoint == 0xFB02 { (0x0066u16, 0x006Cu16) }
-                else if e.codepoint == 0xFB00 { (0x0066u16, 0x0066u16) }
-                else if e.codepoint >= 0xFEF5 && e.codepoint <= 0xFEFC {
-                    let a: u16 = if e.codepoint <= 0xFEF6 { 0x0622u16 }
-                        else if e.codepoint <= 0xFEF8 { 0x0623u16 }
-                        else if e.codepoint <= 0xFEFA { 0x0625u16 } else { 0x0627u16 }
-                    (0x0644u16, a)
-                } else if (e.codepoint & LIGA_PAIR_FLAG) != 0u32 {
-                    (((e.codepoint >> 15) & 0x7FFFu32).to_u16(), (e.codepoint & 0x7FFFu32).to_u16())
-                } else if e.codepoint == 0xE578 { (0x0578u16, 0x0582u16) }
-                else if e.codepoint > 0xFFFF {
-                    let adj = e.codepoint - 0x10000u32
-                    ((0xD800u32 + (adj >> 10)).to_u16(), (0xDC00u32 + (adj & 0x3FFu32)).to_u16())
-                } else { (e.codepoint.to_u16(), 0u16) }
-            font_push_hex4(mut out, h1)
-            if h2 != 0u16 { font_push_hex4(mut out, h2) }
+            if (e.codepoint & TO_UNI_SEQ_FLAG) != 0u32 && (e.codepoint & LIGA_PAIR_FLAG) == 0u32 {
+                let si = (e.codepoint & 0x3FFF_FFFFu32).to_u64()
+                if si < seqs.len() {
+                    let seq = seqs[si]
+                    let sp: u64 = 0
+                    while sp < seq.len() {
+                        let (c, nxt) = font_next_utf8_cp(seq, sp)
+                        sp = nxt
+                        if c > 0xFFFFu32 {
+                            let adj = c - 0x10000u32
+                            font_push_hex4(mut out, (0xD800u32 + (adj >> 10)).to_u16())
+                            font_push_hex4(mut out, (0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+                        } else {
+                            font_push_hex4(mut out, c.to_u16())
+                        }
+                    }
+                }
+            } else {
+                let (h1, h2): (u16, u16) = if e.codepoint == 0xFB01 { (0x0066u16, 0x0069u16) }
+                    else if e.codepoint == 0xFB02 { (0x0066u16, 0x006Cu16) }
+                    else if e.codepoint == 0xFB00 { (0x0066u16, 0x0066u16) }
+                    else if e.codepoint >= 0xFEF5 && e.codepoint <= 0xFEFC {
+                        let a: u16 = if e.codepoint <= 0xFEF6 { 0x0622u16 }
+                            else if e.codepoint <= 0xFEF8 { 0x0623u16 }
+                            else if e.codepoint <= 0xFEFA { 0x0625u16 } else { 0x0627u16 }
+                        (0x0644u16, a)
+                    } else if (e.codepoint & LIGA_PAIR_FLAG) != 0u32 {
+                        (((e.codepoint >> 15) & 0x7FFFu32).to_u16(), (e.codepoint & 0x7FFFu32).to_u16())
+                    } else if e.codepoint == 0xE578 { (0x0578u16, 0x0582u16) }
+                    else if e.codepoint > 0xFFFF {
+                        let adj = e.codepoint - 0x10000u32
+                        ((0xD800u32 + (adj >> 10)).to_u16(), (0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+                    } else { (e.codepoint.to_u16(), 0u16) }
+                font_push_hex4(mut out, h1)
+                if h2 != 0u16 { font_push_hex4(mut out, h2) }
+            }
             out.push_str(">\n")
         }
         out.push_str("endbfchar\n")
@@ -2814,6 +2837,7 @@ pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
 priv const WORD_CACHE_SIZE: u64 = 16384u64
 priv const WORD_CACHE_MASK: u64 = 16383u64
 priv const COMPOSITE_ONLY_CP: u32 = 0xFFFF_FFFFu32
+priv const TO_UNI_SEQ_FLAG: u32 = 0x4000_0000u32
 
 priv struct RegisteredTtf {
     has_emoji: bool = false
@@ -2838,6 +2862,7 @@ priv struct RegisteredTtf {
     alias_advs: Vec<u16>
     alias_gids: Vec<u16>
     to_unicode: Vec<GlyphUnicodeEntry>
+    to_unicode_seqs: Vec<str> = []
     mapped_gids: Vec<bool>
     ascii_subset_gid: Vec<u16>
     orig_to_subset: Vec<u16>
@@ -3082,6 +3107,7 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             reg.ttfs[i].alias_advs = []
             reg.ttfs[i].alias_gids = []
             reg.ttfs[i].to_unicode = []
+            reg.ttfs[i].to_unicode_seqs = []
             reg.ttfs[i].mapped_gids = [false]
             for ai in 0u64..128u64 {
                 reg.ttfs[i].ascii_subset_gid[ai] = 0u16
@@ -5571,6 +5597,24 @@ priv fn font_assign_subset_orig_gid(mut entry: RegisteredTtf, orig_gid: u16, cp:
     font_assign_subset_orig_gid_w(mut entry, orig_gid, cp, 0xFFFFu16)
 }
 
+priv fn font_assign_subset_orig_gid_seq(mut entry: RegisteredTtf, orig_gid: u16, text: str) -> u16 {
+    let (cp0, next_pos) = font_next_utf8_cp(text, 0)
+    if next_pos >= text.len() {
+        return font_assign_subset_orig_gid(mut entry, orig_gid, cp0)
+    }
+    let idx: u32 = for i in 0..entry.to_unicode_seqs.len() {
+        if entry.to_unicode_seqs[i] == text {
+            break i.to_u32()
+        }
+    } else {
+        let next_idx = entry.to_unicode_seqs.len().to_u32()
+        entry.to_unicode_seqs.push(text.clone())
+        next_idx
+    }
+    if is_color_emoji(cp0) { entry.has_emoji = true }
+    font_assign_subset_orig_gid_w(mut entry, orig_gid, TO_UNI_SEQ_FLAG | idx, 0xFFFFu16)
+}
+
 priv fn font_emit_p2_marks(
     mut reg: FontRegistry,
     idx: u64,
@@ -6157,7 +6201,7 @@ pub fn FontRegistry.finalize_resources_ex(reg: FontRegistry, allow_std14_fallbac
         }
         let tag = font_subset_tag(entry.id, entry.new_to_orig.len())
         let subset_ps = "${tag}+${base_ps}"
-        let cmap_str = build_to_unicode_cmap(entry.to_unicode.view_of())
+        let cmap_str = build_to_unicode_cmap_with_seqs(entry.to_unicode.view_of(), entry.to_unicode_seqs.view_of())
 
         out.push(PdfFontResource {
             id: entry.id
