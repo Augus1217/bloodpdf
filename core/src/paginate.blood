@@ -1753,16 +1753,21 @@ priv fn collect_box_plain_text(b: LayoutBox, runs: TextRunPool, mut out: str) ->
 }
 
 priv const MAX_STRING_SET_LEN: u64 = 4096
-priv const MAX_FILTER_DRAW_CMDS: u64 = 16384
+priv const MAX_FILTER_DRAW_CMDS: u64 = 512
+priv const MAX_PAGE_FILTER_CMDS: u64 = 4096
 
-priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) -> () {
-    if dst.len() >= max_bytes || src.is_empty() {
-        return
+// Returns true if truncated at max_bytes so callers stop appending subsequent tokens.
+priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) -> bool {
+    if dst.len() >= max_bytes {
+        return !src.is_empty()
+    }
+    if src.is_empty() {
+        return false
     }
     let rem = max_bytes - dst.len()
     if src.len() <= rem {
         dst.push_str(src)
-        return
+        return false
     }
     let cut = rem
     while cut > 0 && (src.byte(cut) & 0xC0u8) == 0x80u8 {
@@ -1772,6 +1777,7 @@ priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) ->
         let v: view str = src[0..cut]
         dst.push_str(v)
     }
+    true
 }
 
 priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, box_y: f64) -> () {
@@ -1803,10 +1809,7 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
         let op = p.style_pool.styles[sid].string_set[si]
         let val_buf = std.bytes.Bytes.new()
         for ti in 0..op.content.len() {
-            if val_buf.len() >= MAX_STRING_SET_LEN {
-                break
-            }
-            match op.content[ti] {
+            let truncated = match op.content[ti] {
                 ContentToken.Text { value } => {
                     if value == "__content__" {
                         push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
@@ -1825,17 +1828,23 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
                         push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     } else if str_pairs_get(p.pages[pg_u].string_last.view_of(), name) is .Some(prev) {
                         push_capped_bytes(mut val_buf, prev, MAX_STRING_SET_LEN)
+                    } else {
+                        false
                     }
                 }
                 ContentToken.Attr { name } => {
                     if name == "content" || name == "text" {
                         push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
+                    } else {
+                        false
                     }
                 }
                 ContentToken.CounterPage => push_capped_bytes(mut val_buf, std.text.show(page_index + 1u32), MAX_STRING_SET_LEN)
                 ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
                     if name == "page" {
                         push_capped_bytes(mut val_buf, format_counter_value(style, (page_index + 1u32).to_i32()), MAX_STRING_SET_LEN)
+                    } else {
+                        false
                     }
                 }
                 ContentToken.CounterPages
@@ -1847,14 +1856,18 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
                 | ContentToken.TargetCounter { .. }
                 | ContentToken.TargetCounters { .. }
                 | ContentToken.TargetText { .. }
-                | ContentToken.Leader { .. } => ()
+                | ContentToken.Leader { .. } => false
+            }
+            if truncated {
+                break
             }
         }
         if op.content.is_empty() {
-            push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
+            let _ = push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
         }
         let val = std.text.from_utf8_lossy(val_buf.view_of())
-        let at_page_start = p.pages[pg_u].boxes.is_empty() && box_y <= p.pages[pg_u].content_y + 1.0
+        let box_mt = p.edge_pool.edges[b.edges_id.to_u64()].margin.top
+        let at_page_start = p.pages[pg_u].boxes.is_empty() && (box_y - std.f64.max(0.0, box_mt)) <= p.pages[pg_u].content_y + 1.0
         if !str_pairs_contains(p.pages[pg_u].string_first.view_of(), op.name) {
             p.pages[pg_u].string_first.push((op.name.clone(), val.clone()))
         }
@@ -7817,18 +7830,15 @@ priv fn paint_background_tile(mut cmds: Vec<DrawCommand>, tile: BackgroundTile, 
         let bottom = origin.y + origin.h
         let tw = if std.f64.abs(x + draw_w - right) < 0.01 { blink_snap_px_pt(right) - sx_pos } else { blink_snap_px_pt(draw_w) }
         let th = if std.f64.abs(y + draw_h - bottom) < 0.01 { blink_snap_px_pt(bottom) - sy_pos } else { blink_snap_px_pt(draw_h) }
-        let sc_x = if tw > 0.0 && tile.width > 0.0 { tw / tile.width } else { 1.0 }
-        let sc_y = if th > 0.0 && tile.height > 0.0 { th / tile.height } else { 1.0 }
         // SVG images with default preserveAspectRatio="xMidYMid meet" scale uniformly and center
-        // inside non-uniformly rounded tiles (e.g. background-repeat: round).
-        let matrix = if std.f64.abs(sc_x - sc_y) > 0.02 {
-            let s = std.f64.min(sc_x, sc_y)
-            let dx = (tw - tile.width * s) * 0.5
-            let dy = (th - tile.height * s) * 0.5
-            Matrix2D { a: s, b: 0.0, c: 0.0, d: s, e: sx_pos + dx, f: sy_pos + dy }
-        } else {
-            Matrix2D { a: sc_x, b: 0.0, c: 0.0, d: sc_y, e: sx_pos, f: sy_pos }
-        }
+        // inside non-uniformly rounded tiles (e.g. background-repeat: round). Pixel snapping then
+        // stretches the finished tile, by up to a pixel on each axis.
+        let s = std.f64.min(draw_w / tile.width, draw_h / tile.height)
+        let snap_x = if tw > 0.0 { tw / draw_w } else { 1.0 }
+        let snap_y = if th > 0.0 { th / draw_h } else { 1.0 }
+        let dx = (draw_w - tile.width * s) * 0.5
+        let dy = (draw_h - tile.height * s) * 0.5
+        let matrix = Matrix2D { a: s * snap_x, b: 0.0, c: 0.0, d: s * snap_y, e: sx_pos + dx * snap_x, f: sy_pos + dy * snap_y }
         cmds.push(DrawCommand.Transform { matrix })
         for cmd in tile.commands { cmds.push(cmd.clone()) }
         cmds.push(DrawCommand.RestoreState)
@@ -7945,6 +7955,16 @@ priv fn inset_background_rect(rect: Rect, edges: EdgeValues) -> Rect {
     }
 }
 
+priv fn visible_background_rect(style: ComputedStyle, clip: Rect, padding_box: Rect) -> Rect {
+    let x0 = if style.border_left.style == BorderStyle.Solid && style.border_left.color.a == 255u8 { std.f64.max(clip.x, padding_box.x) } else { clip.x }
+    let y0 = if style.border_top.style == BorderStyle.Solid && style.border_top.color.a == 255u8 { std.f64.max(clip.y, padding_box.y) } else { clip.y }
+    let clip_x1 = clip.x + clip.w
+    let clip_y1 = clip.y + clip.h
+    let x1 = if style.border_right.style == BorderStyle.Solid && style.border_right.color.a == 255u8 { std.f64.min(clip_x1, padding_box.x + padding_box.w) } else { clip_x1 }
+    let y1 = if style.border_bottom.style == BorderStyle.Solid && style.border_bottom.color.a == 255u8 { std.f64.min(clip_y1, padding_box.y + padding_box.h) } else { clip_y1 }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
 priv fn paint_all_background_layers(
     mut cmds: Vec<DrawCommand>,
     style: ComputedStyle,
@@ -8011,6 +8031,14 @@ priv fn paint_all_background_layers(
             }
         }
         if clip_r.w <= 0.0 || clip_r.h <= 0.0 { continue }
+        // Tiles that would only repeat under an opaque border are never seen. A collapsed border
+        // may lose to its neighbor, and a legend leaves a gap in the border of its fieldset.
+        let has_gap = has_ex && extras[extra_id.to_u64()].fieldset_legend_gap_x1 > extras[extra_id.to_u64()].fieldset_legend_gap_x0
+        let seen_r = if is_canvas || has_gap || clip_mode != BackgroundClip.BorderBox || style.border_collapse == BorderCollapse.Collapse {
+            clip_r
+        } else {
+            visible_background_rect(style, clip_r, snap_rect_px(inset_background_rect(box_paint_raw, edges.border)))
+        }
 
         let (rx_s, ry_s) = rep.axes()
 
@@ -8023,16 +8051,17 @@ priv fn paint_all_background_layers(
             let tile = ex.background_tiles[tidx]
             if tile.width <= 0.0 || tile.height <= 0.0 { continue }
             let (w, h) = compute_bg_round_dims(rep, sz, origin.w, origin.h, tile.width, tile.height)
-            let (x0, step_x, rx) = compute_bg_axis_tiling(rx_s, origin.x, origin.w, clip_r.x, w, pos.x)
-            let (y, step_y, ry) = compute_bg_axis_tiling(ry_s, origin.y, origin.h, clip_r.y, h, pos.y)
-            if x0 + w <= clip_r.x + 0.01 || y + h <= clip_r.y + 0.01 { continue }
+            let (x0, step_x, rx) = compute_bg_axis_tiling(rx_s, origin.x, origin.w, seen_r.x, w, pos.x)
+            let (y, step_y, ry) = compute_bg_axis_tiling(ry_s, origin.y, origin.h, seen_r.y, h, pos.y)
+            if x0 + w <= seen_r.x + 0.01 || y + h <= seen_r.y + 0.01
+                || x0 >= seen_r.x + seen_r.w - 0.01 || y >= seen_r.y + seen_r.h - 0.01 { continue }
             cmds.push(DrawCommand.SaveState)
             cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
             let guard: u32 = 0
-            while y < clip_r.y + clip_r.h - 0.01 && guard < 256 {
+            while y < seen_r.y + seen_r.h - 0.01 && guard < 256 {
                 let x = x0
-                if x >= clip_r.x + clip_r.w - 0.01 { break }
-                while x < clip_r.x + clip_r.w - 0.01 && guard < 256 {
+                if x >= seen_r.x + seen_r.w - 0.01 { break }
+                while x < seen_r.x + seen_r.w - 0.01 && guard < 256 {
                     paint_background_tile(mut cmds, tile, origin, x, y, w, h)
                     guard += 1
                     if !rx { break }
@@ -8072,21 +8101,22 @@ priv fn paint_all_background_layers(
                 let (x0, step_x, rx) = if is_stitched_full {
                     (raw_x0, w, false)
                 } else {
-                    compute_bg_axis_tiling(rx_s, g_origin.x, g_origin.w, clip_r.x, w, pos.x)
+                    compute_bg_axis_tiling(rx_s, g_origin.x, g_origin.w, seen_r.x, w, pos.x)
                 }
                 let (y, step_y, ry) = if is_stitched_full {
                     (raw_y0, h, false)
                 } else {
-                    compute_bg_axis_tiling(ry_s, g_origin.y, g_origin.h, clip_r.y, h, pos.y)
+                    compute_bg_axis_tiling(ry_s, g_origin.y, g_origin.h, seen_r.y, h, pos.y)
                 }
-                if x0 + w <= clip_r.x + 0.01 || y + h <= clip_r.y + 0.01 { continue }
+                if x0 + w <= seen_r.x + 0.01 || y + h <= seen_r.y + 0.01
+                    || x0 >= seen_r.x + seen_r.w - 0.01 || y >= seen_r.y + seen_r.h - 0.01 { continue }
                 cmds.push(DrawCommand.SaveState)
                 cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
                 let guard: u32 = 0
-                while y < clip_r.y + clip_r.h - 0.01 && guard < 256 {
+                while y < seen_r.y + seen_r.h - 0.01 && guard < 256 {
                     let x = x0
-                    if x >= clip_r.x + clip_r.w - 0.01 { break }
-                    while x < clip_r.x + clip_r.w - 0.01 && guard < 256 {
+                    if x >= seen_r.x + seen_r.w - 0.01 { break }
+                    while x < seen_r.x + seen_r.w - 0.01 && guard < 256 {
                         let tr = Rect { x, y, w, h }
                         if lin_opt is .Some(g) {
                             cmds.push(DrawCommand.FillLinearGradient { rect: tr, radii: CornerRadii.zero(), gradient: g.clone() })
@@ -8498,12 +8528,26 @@ priv fn corner_strokes(rx: f64, ry: f32, width: f64) -> bool {
 }
 
 // Offset from an outer corner to where its two sides stop meeting: along the line
-// through the inner corner, up to the middle of the inner box.
-priv fn border_corner_join(side_w: f64, side_h: f64, inner_w: f64, inner_h: f64) -> (f64, f64) {
-    let kx = if side_w > 0.0 { 1.0 + inner_w * 0.5 / side_w } else { std.f64.INFINITY }
-    let ky = if side_h > 0.0 { 1.0 + inner_h * 0.5 / side_h } else { std.f64.INFINITY }
+// through the inner corner, covering the outer corner radius without intruding into
+// the opposite corner or stretching along a zero-width adjacent edge.
+priv fn border_corner_join(
+    side_w: f64,
+    side_h: f64,
+    r_x: f64,
+    r_y: f64,
+    lim_x: f64,
+    lim_y: f64,
+) -> (f64, f64) {
+    if side_w <= 0.0 && side_h <= 0.0 { return (0.0, 0.0) }
+    if side_w <= 0.0 {
+        return (0.0, std.f64.min(lim_y, std.f64.max(side_h + 1.0, r_y)))
+    }
+    if side_h <= 0.0 {
+        return (std.f64.min(lim_x, std.f64.max(side_w + 1.0, r_x)), 0.0)
+    }
+    let kx = lim_x / side_w
+    let ky = lim_y / side_h
     let k = std.f64.min(kx, ky)
-    if k == std.f64.INFINITY { return (0.0, 0.0) }
     (side_w * k, side_h * k)
 }
 
@@ -8626,10 +8670,26 @@ priv fn paint_borders_sides(
         // corner. Follow it past the ring: the ring clip owns the inner edge, and
         // ending a fill there as well would antialias it twice, making thin
         // borders appear too light.
-        let (tl_x, tl_y) = border_corner_join(bl, bt, inner_w, inner_h)
-        let (tr_x, tr_y) = border_corner_join(br, bt, inner_w, inner_h)
-        let (br_x, br_y) = border_corner_join(br, bb, inner_w, inner_h)
-        let (bl_x, bl_y) = border_corner_join(bl, bb, inner_w, inner_h)
+        let r_tl_x = r_out.tl
+        let r_tl_y = if r_out.tl_y >= 0.0f32 { r_out.tl_y.to_f64() } else { r_out.tl }
+        let r_tr_x = r_out.tr
+        let r_tr_y = if r_out.tr_y >= 0.0f32 { r_out.tr_y.to_f64() } else { r_out.tr }
+        let r_br_x = r_out.br
+        let r_br_y = if r_out.br_y >= 0.0f32 { r_out.br_y.to_f64() } else { r_out.br }
+        let r_bl_x = r_out.bl
+        let r_bl_y = if r_out.bl_y >= 0.0f32 { r_out.bl_y.to_f64() } else { r_out.bl }
+        let tl_lim_x = std.f64.max(bl, std.f64.min(rect.w - std.f64.max(br, r_tr_x), std.f64.max(bl + inner_w * 0.5, r_tl_x)))
+        let tl_lim_y = std.f64.max(bt, std.f64.min(rect.h - std.f64.max(bb, r_bl_y), std.f64.max(bt + inner_h * 0.5, r_tl_y)))
+        let tr_lim_x = std.f64.max(br, std.f64.min(rect.w - std.f64.max(bl, r_tl_x), std.f64.max(br + inner_w * 0.5, r_tr_x)))
+        let tr_lim_y = std.f64.max(bt, std.f64.min(rect.h - std.f64.max(bb, r_br_y), std.f64.max(bt + inner_h * 0.5, r_tr_y)))
+        let br_lim_x = std.f64.max(br, std.f64.min(rect.w - std.f64.max(bl, r_bl_x), std.f64.max(br + inner_w * 0.5, r_br_x)))
+        let br_lim_y = std.f64.max(bb, std.f64.min(rect.h - std.f64.max(bt, r_tr_y), std.f64.max(bb + inner_h * 0.5, r_br_y)))
+        let bl_lim_x = std.f64.max(bl, std.f64.min(rect.w - std.f64.max(br, r_br_x), std.f64.max(bl + inner_w * 0.5, r_bl_x)))
+        let bl_lim_y = std.f64.max(bb, std.f64.min(rect.h - std.f64.max(bt, r_tl_y), std.f64.max(bb + inner_h * 0.5, r_bl_y)))
+        let (tl_x, tl_y) = border_corner_join(bl, bt, r_tl_x, r_tl_y, tl_lim_x, tl_lim_y)
+        let (tr_x, tr_y) = border_corner_join(br, bt, r_tr_x, r_tr_y, tr_lim_x, tr_lim_y)
+        let (br_x, br_y) = border_corner_join(br, bb, r_br_x, r_br_y, br_lim_x, br_lim_y)
+        let (bl_x, bl_y) = border_corner_join(bl, bb, r_bl_x, r_bl_y, bl_lim_x, bl_lim_y)
         let tl = (x0 + tl_x, y0 + tl_y)
         let tr = (x1 - tr_x, y0 + tr_y)
         let brc = (x1 - br_x, y1 - br_y)
@@ -9789,63 +9849,76 @@ priv fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: Co
     }
 }
 
-priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, sh_color: Color) -> Vec<DrawCommand> {
+priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, sh_color: Color, max_out: u64) -> Vec<DrawCommand> {
     let out: Vec<DrawCommand> = []
-    if sh_color.is_transparent() { return out }
+    if sh_color.is_transparent() || max_out < 4u64 { return out }
+    let limit = max_out - 1u64
     out.push(DrawCommand.SaveState)
     out.push(DrawCommand.Transform { matrix: Matrix2D.translate(ox, oy) })
     for i in 0..src.len() {
         match src[i] {
             DrawCommand.SaveState => out.push(DrawCommand.SaveState)
             DrawCommand.RestoreState => out.push(DrawCommand.RestoreState)
-            DrawCommand.Transform { matrix } => out.push(DrawCommand.Transform { matrix })
-            DrawCommand.ClipRect { rect, radii } => out.push(DrawCommand.ClipRect { rect, radii })
-            DrawCommand.ClipPath { ops, fill_rule } => out.push(DrawCommand.ClipPath { ops: ops.clone(), fill_rule })
+            DrawCommand.Transform { matrix } => { if out.len() < limit { out.push(DrawCommand.Transform { matrix }) } }
+            DrawCommand.ClipRect { rect, radii } => { if out.len() < limit { out.push(DrawCommand.ClipRect { rect, radii }) } }
+            DrawCommand.ClipPath { ops, fill_rule } => { if out.len() < limit { out.push(DrawCommand.ClipPath { ops: ops.clone(), fill_rule }) } }
             DrawCommand.FillRect { rect, radii, color } => {
-                if !color.is_transparent() {
+                if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
                     let col = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
-                    emit_gaussian_blur_rect(mut out, rect, radii, col, blur)
+                    if out.len() + 18u64 <= limit {
+                        emit_gaussian_blur_rect(mut out, rect, radii, col, blur)
+                    } else {
+                        out.push(DrawCommand.FillRect { rect, radii, color: col })
+                    }
                 }
             }
             DrawCommand.FillLinearGradient { rect, radii, .. }
             | DrawCommand.FillRadialGradient { rect, radii, .. }
             | DrawCommand.FillConicGradient { rect, radii, .. } => {
-                emit_gaussian_blur_rect(mut out, rect, radii, sh_color, blur)
+                if out.len() + 18u64 <= limit {
+                    emit_gaussian_blur_rect(mut out, rect, radii, sh_color, blur)
+                } else if out.len() < limit {
+                    out.push(DrawCommand.FillRect { rect, radii, color: sh_color })
+                }
             }
             DrawCommand.StrokeRect { rect, radii, color, width, style } => {
-                if !color.is_transparent() {
+                if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
                     out.push(DrawCommand.StrokeRect { rect, radii, color: Color.rgba(sh_color.r, sh_color.g, sh_color.b, a), width, style })
                 }
             }
             DrawCommand.DrawLine { x1, y1, x2, y2, color, width, style } => {
-                if !color.is_transparent() {
+                if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
                     out.push(DrawCommand.DrawLine { x1, y1, x2, y2, color: Color.rgba(sh_color.r, sh_color.g, sh_color.b, a), width, style })
                 }
             }
             DrawCommand.DrawPath { path } => {
-                let vp = path.clone()
-                if vp.fill_color is .Some(fc) {
-                    let a = ((fc.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                    vp.fill_color = .Some(Color.rgba(sh_color.r, sh_color.g, sh_color.b, a))
-                } else if vp.fill_gradient.is_some() || vp.fill_radial_gradient.is_some() {
-                    vp.fill_gradient = .None
-                    vp.fill_radial_gradient = .None
-                    vp.fill_color = .Some(sh_color)
+                if out.len() < limit {
+                    let vp = path.clone()
+                    if vp.fill_color is .Some(fc) {
+                        let a = ((fc.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
+                        vp.fill_color = .Some(Color.rgba(sh_color.r, sh_color.g, sh_color.b, a))
+                    } else if vp.fill_gradient.is_some() || vp.fill_radial_gradient.is_some() {
+                        vp.fill_gradient = .None
+                        vp.fill_radial_gradient = .None
+                        vp.fill_color = .Some(sh_color)
+                    }
+                    if vp.stroke_color is .Some(sc) {
+                        let a = ((sc.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
+                        vp.stroke_color = .Some(Color.rgba(sh_color.r, sh_color.g, sh_color.b, a))
+                    }
+                    out.push(DrawCommand.DrawPath { path: move vp })
                 }
-                if vp.stroke_color is .Some(sc) {
-                    let a = ((sc.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                    vp.stroke_color = .Some(Color.rgba(sh_color.r, sh_color.g, sh_color.b, a))
-                }
-                out.push(DrawCommand.DrawPath { path: move vp })
             }
             DrawCommand.DrawText { run } => {
-                let r = run.clone()
-                let a = ((r.color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
-                r.color = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
-                out.push(DrawCommand.DrawText { run: move r })
+                if out.len() < limit {
+                    let r = run.clone()
+                    let a = ((r.color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
+                    r.color = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
+                    out.push(DrawCommand.DrawText { run: move r })
+                }
             }
             _ => {}
         }
@@ -9885,8 +9958,15 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                 }
             }
             FilterOp.DropShadow { offset_x, offset_y, blur, color } => {
-                if cur.len() <= MAX_FILTER_DRAW_CMDS / 2u64 {
-                    let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color)
+                let page_rem = if cmds.len() + cur.len() < MAX_PAGE_FILTER_CMDS {
+                    MAX_PAGE_FILTER_CMDS - (cmds.len() + cur.len())
+                } else { 0u64 }
+                let elem_rem = if cur.len() < MAX_FILTER_DRAW_CMDS {
+                    MAX_FILTER_DRAW_CMDS - cur.len()
+                } else { 0u64 }
+                let max_shadow = std.num.min(page_rem, elem_rem)
+                if max_shadow >= 4u64 && cur.len() < MAX_FILTER_DRAW_CMDS {
+                    let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color, max_shadow)
                     let combined: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(shadow_cmds.len() + cur.len())
                     for sc in move shadow_cmds { combined.push(move sc) }
                     for c in move cur { combined.push(move c) }
@@ -9894,11 +9974,14 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                 }
             }
             FilterOp.Blur { radius } => {
-                if radius > 0.25 && cur.len() < MAX_FILTER_DRAW_CMDS {
-                    let cap = if cur.len() * 4u64 > MAX_FILTER_DRAW_CMDS { MAX_FILTER_DRAW_CMDS } else { cur.len() * 4u64 }
+                let page_limit = if cmds.len() < MAX_PAGE_FILTER_CMDS {
+                    std.num.min(MAX_FILTER_DRAW_CMDS, MAX_PAGE_FILTER_CMDS - cmds.len())
+                } else { 0u64 }
+                if radius > 0.25 && cur.len() < page_limit {
+                    let cap = if cur.len() * 4u64 > page_limit { page_limit } else { cur.len() * 4u64 }
                     let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cap)
                     for c in move cur {
-                        if blurred.len() < MAX_FILTER_DRAW_CMDS {
+                        if blurred.len() + 18u64 <= page_limit {
                             match c {
                                 DrawCommand.FillRect { rect, radii, color } => {
                                     emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
@@ -10130,12 +10213,9 @@ priv fn run_paint_stack(
                 let filter_cmd_start = cmds.len()
                 let pushed_line_baseline = false
                 let pushed_bg_clip_text = false
-                if b.kind == BoxKind.TextLine && has_extra {
-                    let lbl = extras[b.extra_id.to_u64()].line_baseline_y
-                    if lbl >= 0.0 {
-                        line_baseline_stack.push(lbl)
-                        pushed_line_baseline = true
-                    }
+                if b.kind == BoxKind.TextLine && b.line_baseline > LINE_NONE {
+                    line_baseline_stack.push(b.rect.y + b.line_baseline)
+                    pushed_line_baseline = true
                 }
 
                 // R2-TXT-13: <fieldset> with <legend> insets the border/background top edge
@@ -10667,15 +10747,17 @@ priv fn evaluate_content_tokens(
     str_first: [(str, str)],
     str_last: [(str, str)],
 ) -> str {
-    let out = ""
+    let out_buf = std.bytes.Bytes.new()
     for i in 0..tokens.len() {
-        match tokens[i] {
-            ContentToken.Text { value } => out.push(value)
-            ContentToken.CounterPage => out.push(std.text.show(page_num))
-            ContentToken.CounterPages => out.push(std.text.show(total_pages))
+        let truncated = match tokens[i] {
+            ContentToken.Text { value } => push_capped_bytes(mut out_buf, value, MAX_STRING_SET_LEN)
+            ContentToken.CounterPage => push_capped_bytes(mut out_buf, std.text.show(page_num), MAX_STRING_SET_LEN)
+            ContentToken.CounterPages => push_capped_bytes(mut out_buf, std.text.show(total_pages), MAX_STRING_SET_LEN)
             ContentToken.Attr { name } => {
                 if name == "title" {
-                    out.push(doc_title)
+                    push_capped_bytes(mut out_buf, doc_title, MAX_STRING_SET_LEN)
+                } else {
+                    false
                 }
             }
             ContentToken.StringRef { name, policy } => {
@@ -10710,30 +10792,37 @@ priv fn evaluate_content_tokens(
                     }
                 }
                 if resolved is .Some(sval) {
-                    out.push(sval)
+                    push_capped_bytes(mut out_buf, sval, MAX_STRING_SET_LEN)
                 } else if name == "title" || name == "doctitle" || name == "heading" {
-                    out.push(doc_title)
+                    push_capped_bytes(mut out_buf, doc_title, MAX_STRING_SET_LEN)
+                } else {
+                    false
                 }
             }
             ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
                 if name == "page" {
-                    out.push(format_counter_value(style, page_num.to_i32()))
+                    push_capped_bytes(mut out_buf, format_counter_value(style, page_num.to_i32()), MAX_STRING_SET_LEN)
                 } else if name == "pages" {
-                    out.push(format_counter_value(style, total_pages.to_i32()))
+                    push_capped_bytes(mut out_buf, format_counter_value(style, total_pages.to_i32()), MAX_STRING_SET_LEN)
+                } else {
+                    false
                 }
             }
-            ContentToken.OpenQuote => out.push("\u{201C}")
-            ContentToken.CloseQuote => out.push("\u{201D}")
+            ContentToken.OpenQuote => push_capped_bytes(mut out_buf, "\u{201C}", MAX_STRING_SET_LEN)
+            ContentToken.CloseQuote => push_capped_bytes(mut out_buf, "\u{201D}", MAX_STRING_SET_LEN)
             ContentToken.NoOpenQuote
             | ContentToken.NoCloseQuote
             | ContentToken.Element { .. }
             | ContentToken.TargetCounter { .. }
             | ContentToken.TargetCounters { .. }
             | ContentToken.TargetText { .. }
-            | ContentToken.Leader { .. } => ()
+            | ContentToken.Leader { .. } => false
+        }
+        if truncated {
+            break
         }
     }
-    out
+    std.text.from_utf8_lossy(out_buf.view_of())
 }
 
 priv fn margin_box_region(
@@ -11291,7 +11380,7 @@ priv fn paginate_into_builders_impl(
                 if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                     applied_root_mt = true
                     let gap = cr_y - prev_end_y
-                    let first_top = if root_can_collapse_top && gap >= 0.0 {
+                    let first_top = if root_can_collapse_top {
                         collapse_margins(root_mt, gap)
                     } else {
                         root_mt + root_e.padding.top + root_e.border.top + gap
@@ -11321,7 +11410,7 @@ priv fn paginate_into_builders_impl(
                     let gap = child.rect.y - prev_end_y
                     if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                         applied_root_mt = true
-                        let first_top = if root_can_collapse_top && gap >= 0.0 {
+                        let first_top = if root_can_collapse_top {
                             collapse_margins(root_mt, gap)
                         } else {
                             root_mt + root_e.padding.top + root_e.border.top + gap
@@ -11937,7 +12026,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             let gap = child.rect.y - prev_end_y
             if !applied_root_mt && p.cur_page == 0u32 && p.page_is_empty {
                 applied_root_mt = true
-                let first_top = if root_can_collapse_top && gap >= 0.0 {
+                let first_top = if root_can_collapse_top {
                     collapse_margins(root_mt, gap)
                 } else {
                     root_mt + gap

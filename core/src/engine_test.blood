@@ -1904,6 +1904,145 @@ test "adversarial css selector backtracking nesting grid repeat filter string-se
     assert dom_foster.text_buf.len() < 50_000
 }
 
+test "adversarial security bypasses and v170 regression guards" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // S1 bypass: nested :is() and :has()-via-:is() share one selector budget & reject nested :has()
+    let p40 = ""
+    for _ in 0..40 { p40.push("<p>a</p>") }
+    let r_is = render_html_to_pdf(
+        "<style>p:is(p:is(p:is(p:is(p:is(p:is(p:is(p:is(:not(*) ~ p) ~ p) ~ p) ~ p) ~ p) ~ p) ~ p) ~ p){color:red}</style>$p40",
+        opts,
+    )
+    assert r_is.page_count >= 1u32
+    let r_has_is = render_html_to_pdf(
+        "<style>p:has(~ p:is(:has(~ p:is(:has(~ p:is(:has(~ p:is(:has(~ p:is(:has(~ :not(*)))))))))))) {color:red}</style>$p40",
+        opts,
+    )
+    assert r_has_is.page_count >= 1u32
+
+    // Reg 1: large document linear `~` (4,120 siblings) and 460-row table `:has()` still match cleanly
+    let dom_sib_src = "<h2>H</h2>"
+    for _ in 0..4120 { dom_sib_src.push("<p>p</p>") }
+    let dom_sib = parse_html(dom_sib_src)
+    let body_sib = dom_find_body(dom_sib)
+    let kids_sib = dom_sib.node_children(body_sib)
+    assert matches_selector(dom_sib, kids_sib[kids_sib.len() - 1], "h2 ~ p")
+
+    let tbl_rows = ""
+    for _ in 0..460 { tbl_rows.push("<tr><td>a</td><td>b</td><td>c</td><td>d</td></tr>\n") }
+    let dom_has = parse_html("<div class=\"wrap\"><table>$tbl_rows<tr class=\"end\"><td>E</td></tr></table></div>")
+    let wrap_id = dom_has.node_children(dom_find_body(dom_has))[0]
+    assert matches_selector(dom_has, wrap_id, "div.wrap:has(.end)")
+
+    // S3 bypass: blurred drop-shadow (blur > 0) across 30 sibling divs stays tightly bounded
+    let divs30 = ""
+    for _ in 0..30 { divs30.push("<div class=\"b\">ok</div>") }
+    let r_bds = render_html_to_pdf(
+        "<style>.b{width:40pt;height:20pt;background:#333;filter:drop-shadow(1px 1px 4px #000) drop-shadow(1px 1px 4px #000) drop-shadow(1px 1px 4px #000) drop-shadow(1px 1px 4px #000)}</style>$divs30",
+        opts,
+    )
+    assert r_bds.page_count >= 1u32
+    assert r_bds.pdf_bytes.len() < 1_000_000
+
+    // S4 bypass: extreme explicit grid-column / grid-row placement does not OOM
+    let r_grd = render_html_to_pdf(
+        "<style>.g{display:grid}.i{grid-column:20000;grid-row:20000}</style><div class=\"g\"><div class=\"i\">GRID20K</div></div>",
+        opts,
+    )
+    assert r_grd.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_grd.pdf_bytes.view_of(), "GRID20K")
+
+    // S5 bypass: repeated string(x) in @page margin box is capped
+    let srefs = ""
+    for _ in 0..200 { srefs.push("string(x) ") }
+    let a500 = ""
+    for _ in 0..500 { a500.push("A") }
+    let r_mcap = render_html_to_pdf(
+        "<style>@page{@top-center{content:$srefs}} p{string-set:x \"$a500\"}</style><p>hi</p>",
+        opts,
+    )
+    assert r_mcap.page_count == 1u32
+    assert r_mcap.pdf_bytes.len() < 100_000
+
+    // S8 bypass: 9-level nested SVG <pattern> terminates cleanly without Wasm stack overflow
+    let defs = "<pattern id=\"p0\" patternUnits=\"userSpaceOnUse\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></pattern>"
+    for i in 1..9 {
+        let prev = i - 1
+        defs.push("<pattern id=\"p$i\" patternUnits=\"userSpaceOnUse\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"url(#p$prev)\"/></pattern>")
+    }
+    let r_svg = render_html_to_pdf(
+        "<svg viewBox=\"0 0 10 10\" width=\"10\" height=\"10\"><defs>$defs</defs><rect width=\"10\" height=\"10\" fill=\"url(#p8)\"/></svg><p>SVG-PAT-OK</p>",
+        opts,
+    )
+    assert r_svg.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_svg.pdf_bytes.view_of(), "SVG-PAT-OK")
+
+    // R2: RTL and text-align:right running elements stay inside page bounds (not shifted off-page)
+    let r_rtl = render_html_to_pdf("""
+        <style>
+          @page { size: 400pt 300pt; margin: 40pt; @top-right { content: element(hdr); } }
+          body { direction: rtl; margin: 0; font: 10pt Helvetica; }
+          .hdr { position: running(hdr); }
+        </style>
+        <div class="hdr">RTLHDR</div>
+        <p>Body</p>
+    """, opts)
+    assert r_rtl.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_rtl.pdf_bytes.view_of(), "RTLHDR")
+    assert !engine_test_bytes_contains_ascii(r_rtl.pdf_bytes.view_of(), " 56")
+
+    // R4: inline style="float: footnote" in row 199 of a 200-row table is preserved (disables streaming)
+    let r200 = ""
+    for i in 0..199 { r200.push("<tr><td>Row $i</td></tr>") }
+    r200.push("<tr><td>Last<span style=\"float:footnote\">INLINE_FN_ROW199</span></td></tr>")
+    let r_sfn = render_html_to_pdf("<table><tbody>$r200</tbody></table>", opts)
+    assert r_sfn.page_count >= 2u32
+    assert engine_test_bytes_contains_ascii(r_sfn.pdf_bytes.view_of(), "INLINE_FN_ROW199")
+
+    // R5: string(chap, start) matches heading with default UA non-zero margin-top
+    let r_st = render_html_to_pdf("""
+        <style>
+          @page { size: A5; margin: 36pt; @top-center { content: "ST=" string(chap, start); font-size: 8pt; } }
+          h1 { string-set: chap content(); }
+        </style>
+        <h1>ChapterOne</h1><p>Body</p>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(r_st.pdf_bytes.view_of(), "(ST=ChapterOne)")
+
+    // R6: running element with BOTH counter(page) AND target-counter(..., page) resolves real page
+    let r_rt = render_html_to_pdf("""
+        <style>
+          @page { size: 300pt 200pt; margin: 30pt; @top-center { content: element(rh); } }
+          .rh { position: running(rh); font-size: 8pt; }
+          .rh::before { content: "P" counter(page) "/"; }
+          .rh::after { content: "E=" target-counter("#end", page); }
+        </style>
+        <div class="rh"></div>
+        <p>Page1</p>
+        <div style="break-before:page" id="end">Page2</div>
+    """, opts)
+    assert r_rt.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r_rt.pdf_bytes.view_of(), "P1/E=2")
+    assert engine_test_bytes_contains_ascii(r_rt.pdf_bytes.view_of(), "P2/E=2")
+    assert !engine_test_bytes_contains_ascii(r_rt.pdf_bytes.view_of(), "E=0")
+
+    // R7: target-text(..., before) evaluates target's counter() scope instead of caller's
+    let r_tt = render_html_to_pdf("""
+        <style>
+          body { counter-reset: ch; }
+          h2 { counter-increment: ch; }
+          h2::before { content: "Ch." counter(ch) " "; }
+          a::after { content: "[" target-text(attr(href), before) "]"; }
+        </style>
+        <p><a href="#c2">Link2</a></p>
+        <h2 id="c1">One</h2>
+        <h2 id="c2">Two</h2>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(r_tt.pdf_bytes.view_of(), "[Ch.2 ]")
+}
+
 
 
 

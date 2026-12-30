@@ -1086,7 +1086,7 @@ async function main() {
     assert.ok(text.includes('/Info '), 'Trailer must reference /Info dictionary');
     assert.ok(text.includes('/Title <FEFF'), 'Non-ASCII Turkish /Title must be UTF-16BE <FEFF...>');
     assert.ok(text.includes('/Author <FEFF'), 'Non-ASCII Turkish /Author must be UTF-16BE <FEFF...>');
-    assert.ok(text.includes('/Creator (bloodpdf 1.6.0)'), 'Missing /Creator metadata');
+    assert.ok(text.includes('/Creator (bloodpdf 1.7.0)'), 'Missing /Creator metadata');
   });
 
   // --------------------------------------------------------------------------
@@ -3542,6 +3542,33 @@ async function main() {
         engine._e = origExports;
       }
       assert.deepEqual(engine.render(html), baseline);
+
+      // 3. Failure or Wasm RuntimeError inside finally cleanup recovers cleanly without leaking templates/attachments
+      engine.registerAttachment({ name: 'persist.txt', data: new TextEncoder().encode('KEEP') });
+      const withPersist = engine.render(html);
+      const origExports2 = engine._e;
+      engine._e = {
+        ...origExports2,
+        bloodpdf_set_scale: () => -9,
+        bloodpdf_clear_attachments: () => {
+          throw new WebAssembly.RuntimeError('simulated finally trap');
+        },
+      };
+      try {
+        assert.throws(() => {
+          engine.render(html, {
+            attachments: [{ name: 'ephem-fin.txt', data: new TextEncoder().encode('NO-LEAK') }],
+            headerTemplate: '<div style="font-size:9pt">LEAK-FINALLY</div>',
+            lang: 'de-DE',
+            scale: 0.5,
+          });
+        }, BloodPdfError);
+      } finally {
+        // Recovery replaced this._e with a fresh instance already
+      }
+      const afterFinallyTrap = engine.render(html);
+      assert.deepEqual(afterFinallyTrap, withPersist);
+      assert.ok(!latin1.decode(afterFinallyTrap).includes('ephem-fin.txt'));
     } finally {
       engine.dispose();
     }

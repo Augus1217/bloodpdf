@@ -398,6 +398,7 @@ priv fn html_tag_flags(tag: str) -> u32 {
 priv struct HtmlBuilder {
     nodes: Vec<DomNode>
     last_child: Vec<u32>
+    prev_sibling: Vec<u32>
     attrs: Vec<DomAttr>
     text_buf: std.bytes.Bytes
     tag_pool: Vec<str>
@@ -484,6 +485,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
 
     let nodes: Vec<DomNode> = Vec.with_capacity<DomNode>(est_nodes)
     let last_child: Vec<u32> = Vec.with_capacity<u32>(est_nodes)
+    let prev_sibling: Vec<u32> = Vec.with_capacity<u32>(est_nodes)
     nodes.push(DomNode {
         parent: DOM_NONE
         first_child: DOM_NONE
@@ -495,11 +497,13 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         is_svg: false
     })
     last_child.push(DOM_NONE)
+    prev_sibling.push(DOM_NONE)
 
     let open_stack: Vec<u32> = [0u32]
     HtmlBuilder {
         nodes
         last_child
+        prev_sibling
         attrs: Vec.with_capacity<DomAttr>(est_attrs)
         text_buf: std.bytes.Bytes.with_capacity(est_text)
         tag_pool
@@ -594,6 +598,7 @@ priv fn HtmlBuilder.append_node(
     })
     b.last_child.push(DOM_NONE)
     let prev_last = b.last_child[p_idx]
+    b.prev_sibling.push(prev_last)
     if prev_last == DOM_NONE {
         b.nodes[p_idx].first_child = id
     } else {
@@ -657,19 +662,15 @@ priv fn HtmlBuilder.insert_node_before(
         is_svg
     })
     b.last_child.push(DOM_NONE)
+    let t_idx = target_id.to_u64()
+    let prev = b.prev_sibling[t_idx]
+    b.prev_sibling.push(prev)
+    b.prev_sibling[t_idx] = id
     let p_idx = parent_id.to_u64()
-    if b.nodes[p_idx].first_child == target_id {
+    if prev == DOM_NONE {
         b.nodes[p_idx].first_child = id
     } else {
-        let cur = b.nodes[p_idx].first_child
-        while cur != DOM_NONE {
-            let nxt = b.nodes[cur.to_u64()].next_sibling
-            if nxt == target_id {
-                b.nodes[cur.to_u64()].next_sibling = id
-                break
-            }
-            cur = nxt
-        }
+        b.nodes[prev.to_u64()].next_sibling = id
     }
     id
 }
@@ -1716,10 +1717,15 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
             // Ignore repeated document wrappers, but still parse their contents
             // (including style blocks) in source order.
-            if !in_svg && tag_lower.len() == 4
-                && (tag_lower == "html" || tag_lower == "head" || tag_lower == "body")
-                && p.builder.document_body_depth() > 0
-            {
+            let drop_dup_wrapper = !in_svg && tag_lower.len() == 4
+                && (
+                    ((tag_lower == "html" || tag_lower == "head" || tag_lower == "body")
+                        && p.builder.document_body_depth() > 0)
+                    || (tag_lower == "html"
+                        && p.builder.open_stack.len() >= 2
+                        && p.builder.tag_pool[p.builder.nodes[p.builder.open_stack[1].to_u64()].tag_id.to_u64()] == "html")
+                )
+            if drop_dup_wrapper {
                 p.builder.attrs.truncate(attr_start.to_u64())
                 p.builder.text_buf.truncate(text_start)
                 continue
@@ -1897,6 +1903,7 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
     if mark.nodes_len <= p.builder.nodes.len() {
         p.builder.nodes.truncate(mark.nodes_len)
         p.builder.last_child.truncate(mark.nodes_len)
+        p.builder.prev_sibling.truncate(mark.nodes_len)
     }
     if mark.attrs_len <= p.builder.attrs.len() {
         p.builder.attrs.truncate(mark.attrs_len)
