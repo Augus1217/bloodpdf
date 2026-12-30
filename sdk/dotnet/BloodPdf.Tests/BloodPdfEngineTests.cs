@@ -411,4 +411,75 @@ public sealed class BloodPdfEngineTests
             Assert.Equal(expected, custom.Render(html, options));
         Assert.Equal(expected, embedded.Render(html, options));
     }
+
+    [Fact]
+    public void PdfA3aWithAttachmentAndPdfUa1MatchNativeCli()
+    {
+        using var engine = new BloodPdfEngine();
+        var fontPath = FontPath("IBMPlexSans-Regular.ttf");
+        engine.RegisterFont("IBM Plex Sans", File.ReadAllBytes(fontPath));
+
+        const string html =
+            "<!doctype html><html lang=\"en-US\"><head><title>Invoice 2026</title></head>" +
+            "<body style=\"font-family:'IBM Plex Sans',sans-serif\"><h1>Invoice</h1>" +
+            "<p>See <a href=\"https://example.org\">details</a>.</p></body></html>";
+        var xmlBytes = Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Invoice><ID>2026</ID></Invoice>");
+
+        var res = engine.RenderDetailed(html, new RenderOptions
+        {
+            PdfStandard = PdfStandard.PdfA3a,
+            CreationDate = "2026-04-01T08:30:00Z",
+            Attachments = new[]
+            {
+                new PdfAttachment("factur-x.xml", xmlBytes, "text/xml", "factur-x.xml", AfRelationship.Alternative),
+            },
+        });
+
+        AssertValidPdf17(res.Pdf);
+        Assert.Empty(res.Warnings);
+        var text = Encoding.Latin1.GetString(res.Pdf);
+        foreach (var marker in new[]
+        {
+            "/GTS_PDFA1",
+            "<pdfaid:part>3</pdfaid:part>",
+            "<pdfaid:conformance>A</pdfaid:conformance>",
+            "/AFRelationship /Alternative",
+            "/EmbeddedFiles",
+            "/AF [",
+            "/StructTreeRoot",
+            "/ID [<",
+        })
+        {
+            Assert.Contains(marker, text, StringComparison.Ordinal);
+        }
+
+        var xmlTmp = Path.Combine(Path.GetTempPath(), $"bloodpdf-test-{Guid.NewGuid():N}.xml");
+        try
+        {
+            File.WriteAllBytes(xmlTmp, xmlBytes);
+            var cliPdf = RenderViaNativeCli(
+                html,
+                "--font", $"IBM Plex Sans={fontPath}",
+                "--pdf-standard", "pdfa-3a",
+                "--creation-date", "2026-04-01T08:30:00Z",
+                "--attach", $"{xmlTmp}:factur-x.xml:text/xml:alternative");
+            Assert.Equal(Sha256Hex(res.Pdf), Sha256Hex(cliPdf));
+        }
+        finally
+        {
+            if (File.Exists(xmlTmp)) File.Delete(xmlTmp);
+        }
+
+        // Per-render attachments do not leak into subsequent PDF/UA-1 render
+        var ua = engine.RenderDetailed(html, new RenderOptions
+        {
+            PdfStandard = PdfStandard.PdfUa1,
+            Lang = "de-DE",
+        });
+        AssertValidPdf17(ua.Pdf);
+        var uaText = Encoding.Latin1.GetString(ua.Pdf);
+        Assert.Contains("<pdfuaid:part>1</pdfuaid:part>", uaText, StringComparison.Ordinal);
+        Assert.Contains("/Lang (de-DE)", uaText, StringComparison.Ordinal);
+        Assert.DoesNotContain("/EmbeddedFiles", uaText, StringComparison.Ordinal);
+    }
 }

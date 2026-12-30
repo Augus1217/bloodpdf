@@ -3320,6 +3320,113 @@ async function main() {
     }
   });
 
+  await test('ISO PDF/A-2, PDF/A-3 (Factur-X /AF attachments), and PDF/UA-1 compliance & determinism', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const fontPath = new URL('../../web/fonts/IBMPlexSans-Regular.ttf', import.meta.url);
+      const ttfBytes = new Uint8Array(readFileSync(fontPath));
+      engine.registerFont({ family: 'IBM Plex Sans', data: ttfBytes });
+
+      const html =
+        '<!doctype html><html lang="en-US"><head><title>Invoice 2026-001</title>' +
+        '<meta name="author" content="BloodPDF QA"></head>' +
+        '<body style="font-family:\'IBM Plex Sans\',sans-serif">' +
+        '<h1>Invoice #2026-001</h1><p>Visit <a href="https://example.org">portal</a>.</p>' +
+        '</body></html>';
+      const facturX = '<?xml version="1.0" encoding="UTF-8"?><Invoice><ID>2026-001</ID></Invoice>';
+      const latin1 = new TextDecoder('latin1');
+
+      // 1. PDF/A-3a with Factur-X XML attachment
+      const a3 = engine.renderDetailed(html, {
+        compress: false,
+        pdfStandard: 'pdfa-3a',
+        creationDate: '2026-05-01T10:00:00Z',
+        attachments: [
+          {
+            name: 'factur-x.xml',
+            data: facturX,
+            mimeType: 'text/xml',
+            description: 'Factur-X XML Invoice',
+            relationship: 'alternative',
+          },
+        ],
+      });
+      assertValidPdf(a3.pdf, 'PDF/A-3a');
+      assert.deepEqual(a3.warnings, [], 'PDF/A-3a with embedded TTF must produce zero warnings');
+      const a3Text = latin1.decode(a3.pdf);
+      for (const marker of [
+        '/GTS_PDFA1',
+        '/DestOutputProfile ',
+        '<pdfaid:part>3</pdfaid:part>',
+        '<pdfaid:conformance>A</pdfaid:conformance>',
+        '<xmp:CreateDate>2026-05-01T10:00:00Z</xmp:CreateDate>',
+        '/CreationDate (D:20260501100000Z)',
+        '/Group << /Type /Group /S /Transparency /CS /DeviceRGB >>',
+        '/F 4 /Border [0 0 0]',
+        '/Type /EmbeddedFile /Subtype /text#2Fxml',
+        '/AFRelationship /Alternative',
+        '/EmbeddedFiles << /Names [',
+        '/AF [',
+        '/StructTreeRoot ',
+        '/ID [<',
+      ]) {
+        assert.ok(a3Text.includes(marker), `PDF/A-3a missing marker: ${marker}`);
+      }
+
+      // 2. Determinism: identical call produces byte-for-byte identical output
+      const a3Again = engine.renderDetailed(html, {
+        compress: false,
+        pdfStandard: 'pdfa-3a',
+        creationDate: '2026-05-01T10:00:00Z',
+        attachments: [
+          {
+            name: 'factur-x.xml',
+            data: facturX,
+            mimeType: 'text/xml',
+            description: 'Factur-X XML Invoice',
+            relationship: 'alternative',
+          },
+        ],
+      });
+      assert.deepEqual(a3Again.pdf, a3.pdf, 'PDF/A-3a output must be 100% deterministic');
+
+      // 3. Per-render attachments do NOT leak into the next render
+      const plain = engine.renderDetailed(html, { compress: false });
+      assertValidPdf(plain.pdf, 'Plain after PDF/A-3a');
+      const plainText = latin1.decode(plain.pdf);
+      assert.ok(!plainText.includes('/EmbeddedFiles'), 'Per-render attachments must not leak');
+      assert.ok(!plainText.includes('/GTS_PDFA1'), 'pdfStandard must not leak across renders');
+
+      // 4. PDF/A-2b rejects attachments with a clear warning
+      const a2 = engine.renderDetailed(html, {
+        compress: false,
+        pdfStandard: 'pdfa-2b',
+        attachments: [{ name: 'extra.xml', data: '<x/>' }],
+      });
+      assertValidPdf(a2.pdf, 'PDF/A-2b');
+      assert.ok(
+        a2.warnings.some((w) => w.includes('PDF/A-2 forbids')),
+        `Expected PDF/A-2 attachment warning, got: ${JSON.stringify(a2.warnings)}`
+      );
+      assert.ok(!latin1.decode(a2.pdf).includes('/EmbeddedFiles'), 'PDF/A-2b must skip forbidden attachments');
+
+      // 5. PDF/UA-1 auto-enables tagging and emits pdfuaid:part=1
+      const ua = engine.renderDetailed('<p style="font-family:\'IBM Plex Sans\',sans-serif">Accessible</p>', {
+        compress: false,
+        pdfStandard: 'pdfua-1',
+        lang: 'fr-FR',
+      });
+      assertValidPdf(ua.pdf, 'PDF/UA-1');
+      const uaText = latin1.decode(ua.pdf);
+      assert.ok(uaText.includes('<pdfuaid:part>1</pdfuaid:part>'), 'PDF/UA-1 missing pdfuaid:part');
+      assert.ok(uaText.includes('/StructTreeRoot '), 'PDF/UA-1 must auto-enable tagging');
+      assert.ok(uaText.includes('/Lang (fr-FR)'), 'PDF/UA-1 must respect lang option');
+      assert.ok(uaText.includes('/ViewerPreferences << /DisplayDocTitle true >>'), 'PDF/UA-1 missing DisplayDocTitle');
+    } finally {
+      engine.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 

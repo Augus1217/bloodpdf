@@ -9,6 +9,31 @@ export type WasmSource =
 
 export type PageSizeName = 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5';
 
+export type PdfStandard =
+  | 'none'
+  | 'pdfa-2b'
+  | 'pdfa-2u'
+  | 'pdfa-2a'
+  | 'pdfa-3b'
+  | 'pdfa-3u'
+  | 'pdfa-3a'
+  | 'pdfua-1';
+
+export type AfRelationship =
+  | 'data'
+  | 'source'
+  | 'alternative'
+  | 'supplement'
+  | 'unspecified';
+
+export interface PdfAttachment {
+  name: string;
+  data: Uint8Array | ArrayBuffer | ArrayBufferView | string;
+  mimeType?: string;
+  description?: string;
+  relationship?: AfRelationship;
+}
+
 export interface CustomPageSize {
   width: number | string;
   height: number | string;
@@ -93,6 +118,14 @@ export interface RenderOptions {
   compress?: boolean;
   /** Include PDF structure tags for assistive technology (default: false). */
   tagged?: boolean;
+  /** ISO PDF standard compliance profile (e.g. `'pdfa-2b'`, `'pdfa-3a'`, `'pdfua-1'`). */
+  pdfStandard?: PdfStandard;
+  /** Embedded file attachments (`/EmbeddedFiles` + `/AF`) to include in this render. */
+  attachments?: PdfAttachment[];
+  /** Optional deterministic ISO-8601 UTC timestamp (default: `'2026-01-01T00:00:00Z'`). */
+  creationDate?: string;
+  /** Optional BCP-47 document language override (e.g. `'en-US'`, `'de-DE'`). */
+  lang?: string;
   margin?: MarginOption;
   /**
    * HTML printed in the top margin of every page, with the meaning Puppeteer and Playwright give it.
@@ -160,6 +193,8 @@ export class BloodPdfEngine {
   clearFonts(): void;
   registerImage(name: string, data: Uint8Array | ArrayBuffer | ArrayBufferView): number;
   clearImages(): void;
+  registerAttachment(attachment: PdfAttachment): number;
+  clearAttachments(): void;
   reset(): void;
   render(html: string, options?: RenderOptions): Uint8Array;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;

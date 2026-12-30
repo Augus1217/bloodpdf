@@ -265,6 +265,72 @@ class BloodPdfPythonTests(unittest.TestCase):
         self.assertEqual(len(sdk_pdf), len(cli_pdf))
         self.assertEqual(sha256_hex(sdk_pdf), sha256_hex(cli_pdf))
 
+    def test_pdfa3a_facturx_and_pdfua1_match_native_cli(self) -> None:
+        html = """<!doctype html><html lang="en-US"><head><title>Invoice 2026</title></head>
+        <body style="font-family:'IBM Plex Sans',sans-serif">
+        <h1>Invoice</h1><p>Visit <a href="https://example.org">site</a>.</p></body></html>"""
+        regular = self._font_path("IBMPlexSans-Regular.ttf")
+        xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?><Invoice><ID>2026</ID></Invoice>'
+
+        with bloodpdf.Engine() as engine:
+            engine.register_font("IBM Plex Sans", regular.read_bytes(), weight=400, italic=False)
+            res = engine.render_detailed(
+                html,
+                pdf_standard="pdfa-3a",
+                creation_date="2026-04-01T08:30:00Z",
+                attachments=[
+                    bloodpdf.PdfAttachment(
+                        name="factur-x.xml",
+                        data=xml_bytes,
+                        mime_type="text/xml",
+                        description="factur-x.xml",
+                        relationship="alternative",
+                    )
+                ],
+            )
+            self.assertValidPdf17(res.pdf)
+            self.assertEqual(res.warnings, [])
+            text = res.pdf.decode("latin1")
+            for marker in (
+                "/GTS_PDFA1",
+                "<pdfaid:part>3</pdfaid:part>",
+                "<pdfaid:conformance>A</pdfaid:conformance>",
+                "/AFRelationship /Alternative",
+                "/EmbeddedFiles",
+                "/AF [",
+                "/StructTreeRoot",
+                "/ID [<",
+            ):
+                self.assertIn(marker, text)
+
+            # Verify exact SHA-256 parity with native CLI!
+            with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tf:
+                tf.write(xml_bytes)
+                xml_path = tf.name
+            try:
+                cli_pdf = self._render_via_native_cli(
+                    html,
+                    "--font",
+                    f"IBM Plex Sans={regular}",
+                    "--pdf-standard",
+                    "pdfa-3a",
+                    "--creation-date",
+                    "2026-04-01T08:30:00Z",
+                    "--attach",
+                    f"{xml_path}:factur-x.xml:text/xml:alternative",
+                )
+            finally:
+                os.unlink(xml_path)
+            self.assertEqual(sha256_hex(res.pdf), sha256_hex(cli_pdf))
+
+            # Verify per-render attachment does not leak & PDF/UA-1 works
+            ua = engine.render_detailed(html, pdf_standard="pdfua-1", lang="de-DE")
+            self.assertValidPdf17(ua.pdf)
+            ua_text = ua.pdf.decode("latin1")
+            self.assertIn("<pdfuaid:part>1</pdfuaid:part>", ua_text)
+            self.assertIn("/Lang (de-DE)", ua_text)
+            self.assertNotIn("/EmbeddedFiles", ua_text)
+
 
 if __name__ == "__main__":
     unittest.main()

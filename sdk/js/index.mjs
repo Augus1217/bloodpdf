@@ -226,6 +226,119 @@ function resolveFontItalic(font) {
 }
 
 /**
+ * Normalize a PDF standard identifier into the Wasm ABI code (0..7).
+ * @param {string | undefined | null} standard
+ * @returns {number}
+ */
+function normalizePdfStandard(standard) {
+  if (standard === undefined || standard === null || standard === '') return 0;
+  if (typeof standard !== 'string') {
+    throw new TypeError(`Invalid pdfStandard: expected string, got ${typeof standard}`);
+  }
+  switch (standard.trim().toLowerCase()) {
+    case 'none':
+      return 0;
+    case 'pdfa-2b':
+    case 'pdf/a-2b':
+    case 'pdfa2b':
+    case '2b':
+      return 1;
+    case 'pdfa-2u':
+    case 'pdf/a-2u':
+    case 'pdfa2u':
+    case '2u':
+      return 2;
+    case 'pdfa-2a':
+    case 'pdf/a-2a':
+    case 'pdfa2a':
+    case '2a':
+      return 3;
+    case 'pdfa-3b':
+    case 'pdf/a-3b':
+    case 'pdfa3b':
+    case '3b':
+      return 4;
+    case 'pdfa-3u':
+    case 'pdf/a-3u':
+    case 'pdfa3u':
+    case '3u':
+      return 5;
+    case 'pdfa-3a':
+    case 'pdf/a-3a':
+    case 'pdfa3a':
+    case '3a':
+      return 6;
+    case 'pdfua-1':
+    case 'pdf/ua-1':
+    case 'pdfua1':
+    case 'ua1':
+    case 'ua-1':
+      return 7;
+    default:
+      throw new TypeError(
+        `Unsupported pdfStandard: "${standard}" (expected none, pdfa-2b, pdfa-2u, pdfa-2a, pdfa-3b, pdfa-3u, pdfa-3a, or pdfua-1)`
+      );
+  }
+}
+
+/**
+ * Normalize an Associated File `/AFRelationship` value into the Wasm ABI code (0..4).
+ * @param {string | undefined | null} rel
+ * @returns {number}
+ */
+function normalizeAfRelationship(rel) {
+  if (rel === undefined || rel === null || rel === '') return 0;
+  if (typeof rel !== 'string') {
+    throw new TypeError(`Invalid attachment relationship: expected string, got ${typeof rel}`);
+  }
+  switch (rel.trim().toLowerCase()) {
+    case 'data':
+      return 0;
+    case 'source':
+      return 1;
+    case 'alternative':
+      return 2;
+    case 'supplement':
+      return 3;
+    case 'unspecified':
+      return 4;
+    default:
+      throw new TypeError(
+        `Unsupported attachment relationship: "${rel}" (expected data, source, alternative, supplement, or unspecified)`
+      );
+  }
+}
+
+function inferAttachmentMimeType(name) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.xml')) return 'text/xml';
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  return 'application/octet-stream';
+}
+
+function normalizeAttachmentDescriptor(att) {
+  if (!att || typeof att !== 'object') {
+    throw new TypeError('Attachment must be an object with { name, data }');
+  }
+  if (typeof att.name !== 'string' || att.name.trim().length === 0) {
+    throw new TypeError('Attachment requires a non-empty `name` string');
+  }
+  const name = att.name.trim();
+  const data =
+    typeof att.data === 'string' ? textEncoder.encode(att.data) : toUint8Array(att.data).slice();
+  const mimeType =
+    typeof att.mimeType === 'string' && att.mimeType.trim().length > 0
+      ? att.mimeType.trim()
+      : inferAttachmentMimeType(name);
+  const description = typeof att.description === 'string' ? att.description.trim() : '';
+  const relationship = normalizeAfRelationship(att.relationship);
+  return { name, mimeType, description, relationship, data };
+}
+
+/**
  * Load `bloodpdf.wasm` from bytes, `WebAssembly.Module`, `Response`, `URL`, file path,
  * or auto-discovered local/bundled path across Node.js, Browser, Cloudflare Workers, Deno, and Bun.
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView | WebAssembly.Module | URL | Response | string} [source]
@@ -646,6 +759,8 @@ export class BloodPdfEngine {
     this._registeredFonts = [];
     /** @type {Array<{ name: string, data: Uint8Array }>} */
     this._registeredImages = [];
+    /** @type {Array<{ name: string, mimeType: string, description: string, relationship: number, data: Uint8Array }>} */
+    this._registeredAttachments = [];
 
     this._handle = this._e.bloodpdf_create();
     if (this._handle === 0n) {
@@ -694,6 +809,9 @@ export class BloodPdfEngine {
       }
       for (const img of this._registeredImages) {
         this._registerImageOnHandle(this._handle, img.name, img.data);
+      }
+      for (const att of this._registeredAttachments) {
+        this._registerAttachmentOnHandle(this._handle, att);
       }
     } catch {
       // Keep the freshly allocated handle usable even if a cached asset could not be restored.
@@ -1123,7 +1241,102 @@ export class BloodPdfEngine {
   }
 
   /**
-   * Reset this engine instance (clears registered fonts, images, cached output, and diagnostics).
+   * Register an embedded file attachment on a specific engine handle.
+   * @param {bigint} handle
+   * @param {{ name: string, mimeType: string, description: string, relationship: number, data: Uint8Array }} att
+   * @returns {number}
+   */
+  _registerAttachmentOnHandle(handle, att) {
+    if (typeof this._e.bloodpdf_register_attachment !== 'function') {
+      throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_register_attachment');
+    }
+    const nameSlice = this._writeBytes(textEncoder.encode(att.name));
+    const mimeSlice = this._writeBytes(textEncoder.encode(att.mimeType));
+    const descSlice = this._writeBytes(textEncoder.encode(att.description));
+    const dataSlice = this._writeBytes(att.data);
+    let trapped = false;
+    try {
+      const rc = Number(
+        this._e.bloodpdf_register_attachment(
+          handle,
+          nameSlice.ptr,
+          nameSlice.len,
+          mimeSlice.ptr,
+          mimeSlice.len,
+          descSlice.ptr,
+          descSlice.len,
+          att.relationship,
+          dataSlice.ptr,
+          dataSlice.len
+        )
+      );
+      if (rc < 0) {
+        const msg = this._readError(handle);
+        throw new BloodPdfError(msg || `bloodpdf_register_attachment failed (${rc})`, { code: rc });
+      }
+      return rc;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+      }
+      throw err;
+    } finally {
+      if (!trapped) {
+        this._freeSlice(dataSlice);
+        this._freeSlice(descSlice);
+        this._freeSlice(mimeSlice);
+        this._freeSlice(nameSlice);
+      }
+    }
+  }
+
+  /**
+   * Register an embedded file attachment (`/EmbeddedFiles` + `/AF`) persistently on this engine.
+   * @param {{ name: string, data: Uint8Array | ArrayBuffer | ArrayBufferView | string, mimeType?: string, description?: string, relationship?: string }} attachment
+   * @returns {number} Total registered attachments on this engine
+   */
+  registerAttachment(attachment) {
+    this._ensureActive();
+    const desc = normalizeAttachmentDescriptor(attachment);
+    try {
+      const rc = this._registerAttachmentOnHandle(this._handle, desc);
+      this._checkMemoryLimit(this._maxMemoryBytes);
+      this._registeredAttachments.push(desc);
+      return rc;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this._recoverFromTrap(err);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Remove all persistently registered embedded file attachments from this engine.
+   */
+  clearAttachments() {
+    this._ensureActive();
+    if (typeof this._e.bloodpdf_clear_attachments !== 'function') {
+      this._registeredAttachments = [];
+      return;
+    }
+    try {
+      const rc = Number(this._e.bloodpdf_clear_attachments(this._handle));
+      if (rc < 0) {
+        throw new BloodPdfError(`bloodpdf_clear_attachments failed (${rc})`, { code: rc });
+      }
+      this._registeredAttachments = [];
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this._registeredAttachments = [];
+        this._recoverFromTrap(err);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Reset this engine instance (clears registered fonts, images, attachments, cached output, and diagnostics).
    */
   reset() {
     this._ensureActive();
@@ -1134,10 +1347,12 @@ export class BloodPdfEngine {
       }
       this._registeredFonts = [];
       this._registeredImages = [];
+      this._registeredAttachments = [];
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) {
         this._registeredFonts = [];
         this._registeredImages = [];
+        this._registeredAttachments = [];
         this._recoverFromTrap(err);
       }
       throw err;
@@ -1198,8 +1413,17 @@ export class BloodPdfEngine {
     const extraCss = preprocessFontsSync(rawExtraCss, activeFontDecoder);
     const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
     const margin = parseMargin(options.margin);
+    const pdfStandardCode = normalizePdfStandard(options.pdfStandard);
     const renderFlags =
-      (options.landscape ? 1 : 0) | (options.compress === false ? 2 : 0) | (options.tagged === true ? 4 : 0);
+      (options.landscape ? 1 : 0) |
+      (options.compress === false ? 2 : 0) |
+      (options.tagged === true ? 4 : 0) |
+      ((pdfStandardCode & 0xf) << 3);
+    const perCallAttachments = Array.isArray(options.attachments)
+      ? options.attachments.map(normalizeAttachmentDescriptor)
+      : [];
+    const creationDate = typeof options.creationDate === 'string' ? options.creationDate.trim() : '';
+    const lang = typeof options.lang === 'string' ? options.lang.trim() : '';
 
     // If per-call `options.fonts` are passed, use a dedicated ephemeral handle so
     // persistent fonts registered via `engine.registerFont()` are never clobbered.
@@ -1209,6 +1433,9 @@ export class BloodPdfEngine {
     let cssSlice = { ptr: 0, len: 0, allocLen: 0 };
     let headerSlice = { ptr: 0, len: 0, allocLen: 0 };
     let footerSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let dateSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let langSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let addedPerCallAttachments = false;
     let trapped = false;
 
     try {
@@ -1224,6 +1451,16 @@ export class BloodPdfEngine {
         for (const img of this._registeredImages) {
           this._registerImageOnHandle(handle, img.name, img.data);
         }
+        for (const att of this._registeredAttachments) {
+          this._registerAttachmentOnHandle(handle, att);
+        }
+      }
+
+      if (perCallAttachments.length > 0) {
+        for (const att of perCallAttachments) {
+          this._registerAttachmentOnHandle(handle, att);
+        }
+        addedPerCallAttachments = true;
       }
 
       htmlSlice = this._writeString(preparedHtml);
@@ -1243,6 +1480,25 @@ export class BloodPdfEngine {
         );
         if (set < 0) {
           throw new BloodPdfError(`bloodpdf_set_page_templates failed (${set})`, { code: set });
+        }
+      }
+
+      if ((creationDate || lang) && typeof this._e.bloodpdf_set_document_options === 'function') {
+        dateSlice = this._writeString(creationDate);
+        langSlice = this._writeString(lang);
+        const setDoc = Number(
+          this._e.bloodpdf_set_document_options(
+            handle,
+            dateSlice.ptr,
+            dateSlice.len,
+            langSlice.ptr,
+            langSlice.len
+          )
+        );
+        if (setDoc < 0) {
+          throw new BloodPdfError(`bloodpdf_set_document_options failed (${setDoc})`, {
+            code: setDoc,
+          });
         }
       }
 
@@ -1327,12 +1583,19 @@ export class BloodPdfEngine {
       throw err;
     } finally {
       if (!trapped) {
+        this._freeSlice(langSlice);
+        this._freeSlice(dateSlice);
         this._freeSlice(footerSlice);
         this._freeSlice(headerSlice);
         this._freeSlice(cssSlice);
         this._freeSlice(htmlSlice);
         if (perCallFonts && handle !== 0n) {
           this._e.bloodpdf_destroy(handle);
+        } else if (addedPerCallAttachments && handle !== 0n) {
+          this._e.bloodpdf_clear_attachments(handle);
+          for (const att of this._registeredAttachments) {
+            this._registerAttachmentOnHandle(handle, att);
+          }
         }
       }
     }
@@ -1429,6 +1692,7 @@ export class BloodPdfEngine {
       this._handle = 0n;
       this._registeredFonts = [];
       this._registeredImages = [];
+      this._registeredAttachments = [];
       this._disposed = true;
     }
   }

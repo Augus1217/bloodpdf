@@ -2745,9 +2745,13 @@ priv fn font_push_hex4(mut out: std.bytes.Bytes, v: u16) {
 }
 
 pub fn build_to_unicode_cmap(entries: [GlyphUnicodeEntry]) -> str {
-    // Sort by GID ascending for determinism
+    // Sort by GID ascending for determinism and exclude invalid Unicode values
     let sorted: Vec<GlyphUnicodeEntry> = Vec.with_capacity<GlyphUnicodeEntry>(entries.len())
     for i in 0..entries.len() {
+        let cp = entries[i].codepoint
+        if cp == 0u32 || cp == 0xFEFFu32 || cp == 0xFFFEu32 || cp == 0xFFFFu32 || cp == COMPOSITE_ONLY_CP {
+            continue
+        }
         sorted.push(entries[i])
     }
     for i in 1..sorted.len() {
@@ -2814,6 +2818,7 @@ priv const COMPOSITE_ONLY_CP: u32 = 0xFFFF_FFFFu32
 priv struct RegisteredTtf {
     has_emoji: bool = false
     color: bool = false
+    forbid_notdef: bool = false
     id: u32
     family_lower: str
     family_orig: str
@@ -3058,6 +3063,7 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
         }
     }
     for i in 0..reg.ttfs.len() {
+        reg.ttfs[i].forbid_notdef = false
         if reg.ttfs[i].used || reg.ttfs[i].new_to_orig.len() > 1 {
             let m = Map.new<u32, u32>()
             m.insert(0u32, 0u32)
@@ -5371,7 +5377,41 @@ priv fn font_assign_alias_gid(mut entry: RegisteredTtf, orig_gid: u16, cp: u32, 
 priv fn font_assign_subset_orig_gid_w(mut entry: RegisteredTtf, orig_gid: u16, cp: u32, adv_ov: u16) -> u16 {
     if orig_gid == 0u16 {
         entry.used = true
-        return 0u16
+        if !entry.forbid_notdef {
+            return 0u16
+        }
+        // ISO 19005-2 §6.2.11.8 & ISO 14289-1 §7.21.8 forbid referencing .notdef (GID 0).
+        // Substitute a non-zero simple glyph outline while preserving the Unicode mapping.
+        let fb_orig = ttf_cmap_lookup(entry.ttf, 0xFFFDu32)
+        if fb_orig != 0u16 && !font_composite_components(entry.ttf, fb_orig).is_empty() {
+            fb_orig = 0u16
+        }
+        if fb_orig == 0u16 {
+            fb_orig = ttf_cmap_lookup(entry.ttf, 0x003Fu32) // '?'
+            if fb_orig != 0u16 && !font_composite_components(entry.ttf, fb_orig).is_empty() {
+                fb_orig = 0u16
+            }
+        }
+        if fb_orig == 0u16 {
+            fb_orig = ttf_cmap_lookup(entry.ttf, 0x0020u32) // ' '
+            if fb_orig != 0u16 && !font_composite_components(entry.ttf, fb_orig).is_empty() {
+                fb_orig = 0u16
+            }
+        }
+        if fb_orig == 0u16 {
+            fb_orig = 0xFFFFu16
+        }
+        let uni_cp = if cp != 0u32 && cp != 0xFEFFu32 && cp != 0xFFFEu32 && cp != 0xFFFFu32 && cp != COMPOSITE_ONLY_CP {
+            cp
+        } else {
+            0x003Fu32
+        }
+        let ng = font_assign_alias_gid(mut entry, fb_orig, uni_cp, adv_ov)
+        if ng != 0u16 && !entry.mapped_gids[ng.to_u64()] {
+            entry.mapped_gids[ng.to_u64()] = true
+            entry.to_unicode.push(GlyphUnicodeEntry { gid: ng, codepoint: uni_cp })
+        }
+        return ng
     }
     let new_gid: u16 = if orig_gid == 0xFFFFu16 {
         // Sentinel empty-outline baseline mark / spacer GID (S1 Pass 1)
@@ -5954,7 +5994,26 @@ pub fn FontRegistry.shape_run_into(
     run_idx
 }
 
+pub fn FontRegistry.set_forbid_notdef(mut reg: FontRegistry, enabled: bool) -> () {
+    for i in 0..reg.ttfs.len() {
+        reg.ttfs[i].forbid_notdef = enabled
+    }
+}
+
+pub fn FontRegistry.has_used_std14(reg: FontRegistry) -> bool {
+    for i in 0u64..14u64 {
+        if reg.std14_used[i] {
+            return true
+        }
+    }
+    false
+}
+
 pub fn FontRegistry.finalize_resources(reg: FontRegistry) -> Vec<PdfFontResource> {
+    reg.finalize_resources_ex(true)
+}
+
+pub fn FontRegistry.finalize_resources_ex(reg: FontRegistry, allow_std14_fallback: bool) -> Vec<PdfFontResource> {
     let out: Vec<PdfFontResource> = []
 
     // 1. Standard 14 fonts that were used
@@ -6025,8 +6084,8 @@ pub fn FontRegistry.finalize_resources(reg: FontRegistry) -> Vec<PdfFontResource
         })
     }
 
-    // Guarantee at least Helvetica (id 0) if no text was emitted
-    if out.is_empty() {
+    // Guarantee at least Helvetica (id 0) if no text was emitted (skipped for PDF/A/UA where unembedded fonts are forbidden)
+    if out.is_empty() && allow_std14_fallback {
         out.push(PdfFontResource {
             id: 0
             name: "Helvetica"

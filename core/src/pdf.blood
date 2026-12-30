@@ -2555,8 +2555,15 @@ priv fn emit_text_run(
     // Paths cannot appear inside BT/ET. Flush them with the current text
     // object to keep relative Td positions and their rounding unchanged.
     if !run.color_layers.is_empty() {
+        let mark_art = tr.tagged && !tr.in_figure
+        if mark_art {
+            st.glyph_paint.push_str("/Artifact BMC\n")
+        }
         for i in 0..run.color_layers.len() {
             emit_vector_path(mut w, mut tr, mut st.glyph_paint, run.color_layers[i], page_h)
+        }
+        if mark_art {
+            st.glyph_paint.push_str("EMC\n")
         }
         if !st.in_text {
             s.push_bytes(st.glyph_paint.view_of())
@@ -3304,6 +3311,7 @@ pub fn PageStreamEncoder.begin_page(mut enc: PageStreamEncoder, fonts_reg: FontR
         tt_end += 1u32
     }
     enc.tt_end_id = tt_end
+    enc.tr.in_figure = false
     enc.tr.owners.truncate(0u64)
     enc.tr.gs_list.truncate(0u64)
     enc.tr.gs_obj_ids.truncate(0u64)
@@ -3859,7 +3867,7 @@ priv fn emit_outlines_heights(
 // Top-Level PDF Serialization (`write_pdf` & `write_pdf_compressed`)
 // ============================================================================
 
-priv fn build_info_dict_bytes(meta: DocumentMeta) -> Vec<u8> {
+priv fn build_info_dict_bytes(meta: DocumentMeta, pdf_date: str) -> Vec<u8> {
     let info_b = std.bytes.Bytes.new()
     info_b.push_str("<<")
     if !meta.title.is_empty() {
@@ -3880,6 +3888,12 @@ priv fn build_info_dict_bytes(meta: DocumentMeta) -> Vec<u8> {
     push_pdf_text_string(mut info_b, creator)
     info_b.push_str(" /Producer ")
     push_pdf_text_string(mut info_b, producer)
+    if !pdf_date.is_empty() {
+        info_b.push_str(" /CreationDate ")
+        push_pdf_literal_ascii(mut info_b, pdf_date)
+        info_b.push_str(" /ModDate ")
+        push_pdf_literal_ascii(mut info_b, pdf_date)
+    }
     info_b.push_str(" >>")
     std.bytes.Bytes.into_vec(move info_b)
 }
@@ -3898,7 +3912,16 @@ priv fn build_pages_dict_bytes(page_obj_ids: [u32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move pages_b)
 }
 
-priv fn build_catalog_dict_bytes(pages_id: u32, outlines_id: Option<u32>, root: u32, lang: str) -> Vec<u8> {
+priv fn build_catalog_dict_bytes(
+    pages_id: u32,
+    outlines_id: Option<u32>,
+    root: u32,
+    lang: str,
+    metadata_id: u32,
+    output_intent_icc_id: u32,
+    names_id: Option<u32>,
+    af_ids: [u32],
+) -> Vec<u8> {
     let cat_b = std.bytes.Bytes.new()
     cat_b.push_str("<< /Type /Catalog /Pages ")
     cat_b.push_u64(pages_id.to_u64())
@@ -3908,6 +3931,30 @@ priv fn build_catalog_dict_bytes(pages_id: u32, outlines_id: Option<u32>, root: 
         cat_b.push_u64(oid.to_u64())
         cat_b.push_str(" 0 R")
     }
+    if metadata_id != 0u32 {
+        cat_b.push_str(" /Metadata ")
+        cat_b.push_u64(metadata_id.to_u64())
+        cat_b.push_str(" 0 R")
+    }
+    if output_intent_icc_id != 0u32 {
+        cat_b.push_str(" /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /DestOutputProfile ")
+        cat_b.push_u64(output_intent_icc_id.to_u64())
+        cat_b.push_str(" 0 R >>]")
+    }
+    if names_id is .Some(nid) {
+        cat_b.push_str(" /Names ")
+        cat_b.push_u64(nid.to_u64())
+        cat_b.push_str(" 0 R")
+    }
+    if !af_ids.is_empty() {
+        cat_b.push_str(" /AF [")
+        for ai in 0..af_ids.len() {
+            if ai > 0u64 { cat_b.push_byte(32u8) }
+            cat_b.push_u64(af_ids[ai].to_u64())
+            cat_b.push_str(" 0 R")
+        }
+        cat_b.push_byte(93u8)
+    }
     if root != 0u32 {
         cat_b.push_str(" /MarkInfo << /Marked true >> /StructTreeRoot ")
         tag_ref(mut cat_b, root)
@@ -3916,6 +3963,9 @@ priv fn build_catalog_dict_bytes(pages_id: u32, outlines_id: Option<u32>, root: 
             cat_b.push_str(" /Lang ")
             push_pdf_text_string(mut cat_b, lang)
         }
+    } else if !lang.is_empty() {
+        cat_b.push_str(" /Lang ")
+        push_pdf_text_string(mut cat_b, lang)
     }
     cat_b.push_str(" >>")
     std.bytes.Bytes.into_vec(move cat_b)
@@ -3928,6 +3978,7 @@ priv fn write_xref_and_trailer_at(
     total_objs: u64,
     catalog_id: u32,
     info_id: u32,
+    pdf_id_hex: str,
 ) -> () {
     ensure_offset_slot(mut offsets, total_objs - 1u64)
     let xref_offset = base_offset + out.len()
@@ -3947,7 +3998,15 @@ priv fn write_xref_and_trailer_at(
     out.push_u64(catalog_id.to_u64())
     out.push_str(" 0 R /Info ")
     out.push_u64(info_id.to_u64())
-    out.push_str(" 0 R >>\nstartxref\n")
+    out.push_str(" 0 R")
+    if !pdf_id_hex.is_empty() {
+        out.push_str(" /ID [<")
+        out.push_str(pdf_id_hex)
+        out.push_str("> <")
+        out.push_str(pdf_id_hex)
+        out.push_str(">]")
+    }
+    out.push_str(" >>\nstartxref\n")
     out.push_u64(xref_offset)
     out.push_str("\n%%EOF\n")
 }
@@ -3978,7 +4037,7 @@ priv fn emit_page_links(
         push_num(mut ab, x2)
         ab.push_byte(32u8)
         push_num(mut ab, y2)
-        ab.push_str("] /Border [0 0 0]")
+        ab.push_str("] /F 4 /Border [0 0 0]")
         let owner = tag_link_owner(tags, link.tag_id)
         if owner != 0u32 {
             ab.push_str(" /StructParent ")
@@ -3987,6 +4046,8 @@ priv fn emit_page_links(
         }
         match link.target {
             LinkTarget.Uri { url } => {
+                ab.push_str(" /Contents ")
+                push_pdf_text_string(mut ab, if !url.is_empty() { url } else { "External link" })
                 ab.push_str(" /A << /Type /Action /S /URI /URI ")
                 push_pdf_literal_ascii(mut ab, url)
                 ab.push_str(" >>")
@@ -3998,7 +4059,9 @@ priv fn emit_page_links(
                     0u64
                 }
                 let target_y = page_heights[target_p] - y
-                ab.push_str(" /Dest [")
+                ab.push_str(" /Contents (Go to page ")
+                ab.push_u64(target_p + 1u64)
+                ab.push_str(") /Dest [")
                 ab.push_u64(page_obj_ids[target_p].to_u64())
                 ab.push_str(" 0 R /XYZ null ")
                 push_num(mut ab, target_y)
@@ -4024,6 +4087,7 @@ priv fn emit_page_dict(
     img_obj_ids: [u32],
     tr: PageResourceTracker,
     annot_ids: [u32],
+    is_pdfa: bool,
 ) -> () {
     let pb = std.bytes.Bytes.with_capacity(512)
     pb.push_str("<< /Type /Page /Parent ")
@@ -4043,6 +4107,10 @@ priv fn emit_page_dict(
         img_obj_ids,
         tr,
     )
+
+    if is_pdfa {
+        pb.push_str(" /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
+    }
 
     if !annot_ids.is_empty() {
         pb.push_str(" /Annots [")
@@ -4127,6 +4195,8 @@ priv fn write_stream_obj_at(
 pub struct StreamingPdfWriter {
     priv tagged: bool = false
     priv tags: TagTree
+    priv std_cfg: PdfStandardConfig
+    priv pdf_id_hex: str = ""
     priv packed: Vec<(u32, u16)> = []
     priv page_owners: Vec<u32> = []
     priv w: PdfWriter
@@ -4171,6 +4241,7 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
 
     StreamingPdfWriter {
         tags: TagTree { nodes: [], lang: "" }
+        std_cfg: PdfStandardConfig.default()
         w
         out
         flushed_bytes: 0u64
@@ -4193,6 +4264,10 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
 pub fn StreamingPdfWriter.set_tags(mut sw: StreamingPdfWriter, move tags: TagTree) -> () {
     sw.tagged = !tags.nodes.is_empty()
     sw.tags = move tags
+}
+
+pub fn StreamingPdfWriter.set_standard_config(mut sw: StreamingPdfWriter, move cfg: PdfStandardConfig) -> () {
+    sw.std_cfg = move cfg
 }
 
 pub fn StreamingPdfWriter.output_view(sw: StreamingPdfWriter) -> [u8] {
@@ -4325,6 +4400,9 @@ priv fn sw_write_page_impl(
             sw.out.push_str(" 0 R")
         }
         sw.out.push_str(" >> >>")
+    }
+    if sw.std_cfg.standard.is_pdfa() {
+        sw.out.push_str(" /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
     }
     if sw.tagged {
         sw.out.push_str(" /Tabs /S /StructParents ")
@@ -4461,7 +4539,8 @@ priv fn sw_emit_fonts_and_images(
     (move font_res_ids, move font_obj_ids, move img_res_ids, move img_obj_ids)
 }
 
-// Emit shared Font/XObject/Resources dicts, Info, Pages, Outlines, Catalog, xref & %%EOF!
+// Emit shared Font/XObject/Resources dicts, Info, Pages, Outlines, Metadata,
+// OutputIntents, EmbeddedFiles/AF, Catalog, xref & %%EOF!
 pub fn StreamingPdfWriter.write_trailer_and_eof(
     mut sw: StreamingPdfWriter,
     meta: DocumentMeta,
@@ -4473,8 +4552,33 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
         let _ = sw_emit_fonts_and_images(mut sw, fonts, images)
     }
 
+    let eff_meta = meta.clone()
+    if sw.std_cfg.standard.is_pdfua() && eff_meta.title.is_empty() {
+        eff_meta.title = "Untitled Document"
+    }
+    let has_standard = !sw.std_cfg.standard.is_none()
+    let has_attachments = !sw.std_cfg.attachments.is_empty() && !sw.std_cfg.standard.is_pdfa2()
+    let (iso_date, pdf_date) = normalize_pdf_dates(sw.std_cfg.creation_date)
+
+    let metadata_id: u32 = if has_standard {
+        emit_xmp_metadata_stream(mut sw.w, eff_meta, sw.std_cfg.standard, iso_date)
+    } else {
+        0u32
+    }
+    let output_intent_icc_id: u32 = if sw.std_cfg.standard.is_pdfa() {
+        emit_srgb_output_intent_icc(mut sw.w, sw.compress)
+    } else {
+        0u32
+    }
+    let (names_id, af_ids): (Option<u32>, Vec<u32>) = if has_attachments {
+        emit_embedded_attachments(mut sw.w, sw.std_cfg.attachments.view_of(), pdf_date, sw.compress)
+    } else {
+        (.None, [])
+    }
+
     // Emit /Info (Obj 3), /Pages (Obj 2), optional /Outlines & /Catalog (Obj 1)
-    pdf_set_object(mut sw.w, sw.info_id, build_info_dict_bytes(meta))
+    let info_date = if has_standard { pdf_date } else { "" }
+    pdf_set_object(mut sw.w, sw.info_id, build_info_dict_bytes(eff_meta, info_date))
     pdf_set_object(mut sw.w, sw.pages_id, build_pages_dict_bytes(sw.page_obj_ids.view_of()))
     let outlines_id = emit_outlines_heights(
         mut sw.w,
@@ -4483,8 +4587,44 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
         sw.page_heights.view_of(),
     )
     let root = emit_tag_tree(mut sw)
-    pdf_set_object(mut sw.w, sw.catalog_id, build_catalog_dict_bytes(sw.pages_id, outlines_id, root, sw.tags.lang))
+    let eff_lang = if !sw.std_cfg.lang.is_empty() {
+        sw.std_cfg.lang.clone()
+    } else if !sw.tags.lang.is_empty() {
+        sw.tags.lang.clone()
+    } else if sw.std_cfg.standard.requires_tagged() {
+        "en"
+    } else {
+        ""
+    }
+    pdf_set_object(
+        mut sw.w,
+        sw.catalog_id,
+        build_catalog_dict_bytes(
+            sw.pages_id,
+            outlines_id,
+            root,
+            eff_lang,
+            metadata_id,
+            output_intent_icc_id,
+            names_id,
+            af_ids.view_of(),
+        ),
+    )
     sw_flush_objs(mut sw)
+
+    if has_standard || has_attachments {
+        let digest = compute_deterministic_pdf_id(
+            eff_meta,
+            sw.std_cfg,
+            iso_date,
+            sw.page_obj_ids.len(),
+            sw.w.next_id.to_u64(),
+            sw.offsets.view_of(),
+        )
+        let hb = std.bytes.Bytes.with_capacity(32u64)
+        push_md5_hex_bytes(mut hb, digest)
+        sw.pdf_id_hex = hb.into_str_lossy()
+    }
 
     if !sw.packed.is_empty() {
         write_xref_stream(mut sw)
@@ -4498,6 +4638,7 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
         sw.w.next_id.to_u64(),
         sw.catalog_id,
         sw.info_id,
+        sw.pdf_id_hex,
     )
 }
 
@@ -4534,11 +4675,21 @@ pub fn write_pdf_compressed(
     move outlines: Vec<OutlineEntry>,
     compress: bool,
 ) -> Vec<u8> fails { PdfError } {
-    write_pdf_with_tags(TagTree { nodes: [], lang: "" }, meta, move pages, move fonts, move images, move outlines, compress)?
+    write_pdf_with_tags(
+        TagTree { nodes: [], lang: "" },
+        PdfStandardConfig.default(),
+        meta,
+        move pages,
+        move fonts,
+        move images,
+        move outlines,
+        compress,
+    )?
 }
 
 priv fn write_pdf_with_tags(
     move tags: TagTree,
+    move std_cfg: PdfStandardConfig,
     meta: DocumentMeta,
     move pages: Vec<CompressedPage>,
     move fonts: Vec<PdfFontResource>,
@@ -4550,8 +4701,10 @@ priv fn write_pdf_with_tags(
         fail PdfError { message: "Cannot write PDF with zero pages" }
     }
 
+    let is_pdfa = std_cfg.standard.is_pdfa()
     let sw = StreamingPdfWriter.new(compress)
     sw.set_tags(move tags)
+    sw.set_standard_config(move std_cfg)
     let (font_res_ids, font_obj_ids, img_res_ids, img_obj_ids) = sw_emit_fonts_and_images(
         mut sw,
         fonts.view_of(),
@@ -4636,6 +4789,7 @@ priv fn write_pdf_with_tags(
                 img_obj_ids.view_of(),
                 tr,
                 annot_ids.view_of(),
+                is_pdfa,
             )
             if sw.tagged {
                 sw.w.sources.push(TagSource {

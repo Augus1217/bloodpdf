@@ -1,0 +1,174 @@
+namespace bloodpdf
+
+test "md5_hex matches RFC 1321 test vectors" {
+    assert md5_hex(std.bytes.of_str("").view_of()) == "D41D8CD98F00B204E9800998ECF8427E"
+    assert md5_hex(std.bytes.of_str("a").view_of()) == "0CC175B9C0F1B6A831C399E269772661"
+    assert md5_hex(std.bytes.of_str("abc").view_of()) == "900150983CD24FB0D6963F7D28E17F72"
+    assert md5_hex(std.bytes.of_str("message digest").view_of()) == "F96B697D7CB7938D525A2F31AAF161D0"
+    assert md5_hex(std.bytes.of_str("abcdefghijklmnopqrstuvwxyz").view_of()) == "C3FCD3D76192E4007DFB496CCA67E13B"
+}
+
+test "normalize_pdf_dates keeps XMP ISO-8601 and PDF /Info dates synchronized" {
+    let (iso0, pdf0) = normalize_pdf_dates("")
+    assert iso0 == "2026-01-01T00:00:00Z"
+    assert pdf0 == "D:20260101000000Z"
+
+    let (iso1, pdf1) = normalize_pdf_dates("2026-07-15T14:30:45Z")
+    assert iso1 == "2026-07-15T14:30:45Z"
+    assert pdf1 == "D:20260715143045Z"
+
+    let (iso2, pdf2) = normalize_pdf_dates("2026-07-15T14:30:45+02:00")
+    assert iso2 == "2026-07-15T14:30:45+02:00"
+    assert pdf2 == "D:20260715143045+02'00'"
+
+    let (iso3, pdf3) = normalize_pdf_dates("not-a-date")
+    assert iso3 == "2026-01-01T00:00:00Z"
+    assert pdf3 == "D:20260101000000Z"
+}
+
+test "build_srgb_icc_profile produces valid 4-byte-aligned ICC v2.1 RGB profile" {
+    let icc = build_srgb_icc_profile()
+    assert icc.len() >= 400u64
+    assert (icc.len() & 3u64) == 0u64
+    // Profile size at offset 0..4
+    let sz = (icc[0].to_u64() << 24u64) | (icc[1].to_u64() << 16u64) | (icc[2].to_u64() << 8u64) | icc[3].to_u64()
+    assert sz == icc.len()
+    // Version 2.1.0 at offset 8..12
+    assert icc[8] == 2u8 && icc[9] == 0x10u8
+    // Device class 'mntr' (12..16), color space 'RGB ' (16..20), PCS 'XYZ ' (20..24), signature 'acsp' (36..40)
+    assert icc[12] == 109u8 && icc[13] == 110u8 && icc[14] == 116u8 && icc[15] == 114u8
+    assert icc[16] == 82u8 && icc[17] == 71u8 && icc[18] == 66u8 && icc[19] == 32u8
+    assert icc[36] == 97u8 && icc[37] == 99u8 && icc[38] == 115u8 && icc[39] == 112u8
+}
+
+test "PdfStandard and AfRelationship parse and roundtrip cleanly" {
+    assert PdfStandard.parse("pdfa-2b") == .Some(PdfStandard.PdfA2b)
+    assert PdfStandard.parse("PDF/A-2U") == .Some(PdfStandard.PdfA2u)
+    assert PdfStandard.parse("2a") == .Some(PdfStandard.PdfA2a)
+    assert PdfStandard.parse("pdfa-3b") == .Some(PdfStandard.PdfA3b)
+    assert PdfStandard.parse("3u") == .Some(PdfStandard.PdfA3u)
+    assert PdfStandard.parse("PDF/A-3a") == .Some(PdfStandard.PdfA3a)
+    assert PdfStandard.parse("pdfua-1") == .Some(PdfStandard.PdfUa1)
+    assert PdfStandard.parse("ua1") == .Some(PdfStandard.PdfUa1)
+    assert PdfStandard.parse("invalid") == .None
+
+    for code in 0u32..8u32 {
+        assert PdfStandard.from_u32(code).to_u32() == code
+    }
+    for rel in 0u32..5u32 {
+        assert AfRelationship.from_u32(rel).to_u32() == rel
+    }
+    assert AfRelationship.parse("alternative") == .Some(AfRelationship.Alternative)
+    assert AfRelationship.parse("supplement") == .Some(AfRelationship.Supplement)
+}
+
+test "PDF/A-3a emits OutputIntent, uncompressed XMP, /ID, /Group, /AF, and sorted /EmbeddedFiles" {
+    let html = """
+    <!doctype html><html lang="en-US"><head><title>Factur-X &amp; Invoice</title>
+    <meta name="author" content="Acme <Corp>"></head>
+    <body><h1>Invoice</h1><p>See <a href="https://example.org">details</a>.</p></body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfA3a
+    opts.creation_date = "2026-06-01T12:00:00Z"
+    opts.attachments = [
+        PdfAttachment {
+            name: "z-factur-x.xml"
+            mime_type: "text/xml"
+            description: "Factur-X XML"
+            relationship: AfRelationship.Alternative
+            bytes: std.bytes.of_str("<Invoice/>")
+        },
+        PdfAttachment {
+            name: "a-notes.txt"
+            mime_type: "text/plain"
+            description: "Notes"
+            relationship: AfRelationship.Supplement
+            bytes: std.bytes.of_str("hello")
+        },
+    ]
+
+    let res1 = render_html_to_pdf(html, opts)
+    let res2 = render_html_to_pdf(html, opts)
+    assert res1.pdf_bytes == res2.pdf_bytes // 100% deterministic even with /ID & XMP!
+
+    let pdf = res1.pdf_bytes.view_of()
+    for needle in [
+        "/GTS_PDFA1",
+        "/DestOutputProfile ",
+        "/Type /Metadata /Subtype /XML",
+        "<pdfaid:part>3</pdfaid:part>",
+        "<pdfaid:conformance>A</pdfaid:conformance>",
+        "Factur-X &amp; Invoice",
+        "Acme &lt;Corp&gt;",
+        "<xmp:CreateDate>2026-06-01T12:00:00Z</xmp:CreateDate>",
+        "/CreationDate (D:20260601120000Z)",
+        "/Group << /Type /Group /S /Transparency /CS /DeviceRGB >>",
+        "/F 4 /Border [0 0 0]",
+        "/Type /EmbeddedFile /Subtype /text#2Fxml",
+        "/AFRelationship /Alternative",
+        "/AFRelationship /Supplement",
+        "/EmbeddedFiles << /Names [",
+        "/AF [",
+        "/ID [<",
+        "/StructTreeRoot ",
+        "/Lang (en-US)",
+    ] {
+        assert engine_test_bytes_contains_ascii(pdf, needle)
+    }
+
+    // Standard-14 warning emitted because no TTF was registered
+    let saw_font_warn = false
+    for w in res1.warnings {
+        if w.starts_with("pdf_standard requires embedded TrueType fonts") {
+            saw_font_warn = true
+        }
+    }
+    assert saw_font_warn
+}
+
+test "PDF/A-2 warns and skips non-PDF/A attachments" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfA2b
+    opts.attachments = [
+        PdfAttachment {
+            name: "data.xml"
+            mime_type: "text/xml"
+            description: "Data"
+            relationship: AfRelationship.Data
+            bytes: std.bytes.of_str("<data/>")
+        }
+    ]
+    let res = render_html_to_pdf("<p>Hello</p>", opts)
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/EmbeddedFiles")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "<pdfaid:part>2</pdfaid:part>")
+    let saw_att_warn = false
+    for w in res.warnings {
+        if w.starts_with("PDF/A-2 forbids") {
+            saw_att_warn = true
+        }
+    }
+    assert saw_att_warn
+}
+
+test "PDF/UA-1 auto-enables tagging, defaults title and lang, and emits pdfuaid:part" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfUa1
+    let res = render_html_to_pdf("<p>Accessible content</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    for needle in [
+        "<pdfuaid:part>1</pdfuaid:part>",
+        "/Title (Untitled Document)",
+        "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Untitled Document</rdf:li></rdf:Alt></dc:title>",
+        "/MarkInfo << /Marked true >>",
+        "/ViewerPreferences << /DisplayDocTitle true >>",
+        "/Lang (en)",
+        "/StructTreeRoot ",
+        "/ID [<",
+    ] {
+        assert engine_test_bytes_contains_ascii(pdf, needle)
+    }
+}

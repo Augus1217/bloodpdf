@@ -18,6 +18,7 @@ __all__ = [
     "BloodPdfError",
     "Engine",
     "PAGE_SIZES",
+    "PdfAttachment",
     "RenderResult",
     "parse_length_pt",
     "parse_margin",
@@ -75,6 +76,17 @@ class BloodPdfError(Exception):
         super().__init__(message)
         self.code = code
         self.warnings: list[str] = list(warnings) if warnings else []
+
+
+@dataclass(frozen=True)
+class PdfAttachment:
+    """Embedded file attachment (`/EmbeddedFiles` + `/AF`) for PDF/A-3 and general PDFs."""
+
+    name: str
+    data: bytes
+    mime_type: str = ""
+    description: str = ""
+    relationship: str = "data"
 
 
 @dataclass(frozen=True)
@@ -210,6 +222,119 @@ def _normalize_italic(italic: bool | str | None) -> int:
     return 0
 
 
+_PDF_STANDARD_MAP: dict[str, int] = {
+    "": 0,
+    "none": 0,
+    "pdfa-2b": 1,
+    "pdf/a-2b": 1,
+    "pdfa2b": 1,
+    "2b": 1,
+    "pdfa-2u": 2,
+    "pdf/a-2u": 2,
+    "pdfa2u": 2,
+    "2u": 2,
+    "pdfa-2a": 3,
+    "pdf/a-2a": 3,
+    "pdfa2a": 3,
+    "2a": 3,
+    "pdfa-3b": 4,
+    "pdf/a-3b": 4,
+    "pdfa3b": 4,
+    "3b": 4,
+    "pdfa-3u": 5,
+    "pdf/a-3u": 5,
+    "pdfa3u": 5,
+    "3u": 5,
+    "pdfa-3a": 6,
+    "pdf/a-3a": 6,
+    "pdfa3a": 6,
+    "3a": 6,
+    "pdfua-1": 7,
+    "pdf/ua-1": 7,
+    "pdfua1": 7,
+    "ua1": 7,
+    "ua-1": 7,
+}
+
+_AF_RELATIONSHIP_MAP: dict[str, int] = {
+    "": 0,
+    "data": 0,
+    "source": 1,
+    "alternative": 2,
+    "supplement": 3,
+    "unspecified": 4,
+}
+
+
+def _normalize_pdf_standard(standard: str | None) -> int:
+    if standard is None:
+        return 0
+    if not isinstance(standard, str):
+        raise TypeError(f"Expected str for pdf_standard, got {type(standard).__name__}")
+    key = standard.strip().lower()
+    if key not in _PDF_STANDARD_MAP:
+        raise ValueError(
+            f'Unsupported pdf_standard: "{standard}" '
+            "(expected none, pdfa-2b, pdfa-2u, pdfa-2a, pdfa-3b, pdfa-3u, pdfa-3a, or pdfua-1)"
+        )
+    return _PDF_STANDARD_MAP[key]
+
+
+def _normalize_af_relationship(rel: str | None) -> int:
+    if rel is None:
+        return 0
+    if not isinstance(rel, str):
+        raise TypeError(f"Expected str for attachment relationship, got {type(rel).__name__}")
+    key = rel.strip().lower()
+    if key not in _AF_RELATIONSHIP_MAP:
+        raise ValueError(
+            f'Unsupported attachment relationship: "{rel}" '
+            "(expected data, source, alternative, supplement, or unspecified)"
+        )
+    return _AF_RELATIONSHIP_MAP[key]
+
+
+def _infer_attachment_mime(name: str) -> str:
+    lower = name.lower()
+    if lower.endswith(".xml"):
+        return "text/xml"
+    if lower.endswith(".json"):
+        return "application/json"
+    if lower.endswith(".csv"):
+        return "text/csv"
+    if lower.endswith(".txt"):
+        return "text/plain"
+    if lower.endswith(".pdf"):
+        return "application/pdf"
+    return "application/octet-stream"
+
+
+def _normalize_attachment(item: PdfAttachment | Mapping[str, Any]) -> tuple[str, str, str, int, bytes]:
+    if isinstance(item, PdfAttachment):
+        name = item.name.strip()
+        raw_data: Any = item.data
+        mime = item.mime_type.strip()
+        desc = item.description.strip()
+        rel = _normalize_af_relationship(item.relationship)
+    elif isinstance(item, Mapping):
+        name = str(item.get("name", "")).strip()
+        raw_data = item["data"]
+        mime = str(item.get("mime_type", item.get("mimeType", "")) or "").strip()
+        desc = str(item.get("description", "") or "").strip()
+        rel = _normalize_af_relationship(item.get("relationship", "data"))
+    else:
+        raise TypeError(f"Expected PdfAttachment or mapping, got {type(item).__name__}")
+    if not name:
+        raise ValueError("Attachment requires a non-empty name")
+    if isinstance(raw_data, (str, os.PathLike)):
+        data_bytes = Path(raw_data).read_bytes() if isinstance(raw_data, os.PathLike) else raw_data.encode("utf-8")
+    else:
+        data_bytes = bytes(raw_data)
+    if not mime:
+        mime = _infer_attachment_mime(name)
+    return (name, mime, desc, rel, data_bytes)
+
+
 def _load_default_wasm_bytes() -> bytes:
     here = Path(__file__).resolve()
     candidates = [
@@ -278,6 +403,14 @@ class Engine:
             if not isinstance(fn, wasmtime.Func):
                 raise BloodPdfError(f"bloodpdf.wasm is missing required export: {name}")
             self._funcs[name] = fn
+        for opt_name in (
+            "bloodpdf_register_attachment",
+            "bloodpdf_clear_attachments",
+            "bloodpdf_set_document_options",
+        ):
+            opt_fn = exports.get(opt_name)
+            if isinstance(opt_fn, wasmtime.Func):
+                self._funcs[opt_name] = opt_fn
 
         ctors = exports.get("__wasm_call_ctors")
         if isinstance(ctors, wasmtime.Func):
@@ -287,6 +420,7 @@ class Engine:
         self._handle = int(self._funcs["bloodpdf_create"](self._store))
         if self._handle == 0:
             raise BloodPdfError("bloodpdf_create() failed to allocate engine handle")
+        self._registered_attachments: list[tuple[str, str, str, int, bytes]] = []
 
     @property
     def abi_version(self) -> int:
@@ -490,13 +624,82 @@ class Engine:
             if rc < 0:
                 raise BloodPdfError(f"bloodpdf_clear_images failed ({rc})", code=rc)
 
+    def _register_attachment_on_handle(
+        self, handle: int, att: tuple[str, str, str, int, bytes]
+    ) -> int:
+        name, mime, desc, rel, data_bytes = att
+        name_ptr, name_len = self._write_bytes(name.encode("utf-8"))
+        mime_ptr, mime_len = self._write_bytes(mime.encode("utf-8"))
+        desc_ptr, desc_len = self._write_bytes(desc.encode("utf-8"))
+        data_ptr, data_len = self._write_bytes(data_bytes)
+        try:
+            rc = int(
+                self._funcs["bloodpdf_register_attachment"](
+                    self._store,
+                    handle,
+                    name_ptr,
+                    name_len,
+                    mime_ptr,
+                    mime_len,
+                    desc_ptr,
+                    desc_len,
+                    rel,
+                    data_ptr,
+                    data_len,
+                )
+            )
+            if rc < 0:
+                msg = self._read_error(handle)
+                raise BloodPdfError(msg or f"bloodpdf_register_attachment failed ({rc})", code=rc)
+            return rc
+        finally:
+            self._free_slice(data_ptr, data_len)
+            self._free_slice(desc_ptr, desc_len)
+            self._free_slice(mime_ptr, mime_len)
+            self._free_slice(name_ptr, name_len)
+
+    def register_attachment(
+        self,
+        name: str,
+        data: bytes | bytearray | memoryview | str | os.PathLike[str],
+        *,
+        mime_type: str = "",
+        description: str = "",
+        relationship: str = "data",
+    ) -> int:
+        """Persistently register an embedded file attachment (`/EmbeddedFiles` + `/AF`)."""
+        att = _normalize_attachment(
+            {
+                "name": name,
+                "data": data,
+                "mime_type": mime_type,
+                "description": description,
+                "relationship": relationship,
+            }
+        )
+        with self._lock:
+            self._ensure_open()
+            rc = self._register_attachment_on_handle(self._handle, att)
+            self._registered_attachments.append(att)
+            return rc
+
+    def clear_attachments(self) -> None:
+        """Clear all persistently registered embedded file attachments from this engine."""
+        with self._lock:
+            self._ensure_open()
+            rc = int(self._funcs["bloodpdf_clear_attachments"](self._store, self._handle))
+            if rc < 0:
+                raise BloodPdfError(f"bloodpdf_clear_attachments failed ({rc})", code=rc)
+            self._registered_attachments.clear()
+
     def reset(self) -> None:
-        """Reset this engine instance (clears registered fonts, cached output, and diagnostics)."""
+        """Reset this engine instance (clears registered fonts, images, attachments, output, and diagnostics)."""
         with self._lock:
             self._ensure_open()
             rc = int(self._funcs["bloodpdf_reset"](self._store, self._handle))
             if rc < 0:
                 raise BloodPdfError(f"bloodpdf_reset failed ({rc})", code=rc)
+            self._registered_attachments.clear()
 
     def render_detailed(
         self,
@@ -506,6 +709,10 @@ class Engine:
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
         tagged: bool = False,
+        pdf_standard: str | None = None,
+        attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
+        creation_date: str | None = None,
+        lang: str | None = None,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
         header_template: str | None = None,
@@ -530,7 +737,11 @@ class Engine:
 
         page_w, page_h = resolve_page_size(page_size)
         m_top, m_right, m_bottom, m_left = parse_margin(margin)
-        render_flags = (1 if landscape else 0) | (4 if tagged else 0)
+        std_code = _normalize_pdf_standard(pdf_standard)
+        render_flags = (1 if landscape else 0) | (4 if tagged else 0) | ((std_code & 0xF) << 3)
+        per_call_atts = [_normalize_attachment(a) for a in attachments] if attachments else []
+        eff_date = (creation_date or "").strip()
+        eff_lang = (lang or "").strip()
 
         html_bytes = html.encode("utf-8")
         css_bytes = extra_css.encode("utf-8")
@@ -544,6 +755,8 @@ class Engine:
 
             html_ptr = html_len = css_ptr = css_len = 0
             header_ptr = header_len = footer_ptr = footer_len = 0
+            date_ptr = date_len = lang_ptr = lang_len = 0
+            added_per_call_atts = False
             try:
                 if per_call_fonts and fonts is not None:
                     for f in fonts:
@@ -554,6 +767,13 @@ class Engine:
                             weight=f.get("weight", 400),
                             italic=f.get("style", f.get("italic", False)),
                         )
+                    for att in self._registered_attachments:
+                        self._register_attachment_on_handle(handle, att)
+
+                if per_call_atts:
+                    for att in per_call_atts:
+                        self._register_attachment_on_handle(handle, att)
+                    added_per_call_atts = True
 
                 html_ptr, html_len = self._write_bytes(html_bytes)
                 css_ptr, css_len = self._write_bytes(css_bytes)
@@ -568,6 +788,17 @@ class Engine:
                     )
                     if rc < 0:
                         raise BloodPdfError(f"bloodpdf_set_page_templates failed ({rc})", code=rc)
+
+                if eff_date or eff_lang:
+                    date_ptr, date_len = self._write_bytes(eff_date.encode("utf-8"))
+                    lang_ptr, lang_len = self._write_bytes(eff_lang.encode("utf-8"))
+                    rc = int(
+                        self._funcs["bloodpdf_set_document_options"](
+                            self._store, handle, date_ptr, date_len, lang_ptr, lang_len
+                        )
+                    )
+                    if rc < 0:
+                        raise BloodPdfError(f"bloodpdf_set_document_options failed ({rc})", code=rc)
 
                 rc = int(
                     self._funcs["bloodpdf_render"](
@@ -622,12 +853,18 @@ class Engine:
                     warnings=warnings,
                 )
             finally:
+                self._free_slice(lang_ptr, lang_len)
+                self._free_slice(date_ptr, date_len)
                 self._free_slice(footer_ptr, footer_len)
                 self._free_slice(header_ptr, header_len)
                 self._free_slice(css_ptr, css_len)
                 self._free_slice(html_ptr, html_len)
                 if per_call_fonts and handle != 0:
                     self._funcs["bloodpdf_destroy"](self._store, handle)
+                elif added_per_call_atts and handle != 0:
+                    self._funcs["bloodpdf_clear_attachments"](self._store, handle)
+                    for att in self._registered_attachments:
+                        self._register_attachment_on_handle(handle, att)
 
     def render(
         self,
@@ -637,6 +874,10 @@ class Engine:
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
         tagged: bool = False,
+        pdf_standard: str | None = None,
+        attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
+        creation_date: str | None = None,
+        lang: str | None = None,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
         header_template: str | None = None,
@@ -649,6 +890,10 @@ class Engine:
             page_size=page_size,
             landscape=landscape,
             tagged=tagged,
+            pdf_standard=pdf_standard,
+            attachments=attachments,
+            creation_date=creation_date,
+            lang=lang,
             margin=margin,
             fonts=fonts,
             header_template=header_template,
@@ -675,6 +920,10 @@ def render_detailed(
     page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
     landscape: bool = False,
     tagged: bool = False,
+    pdf_standard: str | None = None,
+    attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
+    creation_date: str | None = None,
+    lang: str | None = None,
     margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
     fonts: Sequence[Mapping[str, Any]] | None = None,
     header_template: str | None = None,
@@ -691,6 +940,10 @@ def render_detailed(
                 page_size=page_size,
                 landscape=landscape,
                 tagged=tagged,
+                pdf_standard=pdf_standard,
+                attachments=attachments,
+                creation_date=creation_date,
+                lang=lang,
                 margin=margin,
                 fonts=fonts,
                 header_template=header_template,
@@ -702,6 +955,10 @@ def render_detailed(
         page_size=page_size,
         landscape=landscape,
         tagged=tagged,
+        pdf_standard=pdf_standard,
+        attachments=attachments,
+        creation_date=creation_date,
+        lang=lang,
         margin=margin,
         fonts=fonts,
         header_template=header_template,
@@ -716,6 +973,10 @@ def render(
     page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
     landscape: bool = False,
     tagged: bool = False,
+    pdf_standard: str | None = None,
+    attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
+    creation_date: str | None = None,
+    lang: str | None = None,
     margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
     fonts: Sequence[Mapping[str, Any]] | None = None,
     header_template: str | None = None,
@@ -730,6 +991,10 @@ def render(
         page_size=page_size,
         landscape=landscape,
         tagged=tagged,
+        pdf_standard=pdf_standard,
+        attachments=attachments,
+        creation_date=creation_date,
+        lang=lang,
         margin=margin,
         fonts=fonts,
         header_template=header_template,
