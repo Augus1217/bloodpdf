@@ -1072,6 +1072,36 @@ async function main() {
       const allScriptFonts = [...bundledFonts, ...scriptFonts];
       const allScriptCliFontArgs = allScriptFonts.flatMap((f) => ['--font', `${f.family}=${f.path}`]);
 
+      await test('Studio: PDF settings match the SDK and stay scoped to one render', async () => {
+        const { BrowserBloodPdfEngine } = await import('../web/wasm-client.js');
+        const bytes = readFileSync(distWasmPath);
+        const { instance, module } = await WebAssembly.instantiate(bytes, {});
+        instance.exports.__wasm_call_ctors?.();
+        const studio = new BrowserBloodPdfEngine(instance, module, bytes.length);
+        for (const font of bundledFonts) studio.registerFont(font);
+        const html = '<title>Report</title><h1 style="font-family:IBM Plex Sans">Summary</h1>';
+        const baseline = studio.renderDetailed(html).pdf;
+        for (const pdfStandard of ['none', 'pdfa-2b', 'pdfa-2u', 'pdfa-2a', 'pdfa-3b', 'pdfa-3u', 'pdfa-3a', 'pdfua-1']) {
+          const options = {
+            pdfStandard, scale: 0.85, compress: false, tagged: pdfStandard === 'none',
+            lang: 'tr-TR', creationDate: '2026-12-30T09:00:00+03:00',
+            headerTemplate: '<span style="font-size:9pt" class="title"></span>',
+            footerTemplate: '<span style="font-size:9pt" class="pageNumber"></span>',
+            attachments: pdfStandard.startsWith('pdfa-3') ? [{
+              name: 'invoice.xml', mimeType: 'text/xml', data: '<invoice/>', relationship: 'alternative',
+            }] : [],
+          };
+          const actual = studio.renderDetailed(html, options);
+          const expected = wasmEngine.renderDetailed(html, options);
+          assert.equal(sha256(actual.pdf), sha256(expected.pdf), pdfStandard);
+          assert.deepEqual(actual.warnings, expected.warnings);
+          assert.deepEqual(studio.renderDetailed(html).pdf, baseline);
+        }
+        assert.throws(() => studio.renderDetailed(html, { scale: 2.1 }), /scale/);
+        assert.throws(() => studio.renderDetailed(html, { images: [{ name: 'bad', data: new Uint8Array() }] }), /image/);
+        assert.deepEqual(studio.renderDetailed(html).pdf, baseline);
+      });
+
       for (const preset of PRESETS) {
         const rule = expectedPresetRules[preset.id];
         assert.ok(rule, `Unexpected preset id: ${preset.id}`);
