@@ -565,6 +565,31 @@ priv fn css_parse_rgb_channel(s: str) -> Option<u8> {
     }
 }
 
+// Turns the angles of a (lower-case) math function into plain numbers of degrees, so the
+// number-only calc evaluator can compute `calc(10deg * 2)` or `calc(0.25turn - 5deg)`.
+priv fn css_angle_units_to_degrees(t: str) -> str {
+    let n = t.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        let after_num = i > 0 && ((t.byte(i - 1) >= '0' && t.byte(i - 1) <= '9') || t.byte(i - 1) == '.')
+        if after_num && b >= 'a' && b <= 'z' {
+            let j = i
+            while j < n && t.byte(j) >= 'a' && t.byte(j) <= 'z' { j += 1 }
+            let unit = css_slice(t, i, j)
+            let factor = if unit == "deg" { "*1" } else if unit == "grad" { "*0.9" }
+                else if unit == "rad" { "*57.29577951308232" } else if unit == "turn" { "*360" } else { unit }
+            for k in 0..factor.len() { out.push_byte(factor.byte(k)) }
+            i = j
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn css_parse_angle_deg(s: str) -> Option<f64> {
     let t = std.text.ascii_lower_str(s.trim())
     if t == "none" { return .Some(0.0) }
@@ -573,7 +598,7 @@ priv fn css_parse_angle_deg(s: str) -> Option<f64> {
         || t.starts_with("rem(") || t.starts_with("abs(") || t.starts_with("pow(")
         || t.starts_with("sqrt(")) && t.ends_with(")")
     {
-        if css_eval_color_calc(t) is .Some((v, is_pct)) {
+        if css_eval_color_calc(css_angle_units_to_degrees(t)) is .Some((v, is_pct)) {
             if !is_pct { return .Some(v) }
         }
         return .None
@@ -7583,6 +7608,8 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
     }
     let n = t.len()
     let i: u64 = 0
+    // perspective() makes later 3D functions project with depth, which is not drawn.
+    let seen_perspective = false
     while i < n {
         while i < n && css_is_space(t.byte(i)) {
             i += 1
@@ -7597,7 +7624,15 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
         }
         i += 1
         let a_start = i
-        while i < n && t.byte(i) != ')' {
+        // The argument list ends at the matching bracket, so calc() and other nested
+        // functions in an argument stay whole.
+        let depth: u32 = 0u32
+        while i < n && (t.byte(i) != ')' || depth > 0u32) {
+            if t.byte(i) == '(' {
+                depth += 1u32
+            } else if t.byte(i) == ')' {
+                depth -= 1u32
+            }
             i += 1
         }
         let inner = css_slice(t, a_start, i)
@@ -7700,8 +7735,46 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
                 let e = (css_parse_f64(args[12]) ?? 0.0) * 0.75; let f = (css_parse_f64(args[13]) ?? 0.0) * 0.75
                 ops.push(TransformOp.Matrix { m: Matrix2D { a, b, c, d, e, f } })
             }
-            17 | 18 | 19 | 20 => if !args.is_empty() {
+            17 => if !args.is_empty() {
+                seen_perspective = true
                 ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+            }
+            // rotateX / rotateY / rotate3d: without perspective a flat box is drawn with the
+            // orthographic projection of the 3D rotation (its 2D part), as the rotate property
+            // already is; about the z axis rotate3d is a plain rotation.
+            18 | 19 => if !args.is_empty() {
+                if seen_perspective {
+                    ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+                } else if css_parse_angle_deg(args[0]) is .Some(deg) {
+                    let c = std.f64.cos(deg * (std.f64.PI / 180.0))
+                    ops.push(if fname == "rotatex" { TransformOp.Scale { x: 1.0, y: c } } else { TransformOp.Scale { x: c, y: 1.0 } })
+                }
+            }
+            20 => if args.len() >= 4 {
+                let ax = css_parse_f64(args[0]) ?? 0.0
+                let ay = css_parse_f64(args[1]) ?? 0.0
+                let az = css_parse_f64(args[2]) ?? 0.0
+                let len = std.f64.sqrt(ax * ax + ay * ay + az * az)
+                if css_parse_angle_deg(args[3]) is .Some(deg) {
+                    if ax == 0.0 && ay == 0.0 && az != 0.0 {
+                        ops.push(TransformOp.Rotate { deg: if az < 0.0 { -deg } else { deg } })
+                    } else if seen_perspective || len == 0.0 {
+                        ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+                    } else {
+                        // CSS Transforms 2 rotate3d() matrix, upper-left 2x2.
+                        let x = ax / len
+                        let y = ay / len
+                        let z = az / len
+                        let half = deg * (std.f64.PI / 360.0)
+                        let sc = std.f64.sin(half) * std.f64.cos(half)
+                        let sq = std.f64.sin(half) * std.f64.sin(half)
+                        let a = 1.0 - 2.0 * (y * y + z * z) * sq
+                        let b = 2.0 * (x * y * sq + z * sc)
+                        let c = 2.0 * (x * y * sq - z * sc)
+                        let d = 1.0 - 2.0 * (x * x + z * z) * sq
+                        ops.push(TransformOp.Matrix { m: Matrix2D { a, b, c, d, e: 0.0, f: 0.0 } })
+                    }
+                }
             }
             _ => {}
         }
