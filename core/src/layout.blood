@@ -133,6 +133,7 @@ priv struct PendingAbs {
     align_bias_x: f64 = 0.0
     align_bias_y: f64 = 0.0
     inline_cb_span_id: u32 = 0u32
+    custom_cb: Option<Rect> = .None
 }
 
 priv fn is_fixed_cb_style(s: ComputedStyle) -> bool {
@@ -2422,7 +2423,7 @@ priv fn measure_node_intrinsic_impl(
                 let csid = state.styled.node_style_id(cid)
                 let cs = state.styled.pool.styles[csid.to_u64()]
                 if cs.display != Display.None && cs.position != Position.Absolute && cs.position != Position.Fixed {
-                    let has_exp = cs.grid_column.start != 0 || cs.grid_column.end != 0
+                    let has_exp = cs.grid_column.start != 0 || cs.grid_column.end != 0 || !cs.grid_column.start_name.is_empty() || !cs.grid_column.end_name.is_empty()
                     let (col, c_span) = if has_exp || cs.grid_column.span > 1u32 {
                         let (rc, rsp) = grid_resolve_axis(cs.grid_column, ncols, true)
                         if has_exp { (rc, rsp) } else { (ci_idx % ncols, std.num.min(rsp, ncols - (ci_idx % ncols))) }
@@ -2745,14 +2746,15 @@ priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> (f64, f64, Opt
 // ============================================================================
 
 priv fn resolve_auto_h_margins(ml_auto: bool, mr_auto: bool, avail_w: f64, box_w: f64, mut margin: EdgeValues) -> () {
-    let leftover = std.f64.max(0.0, avail_w - box_w)
+    let raw = avail_w - box_w
     if ml_auto && mr_auto {
-        margin.left = leftover * 0.5
-        margin.right = leftover * 0.5
+        let half = std.f64.max(0.0, raw) * 0.5
+        margin.left = half
+        margin.right = half
     } else if ml_auto {
-        margin.left = std.f64.max(0.0, leftover - margin.right)
+        margin.left = std.f64.max(0.0, raw - margin.right)
     } else if mr_auto {
-        margin.right = std.f64.max(0.0, leftover - margin.left)
+        margin.right = std.f64.max(0.0, raw - margin.left)
     }
 }
 
@@ -2816,12 +2818,6 @@ priv fn resolve_replaced_size(
     }
     let cw = nat_w
     let ch = nat_h
-    let max_inner = std.f64.max(1.0, avail_w - pad.left - pad.right - border.left - border.right)
-    if cw > max_inner && max_inner > 0.0 && max_w_opt.is_none() && min_w <= max_inner {
-        let scale = max_inner / cw
-        cw = max_inner
-        ch = ch * scale
-    }
     let max_w = max_w_opt ?? 1.0e9
     let max_h = max_h_opt ?? 1.0e9
     let w_gt = cw > max_w
@@ -3019,19 +3015,15 @@ priv fn layout_svg_element(
     } else { .None }
     let eff_w: Option<f64> = if css_w is .Some(v) {
         .Some(to_content_w(s, v, pad, border))
-    } else if attr_w_pct is .Some(v) {
+    } else if attr_w_pct is .Some(v) && !s.width.is_auto() {
         .Some(to_content_w(s, v, pad, border))
-    } else if sz.has_width && sz.width > 0.0 {
-        .Some(to_content_w(s, sz.width, pad, border))
     } else {
         .None
     }
     let eff_h: Option<f64> = if css_h is .Some(v) {
         .Some(to_content_h(s, v, pad, border))
-    } else if attr_h_pct is .Some(v) {
+    } else if attr_h_pct is .Some(v) && !s.height.is_auto() {
         .Some(to_content_h(s, v, pad, border))
-    } else if sz.has_height && sz.height > 0.0 {
-        .Some(to_content_h(s, sz.height, pad, border))
     } else {
         .None
     }
@@ -7711,7 +7703,7 @@ priv fn collect_position_anchors(
 }
 
 priv fn apply_resolved_length_expr(mut used: ComputedStyle, prop: str, length: Length) {
-    match packed_str_idx(";left;right;top;bottom;width;height;min-width;max-width;min-height;max-height;padding-top;padding-right;padding-bottom;padding-left;margin-top;margin-right;margin-bottom;margin-left;", prop) {
+    match packed_str_idx(";left;right;top;bottom;width;height;min-width;max-width;min-height;max-height;padding-top;padding-right;padding-bottom;padding-left;margin-top;margin-right;margin-bottom;margin-left;flex-basis;", prop) {
         0 => used.left = length
         1 => used.right = length
         2 => used.top = length
@@ -7730,11 +7722,12 @@ priv fn apply_resolved_length_expr(mut used: ComputedStyle, prop: str, length: L
         15 => used.margin_right = length
         16 => used.margin_bottom = length
         17 => used.margin_left = length
+        18 => used.flex_basis = length
         _ => {}
     }
 }
 
-priv fn resolve_flow_length_exprs(mut state: LayoutState, sid: u32, avail_w: f64, avail_h: f64) -> u32 {
+priv fn resolve_flow_length_exprs_axis(mut state: LayoutState, sid: u32, avail_w: f64, avail_h: f64, fb_is_vert: bool) -> u32 {
     if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return sid }
     let has_flow = for expr in state.styled.pool.styles[sid.to_u64()].position_exprs {
         if !expr.value.contains("anchor(") { break true }
@@ -7749,6 +7742,7 @@ priv fn resolve_flow_length_exprs(mut state: LayoutState, sid: u32, avail_w: f64
         }
         let prop = expr.property
         let is_vert = prop == "height" || prop == "min-height" || prop == "max-height" || prop == "top" || prop == "bottom"
+            || (prop == "flex-basis" && fb_is_vert)
         let percent_base: Option<f64> = if is_vert && avail_h < 0.0 { .None } else { .Some(if is_vert { avail_h } else { avail_w }) }
         let p = CssCalcParser {
             src: expr.value.trim()
@@ -7768,6 +7762,10 @@ priv fn resolve_flow_length_exprs(mut state: LayoutState, sid: u32, avail_w: f64
         }
     }
     state.styled.pool.intern(move used)
+}
+
+priv fn resolve_flow_length_exprs(mut state: LayoutState, sid: u32, avail_w: f64, avail_h: f64) -> u32 {
+    resolve_flow_length_exprs_axis(mut state, sid, avail_w, avail_h, false)
 }
 
 // Evaluate non-linear percentages and named anchor insets in the coordinate
@@ -8083,15 +8081,16 @@ priv fn drain_pending_list(
     let n_abs = local_abs.len()
     for ai in 0..n_abs {
         let pa = local_abs[n_abs - 1u64 - ai]
+        let eff_cb = pa.custom_cb ?? pad_rect
         let ab = if pa.is_pseudo {
             position_absolute_pseudo_box(
                 mut state, mut fonts, pa.ps_sid, state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id,
-                pa.ps_text, pad_rect, pa.href, cb_is_rtl, pa.has_static, pa.static_x, pa.static_y,
+                pa.ps_text, eff_cb, pa.href, cb_is_rtl, pa.has_static, pa.static_x, pa.static_y,
                 pa.align_bias_x, pa.align_bias_y,
             )
         } else {
             position_absolute_box(
-                mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of(),
+                mut state, mut fonts, pa.node_id, eff_cb, pa.href, children_boxes.view_of(),
                 cb_is_rtl, pa.has_static, pa.static_x, pa.static_y, pa.align_bias_x, pa.align_bias_y,
             )
         }
@@ -9141,7 +9140,7 @@ priv struct BlockLayoutSetup {
     is_abs_cb: bool
     establishes_bfc: bool
     has_top_collapse_barrier: bool
-    has_bot_collapse_barrier: bool
+    contains_end_margin: bool
     is_normal_ws: bool
     is_body_or_cell: bool
     is_hr_leaf: bool
@@ -9311,7 +9310,6 @@ priv fn compute_block_setup(
         && tag != "fieldset"
 
     let has_def_h = forced_outer_h.is_some() || s.height.resolve_opt(avail_h).is_some()
-    let has_min_h = s.min_height.resolve(avail_h) > 0.0
     let establishes_bfc = non_body_bfc || tag == "body"
 
     BlockLayoutSetup {
@@ -9335,10 +9333,8 @@ priv fn compute_block_setup(
         has_top_collapse_barrier: pad.top > 0.0
             || border.top > 0.0
             || establishes_bfc
-        has_bot_collapse_barrier: pad.bottom > 0.0
+        contains_end_margin: pad.bottom > 0.0
             || border.bottom > 0.0
-            || has_def_h
-            || has_min_h
             || establishes_bfc
         is_normal_ws: s.white_space == WhiteSpace.Normal
         is_body_or_cell
@@ -9833,6 +9829,9 @@ priv struct BlockFrame {
     has_last_child_struts: bool
     last_child_top_strut: MarginStrut
     last_child_bot_strut: MarginStrut
+    has_non_self_collapsing_child: bool = false
+    has_last_child_self_collapsing: bool = false
+    last_child_is_self_collapsing: bool = false
     ol_step: i32
     ol_counter: i32
     ol_type_override: Option<ListStyleType>
@@ -9847,6 +9846,7 @@ priv struct BlockFrame {
     pending_prevent_top_collapse: bool
     pending_float_extra_x: f64
     pending_float_min_y: f64
+    pending_child_avail_w: f64 = 0.0
     escaped_floats: Vec<FloatExclusion>
     cap_word_start: bool = true
     pushed_container: bool = false
@@ -9887,8 +9887,10 @@ priv fn finish_block_child(
     prevent_top_collapse: bool,
     float_extra_x: f64,
     float_min_y: f64,
+    child_avail_w: f64,
 ) -> () {
-    let has_clearance = float_min_y > f.cursor_y
+    let orig_cursor_y = f.cursor_y
+    let has_clearance = float_min_y > orig_cursor_y + 0.0001
     if has_clearance {
         f.cursor_y = float_min_y
     }
@@ -9908,9 +9910,16 @@ priv fn finish_block_child(
     let mt = last_e.margin.top
     let mb = last_e.margin.bottom
     let ml = last_e.margin.left
+    let mr = last_e.margin.right
     let mt_strut = if f.has_last_child_struts { f.last_child_top_strut } else { MarginStrut.from(mt) }
     let mb_strut = if f.has_last_child_struts { f.last_child_bot_strut } else { MarginStrut.from(mb) }
     f.has_last_child_struts = false
+    let inner_empty_or_sc = if f.has_last_child_self_collapsing {
+        f.last_child_is_self_collapsing
+    } else {
+        only_floats_inside(state, f.children_boxes[last_idx])
+    }
+    f.has_last_child_self_collapsing = false
     let cs_h_zero_or_auto = cs.height.is_auto()
         || match cs.height.resolve_opt(f.setup.child_avail_h) {
             .Some(hv) => hv <= 0.0001
@@ -9921,16 +9930,23 @@ priv fn finish_block_child(
         && last_e.padding.bottom == 0.0
         && last_e.border.top == 0.0
         && last_e.border.bottom == 0.0
-        && only_floats_inside(state, f.children_boxes[last_idx])
+        && inner_empty_or_sc
         && f.children_boxes[last_idx].run_len == 0u16
         && cs_disp == Display.Block
         && cs.overflow == Overflow.Visible
         && cs_h_zero_or_auto
         && cs.min_height.resolve(f.setup.child_avail_h) <= 0.0
+    let parent_st = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()]
+    let parent_is_rtl = parent_st.direction == Direction.Rtl
+    let eff_flow_w = if child_avail_w > 0.0 { child_avail_w } else { f.setup.flow_w }
 
     if child_is_self_collapsing {
         let self_strut = MarginStrut.merge(mt_strut, mb_strut)
-        let child_x = f.setup.content_x + float_extra_x + ml
+        let child_x = if parent_is_rtl {
+            f.setup.content_x + float_extra_x + eff_flow_w - mr - f.children_boxes[last_idx].rect.w
+        } else {
+            f.setup.content_x + float_extra_x + ml
+        }
         let dx = child_x - f.children_boxes[last_idx].rect.x
         let gap = if f.children_boxes[last_idx].children.is_empty() {
             0.0
@@ -9945,8 +9961,7 @@ priv fn finish_block_child(
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
         shift_pending_abs_static(mut state, f.pending_child_abs_mark, f.pending_child_fixed_mark, dx, dy)
         let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
-        let rel_rtl = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].direction == Direction.Rtl
-        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, rel_rtl)
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, parent_is_rtl)
         if f.has_prev_block {
             f.prev_margin_strut = MarginStrut.merge(f.prev_margin_strut, self_strut)
         } else if !prevent_top_collapse {
@@ -9960,16 +9975,21 @@ priv fn finish_block_child(
             MarginStrut.merge(f.prev_margin_strut, mt_strut).sum()
         } else if prevent_top_collapse {
             mt_strut.sum()
+        } else if has_clearance {
+            // CSS 2.1 §9.5.2: clearance inhibits collapsing the cleared child's top margin
+            // with the parent's top margin; place border-top at max(float_bottom, orig_cursor_y + mt).
+            f.cursor_y = std.f64.max(f.cursor_y, orig_cursor_y + mt_strut.sum())
+            0.0
         } else {
             f.top_margin_strut = MarginStrut.merge(f.top_margin_strut, mt_strut)
             0.0
         }
         f.cursor_y = f.cursor_y + y_advance
-        let f_ta = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].text_align
+        let f_ta = parent_st.text_align
         let webkit_center_dx = if f_ta == TextAlign.WebkitCenter
             && !cs.margin_left.is_auto() && !cs.margin_right.is_auto()
         {
-            let child_outer_w = f.children_boxes[last_idx].rect.w + ml + last_e.margin.right
+            let child_outer_w = f.children_boxes[last_idx].rect.w + ml + mr
             if f.setup.flow_w > child_outer_w + 0.001 {
                 (f.setup.flow_w - child_outer_w) * 0.5
             } else {
@@ -9978,7 +9998,11 @@ priv fn finish_block_child(
         } else {
             0.0
         }
-        let child_x = f.setup.content_x + float_extra_x + ml + webkit_center_dx
+        let child_x = if parent_is_rtl && webkit_center_dx == 0.0 {
+            f.setup.content_x + float_extra_x + eff_flow_w - mr - f.children_boxes[last_idx].rect.w
+        } else {
+            f.setup.content_x + float_extra_x + ml + webkit_center_dx
+        }
         if !f.active_floats.is_empty() && avoids_floats(state, cid, cs_disp) {
             // A formatting context (including a flex row) may start above
             // a float but still intersect it partway down the border box.
@@ -9997,10 +10021,10 @@ priv fn finish_block_child(
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
         shift_pending_abs_static(mut state, f.pending_child_abs_mark, f.pending_child_fixed_mark, dx, dy)
         let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
-        let rel_rtl = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].direction == Direction.Rtl
-        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, rel_rtl)
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, parent_is_rtl)
         f.cursor_y = f.cursor_y + f.children_boxes[last_idx].rect.h
         f.has_inflow_content = true
+        f.has_non_self_collapsing_child = true
         f.has_prev_block = true
         f.prev_margin_strut = mb_strut
     }
@@ -10354,6 +10378,7 @@ priv fn flush_block_frame_inline(
     )
     if !lines.is_empty() || lh > 0.0 {
         frame.has_inflow_content = true
+        frame.has_non_self_collapsing_child = true
     }
     for lb in move lines {
         frame.children_boxes.push(move lb)
@@ -10499,7 +10524,7 @@ priv fn layout_block_handle_oof_or_float(
     }
     if cs_float != FloatKind.None {
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, false)
-        let cy_now = frame.cursor_y
+        let cy_now = frame.cursor_y + (if frame.has_prev_block { frame.prev_margin_strut.sum() } else { 0.0 })
         let rel_h_fl = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
         let cb_rtl_fl = state.styled.pool.styles[block_sid.to_u64()].direction == Direction.Rtl
         layout_block_float_child(
@@ -10628,7 +10653,7 @@ priv fn layout_split_inline_node(
         layout_element_into_floats(
             mut state, mut fonts, cid, child_w, frame.setup.child_avail_h, href, .None, .None, move tr_fl, mut frame.children_boxes,
         )
-        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y)
+        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y, child_w)
         seg_start = frame.pending_inline.len()
         cid = state.dom.next_sibling(cid)
     }
@@ -10785,6 +10810,7 @@ priv fn layout_block_step_children(
             frame.pending_prevent_top_collapse = prevent_top_collapse
             frame.pending_float_extra_x = float_extra_x
             frame.pending_float_min_y = float_min_y
+            frame.pending_child_avail_w = eff_w
             frame.pending_child_abs_mark = state.pending_abs.len()
             frame.pending_child_fixed_mark = state.pending_fixed.len()
             return .Some((cid, eff_w, eff_h, frame.href.clone(), move child_floats))
@@ -10808,7 +10834,7 @@ priv fn layout_block_step_children(
             state.allow_lazy_table_here = saved_lazy
         }
         state.layout_depth = saved_d
-        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y)
+        finish_block_child(mut state, mut fonts, mut frame, cid, cs_disp, prevent_top_collapse, float_extra_x, float_min_y, eff_w)
     }
     .None
 }
@@ -10846,7 +10872,8 @@ priv fn layout_block_push_into(
             let pprev = frame.pending_prevent_top_collapse
             let pfx = frame.pending_float_extra_x
             let pfy = frame.pending_float_min_y
-            finish_block_child(mut state, mut fonts, mut frame, pcid, pdisp, pprev, pfx, pfy)
+            let paw = frame.pending_child_avail_w
+            finish_block_child(mut state, mut fonts, mut frame, pcid, pdisp, pprev, pfx, pfy, paw)
             if !frame.escaped_floats.is_empty() {
                 let escaped = std.mem.take(mut frame.escaped_floats)
                 if !frame.children_boxes.is_empty() {
@@ -10886,10 +10913,22 @@ priv fn layout_block_push_into(
         } else {
             frame.pending_inline.truncate(0u64)
             if frame.has_prev_block {
-                if frame.setup.has_bot_collapse_barrier {
+                if frame.setup.contains_end_margin {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_strut.sum()
-                } else if !frame.setup.is_body_or_cell {
-                    frame.bot_margin_strut = MarginStrut.merge(frame.bot_margin_strut, frame.prev_margin_strut)
+                } else if !frame.setup.is_body_or_cell && !frame.setup.has_def_h {
+                    // Blink block_layout_algorithm.cc:1450: only suppress bottom margin collapse
+                    // when min-height/max-height actually alters the block's height from its auto content height.
+                    let auto_ch_chk = std.f64.max(0.0, frame.cursor_y - frame.setup.content_y)
+                    let s_chk = state.styled.pool.styles[f_sid.to_u64()]
+                    let is_cell_chk = is_table_cell_node(state.dom, frame.node_id, s_chk)
+                    let final_ch_chk = if frame.setup.forced_outer_h is .Some(fh) {
+                        std.f64.max(0.0, fh - frame.setup.v_chrome)
+                    } else {
+                        resolve_block_final_ch(is_cell_chk, s_chk, auto_ch_chk, frame.setup.cw, frame.avail_h, frame.setup.pad, frame.setup.border, false)
+                    }
+                    if std.f64.abs(final_ch_chk - auto_ch_chk) <= 0.001 {
+                        frame.bot_margin_strut = MarginStrut.merge(frame.bot_margin_strut, frame.prev_margin_strut)
+                    }
                 }
             }
         }
@@ -10920,6 +10959,8 @@ priv fn layout_block_push_into(
             frames[p_idx].last_child_top_strut = frame.top_margin_strut
             frames[p_idx].last_child_bot_strut = frame.bot_margin_strut
             frames[p_idx].has_last_child_struts = true
+            frames[p_idx].last_child_is_self_collapsing = !frame.has_non_self_collapsing_child
+            frames[p_idx].has_last_child_self_collapsing = true
             layout_block_finalize_push(
                 mut state, mut fonts, frame.node_id, frame.avail_w, frame.setup, frame.margin, frame.avail_h,
                 frame.cursor_y, frame.abs_mark, frame.fixed_mark, frame.href, move frame.children_boxes, mut frames[p_idx].children_boxes,
@@ -11076,6 +11117,43 @@ priv fn layout_flex_box(
     b
 }
 
+// CSS Sizing 4 §5.2: Transfer block min/max-height constraints through aspect-ratio to inline width.
+priv fn transferred_min_max_content_w(
+    s: ComputedStyle,
+    avail_w: f64,
+    avail_h: f64,
+    pad: EdgeValues,
+    border: EdgeValues,
+) -> (Option<f64>, Option<f64>) {
+    if s.aspect_ratio <= 0.001 || !s.width.is_auto() || !s.height.is_auto() {
+        return (.None, .None)
+    }
+    let t_min_w: Option<f64> = if s.min_height.resolve_opt(avail_h) is .Some(mnh) {
+        .Some(aspect_ratio_content_w(s, mnh, pad, border))
+    } else {
+        .None
+    }
+    let t_max_w: Option<f64> = if s.max_height.resolve_opt(avail_h) is .Some(mxh) {
+        .Some(aspect_ratio_content_w(s, mxh, pad, border))
+    } else {
+        .None
+    }
+    if s.max_width.resolve_opt(avail_w) is .Some(mxw) {
+        let mx_c = to_content_w(s, mxw, pad, border)
+        if t_min_w is .Some(tmn) { t_min_w = .Some(std.f64.min(tmn, mx_c)) }
+    }
+    if s.min_width.resolve_opt(avail_w) is .Some(mnw) {
+        let mn_c = to_content_w(s, mnw, pad, border)
+        if t_max_w is .Some(tmx) { t_max_w = .Some(std.f64.max(tmx, mn_c)) }
+    }
+    if t_min_w is .Some(tmn) {
+        if t_max_w is .Some(tmx) {
+            if tmx < tmn { t_max_w = .Some(tmn) }
+        }
+    }
+    (t_min_w, t_max_w)
+}
+
 priv fn resolve_container_cw_and_margins(
     state: LayoutState,
     fonts: FontRegistry,
@@ -11102,7 +11180,13 @@ priv fn resolve_container_cw_and_margins(
     } else {
         let ml = if ml_auto { 0.0 } else { margin.left }
         let mr = if mr_auto { 0.0 } else { margin.right }
-        clamp_content_width_node(state, fonts, node_id, s, std.f64.max(0.0, avail_w - ml - mr - h_chrome), avail_w, pad, border, margin)
+        let raw_cw = std.f64.max(0.0, avail_w - ml - mr - h_chrome)
+        if allow_ar && s.aspect_ratio > 0.001 && s.height.is_auto() {
+            let (t_min_w, t_max_w) = transferred_min_max_content_w(s, avail_w, avail_h, pad, border)
+            if t_max_w is .Some(tmx) { raw_cw = std.f64.min(raw_cw, tmx) }
+            if t_min_w is .Some(tmn) { raw_cw = std.f64.max(raw_cw, tmn) }
+        }
+        clamp_content_width_node(state, fonts, node_id, s, raw_cw, avail_w, pad, border, margin)
     }
     let box_w = cw + h_chrome
     if forced_outer_w is .None {
@@ -11234,14 +11318,14 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut fonts: FontRegistry, 
                 continue
             }
             match resolve_item_align(st.align_items, cs.align_self) {
-                AlignItems.Stretch => {
+                AlignItems.Normal | AlignItems.Stretch => {
                     if cs.height.is_auto() {
                         let nh = child.rect.h + dh
                         stretch_box_height(mut state, mut fonts, mut child, nh)
                     }
                 }
                 AlignItems.Center => shift_box_tree(mut state, mut child, 0.0, dh * 0.5)
-                AlignItems.FlexEnd => shift_box_tree(mut state, mut child, 0.0, dh)
+                AlignItems.FlexEnd | AlignItems.End => shift_box_tree(mut state, mut child, 0.0, dh)
                 _ => ()
             }
         }
@@ -11327,6 +11411,35 @@ priv fn finalize_container_box(
     )
 }
 
+priv fn flex_align_stretches(eff_align: AlignItems) -> bool {
+    eff_align == AlignItems.Stretch || eff_align == AlignItems.Normal
+}
+
+priv fn subtree_needs_relayout_on_stretch(state: LayoutState, node_id: u32, depth: u32) -> bool {
+    if depth >= 4u32 { return false }
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+            if cs.display != Display.None {
+                if length_has_pct(cs.height) || length_has_pct(cs.min_height) || length_has_pct(cs.max_height)
+                    || cs.calc_height.is_some() || !cs.position_exprs.is_empty()
+                    || cs.display == Display.Flex || cs.display == Display.InlineFlex
+                    || cs.display == Display.Grid || cs.display == Display.InlineGrid
+                    || cs.position == Position.Absolute
+                {
+                    return true
+                }
+                if subtree_needs_relayout_on_stretch(state, cid, depth + 1u32) {
+                    return true
+                }
+            }
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
 priv fn flex_cross_offset(
     start_auto: bool,
     end_auto: bool,
@@ -11335,7 +11448,8 @@ priv fn flex_cross_offset(
     item_cross: f64,
     m_start: f64,
     m_end: f64,
-    is_wrap_reverse: bool,
+    flex_cross_rev: bool,
+    writing_cross_rev: bool,
 ) -> f64 {
     if start_auto && end_auto {
         std.f64.max(0.0, (line_cross - item_cross) * 0.5)
@@ -11345,9 +11459,11 @@ priv fn flex_cross_offset(
         m_start
     } else {
         match eff_align {
-            AlignItems.FlexEnd => if is_wrap_reverse { m_start } else { line_cross - item_cross - m_end }
-            AlignItems.Center => (line_cross - item_cross) * 0.5
-            _ => if is_wrap_reverse { line_cross - item_cross - m_end } else { m_start }
+            AlignItems.FlexEnd => if flex_cross_rev { m_start } else { line_cross - item_cross - m_end }
+            AlignItems.Start => if writing_cross_rev { line_cross - item_cross - m_end } else { m_start }
+            AlignItems.End => if writing_cross_rev { m_start } else { line_cross - item_cross - m_end }
+            AlignItems.Center => m_start + (line_cross - item_cross - m_start - m_end) * 0.5
+            _ => if flex_cross_rev { line_cross - item_cross - m_end } else { m_start }
         }
     }
 }
@@ -11516,6 +11632,11 @@ priv fn layout_flex_box_impl(
             continue
         }
         let csid = state.styled.node_style_id(cid)
+        let resolved_csid = resolve_flow_length_exprs_axis(mut state, csid, cw, child_avail_h, !is_row)
+        if resolved_csid != csid {
+            state.styled.node_style[cid.to_u64()] = resolved_csid
+            csid = resolved_csid
+        }
         let cs = state.styled.pool.styles[csid.to_u64()]
         if cs.display == Display.None {
             continue
@@ -11551,14 +11672,19 @@ priv fn layout_flex_box_impl(
         let max_main = 1.0e9
 
         if is_row {
-            // An <img> with no width of its own is as wide as its height and its natural
-            // proportions make it, which only laying the picture out can tell.
-            // Use ignore_self_width = true so content_size_suggestion (FLX-01) and
-            // flex-basis: content (FLX-12) reflect actual content size rather than item width.
-            let iw = if state.dom.node_tag_is(cid, "img") && cs.width.is_auto() {
-                let img_w = layout_img_element(mut state, mut fonts, cid, cw, child_avail_h, "", .None).rect.w
-                    + std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
-                IntrinsicWidths { min_w: img_w, max_w: img_w }
+            // Replaced <img> and inline <svg> with auto width transfer min/max-height through
+            // their intrinsic aspect ratio, which laying out the replaced box determines.
+            let is_img_or_svg = state.dom.node_tag_is(cid, "img") || is_svg_tag(ctag, cn.is_svg)
+            let iw = if is_img_or_svg && cs.width.is_auto() {
+                let ex_mark = state.extras.len()
+                let rep_box = if state.dom.node_tag_is(cid, "img") {
+                    layout_img_element(mut state, mut fonts, cid, cw, child_avail_h, "", .None)
+                } else {
+                    layout_svg_element(mut state, mut fonts, cid, cw, child_avail_h, "", .None)
+                }
+                state.extras.truncate(ex_mark)
+                let rep_w = rep_box.rect.w + std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
+                IntrinsicWidths { min_w: rep_w, max_w: rep_w }
             } else {
                 measure_node_intrinsic_impl(state, fonts, cid, 0u32, true)
             }
@@ -11575,7 +11701,7 @@ priv fn layout_flex_box_impl(
                     .Some(aspect_ratio_content_w(cs, raw_h, cp, cb) + h_ch)
                 } else if s_flex_wrap == FlexWrap.Nowrap
                     && definite_ch is .Some(dch)
-                    && resolve_item_align(s_align_items, cs.align_self) == AlignItems.Stretch
+                    && flex_align_stretches(resolve_item_align(s_align_items, cs.align_self))
                     && !cs.margin_top.is_auto()
                     && !cs.margin_bottom.is_auto()
                 {
@@ -11621,6 +11747,16 @@ priv fn layout_flex_box_impl(
                     min_main = std.f64.min(min_main, ar_w)
                 }
             }
+            // CSS Sizing 4 §5.2: Transfer block min/max-height through aspect-ratio onto main axis.
+            if cs.aspect_ratio > 0.001 && cs.width.is_auto() && cs.height.is_auto() {
+                let (t_min_w, t_max_w) = transferred_min_max_content_w(cs, cw, child_avail_h, cp, cb)
+                if t_max_w is .Some(tmx) {
+                    max_main = std.f64.min(max_main, tmx + h_ch)
+                }
+                if t_min_w is .Some(tmn) {
+                    min_main = std.f64.max(min_main, tmn + h_ch)
+                }
+            }
             if cs.min_width.is_auto() { min_main = std.f64.min(min_main, max_main) }
         } else {
             let cs_box_sizing = cs.box_sizing
@@ -11630,7 +11766,8 @@ priv fn layout_flex_box_impl(
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
             let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
-            let need_min = auto_min && cs_shrink > 0.0 && constrained_column
+            // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
+            let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             let natural = if need_min || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none()) {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
             } else {
@@ -11658,6 +11795,7 @@ priv fn layout_flex_box_impl(
             if cs_max_h_opt is .Some(mx) {
                 max_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mx, v_ch) } else { mx + v_ch }
             }
+            if cs.min_height.is_auto() { min_main = std.f64.min(min_main, max_main) }
         }
 
         let main_chrome = if is_row { h_ch } else { v_ch }
@@ -11745,7 +11883,10 @@ priv fn layout_flex_box_impl(
         }
     }
 
-    if s_flex_wrap == FlexWrap.WrapReverse && flex_lines.len() > 1u64 {
+    let is_wrap_rev = s_flex_wrap == FlexWrap.WrapReverse
+    let cross_rtl_flip = !is_row && is_rtl
+    let cross_is_rev = is_wrap_rev != cross_rtl_flip
+    if cross_is_rev && flex_lines.len() > 1u64 {
         let nl = flex_lines.len()
         let rev_lines: Vec<(u64, u64)> = Vec.with_capacity< (u64, u64) >(nl)
         for ri in 0..nl {
@@ -11757,6 +11898,10 @@ priv fn layout_flex_box_impl(
     let content_x = border.left + pad.left
     let content_y = border.top + pad.top
     let n_lines = flex_lines.len()
+    let single_line_uses_container_cross = n_lines == 1u64
+        && (s_flex_wrap == FlexWrap.Nowrap
+            || s_align_content == AlignContent.Normal
+            || s_align_content == AlignContent.Stretch)
 
     let all_line_boxes: Vec<Vec<Option<LayoutBox>>> = Vec.with_capacity<Vec<Option<LayoutBox>>>(n_lines)
     let line_cross_sizes: Vec<f64> = Vec.with_capacity<f64>(n_lines)
@@ -11900,7 +12045,7 @@ priv fn layout_flex_box_impl(
                 // item's inline size comes from the container's cross axis.
                 let text_w = if is_row {
                     it.target_main
-                } else if s_align_items == AlignItems.Stretch && n_lines == 1u64 {
+                } else if flex_align_stretches(s_align_items) && single_line_uses_container_cross {
                     cw
                 } else {
                     let iw = measure_text_intrinsic(fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()])
@@ -11912,9 +12057,9 @@ priv fn layout_flex_box_impl(
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let eff_align = resolve_item_align(s_align_items, its.align_self)
                 if is_row {
-                    let forced_h: Option<f64> = if n_lines == 1u64
+                    let forced_h: Option<f64> = if single_line_uses_container_cross
                         && definite_ch is .Some(dch)
-                        && eff_align == AlignItems.Stretch
+                        && flex_align_stretches(eff_align)
                         && its.height.is_auto()
                         && !its.margin_top.is_auto()
                         && !its.margin_bottom.is_auto()
@@ -11930,7 +12075,7 @@ priv fn layout_flex_box_impl(
                     }
                     layout_pseudo_item_box(mut state, mut fonts, it.style_id, it.node_id, it.pseudo_text, cw, child_avail_h, href, .Some(it.target_main), forced_h)
                 } else {
-                    let forced_w: Option<f64> = if its.width.is_auto() && eff_align == AlignItems.Stretch && n_lines == 1u64
+                    let forced_w: Option<f64> = if its.width.is_auto() && flex_align_stretches(eff_align) && single_line_uses_container_cross
                         && !its.margin_left.is_auto() && !its.margin_right.is_auto()
                     {
                         let cm = resolve_margin(its, cw)
@@ -11943,9 +12088,9 @@ priv fn layout_flex_box_impl(
             } else if is_row {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let eff_align = resolve_item_align(s_align_items, its.align_self)
-                let forced_h: Option<f64> = if n_lines == 1u64
+                let forced_h: Option<f64> = if single_line_uses_container_cross
                     && definite_ch is .Some(dch)
-                    && eff_align == AlignItems.Stretch
+                    && flex_align_stretches(eff_align)
                     && its.height.is_auto()
                     && !its.margin_top.is_auto()
                     && !its.margin_bottom.is_auto()
@@ -11968,7 +12113,7 @@ priv fn layout_flex_box_impl(
                     let ipad = resolve_padding(its, cw)
                     let ibdr = resolve_border(its)
                     let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
-                    if eff_align == AlignItems.Stretch && n_lines == 1u64
+                    if flex_align_stretches(eff_align) && single_line_uses_container_cross
                         && !its.margin_left.is_auto() && !its.margin_right.is_auto()
                     {
                         // FLX-02: clamp stretched column flex item width to min-width / max-width
@@ -12019,7 +12164,7 @@ priv fn layout_flex_box_impl(
             if is_row {
                 let its_bl = state.styled.pool.styles[it.style_id.to_u64()]
                 if resolve_item_align(s_align_items, its_bl.align_self) == AlignItems.Baseline {
-                    let bl = flex_first_baseline_offset(b, state.runs) + bm.top
+                    let bl = flex_item_baseline_offset(b, bm, state.runs, state.styled.pool.styles.view_of()) + bm.top
                     line_max_bl = std.f64.max(line_max_bl, bl)
                     if !its_bl.margin_top.is_auto() && !its_bl.margin_bottom.is_auto() {
                         line_max_under = std.f64.max(line_max_under, cross_outer - bl)
@@ -12062,12 +12207,16 @@ priv fn layout_flex_box_impl(
     } else {
         .Some(cw)
     }
-    let is_wrap_rev = s_flex_wrap == FlexWrap.WrapReverse
+    let cross_avail_is_definite = if is_row { definite_ch.is_some() } else { true }
     let cross_start = 0.0
     let extra_cross_gap = 0.0
     if n_lines == 1u64 {
         if container_cross_avail is .Some(cca) {
-            if s_flex_wrap == FlexWrap.Nowrap
+            if s_flex_wrap == FlexWrap.Nowrap && cross_avail_is_definite {
+                // CSS Flexbox §9.4 Step 8: single-line nowrap flex line cross size is
+                // the container's definite inner cross size (do NOT inflate for overflowing items).
+                line_cross_sizes[0] = cca
+            } else if s_flex_wrap == FlexWrap.Nowrap
                 || s_align_content == AlignContent.Normal
                 || s_align_content == AlignContent.Stretch
             {
@@ -12075,12 +12224,18 @@ priv fn layout_flex_box_impl(
             } else {
                 let raw_free_cross = cca - line_cross_sizes[0]
                 match s_align_content {
-                    AlignContent.FlexStart => { cross_start = if is_wrap_rev { raw_free_cross } else { 0.0 } }
-                    AlignContent.FlexEnd => { cross_start = if is_wrap_rev { 0.0 } else { raw_free_cross } }
-                    AlignContent.Start => { cross_start = 0.0 }
-                    AlignContent.End => { cross_start = raw_free_cross }
+                    AlignContent.FlexStart => { cross_start = if cross_is_rev { raw_free_cross } else { 0.0 } }
+                    AlignContent.FlexEnd => { cross_start = if cross_is_rev { 0.0 } else { raw_free_cross } }
+                    AlignContent.Start => { cross_start = if cross_rtl_flip { raw_free_cross } else { 0.0 } }
+                    AlignContent.End => { cross_start = if cross_rtl_flip { 0.0 } else { raw_free_cross } }
                     AlignContent.Center => { cross_start = raw_free_cross * 0.5 }
-                    AlignContent.SpaceAround | AlignContent.SpaceEvenly => { cross_start = std.f64.max(0.0, raw_free_cross) * 0.5 }
+                    AlignContent.SpaceBetween => {
+                        if raw_free_cross < 0.0 && cross_is_rev { cross_start = raw_free_cross }
+                    }
+                    AlignContent.SpaceAround | AlignContent.SpaceEvenly => {
+                        if raw_free_cross > 0.0 { cross_start = raw_free_cross * 0.5 }
+                        else if raw_free_cross < 0.0 && cross_is_rev { cross_start = raw_free_cross }
+                    }
                     _ => ()
                 }
             }
@@ -12096,25 +12251,39 @@ priv fn layout_flex_box_impl(
                         for li in 0..n_lines {
                             line_cross_sizes[li] = line_cross_sizes[li] + add
                         }
-                    } else if is_wrap_rev {
+                    } else if cross_is_rev {
                         cross_start = raw_free_cross
                     }
                 }
-                AlignContent.FlexStart => { cross_start = if is_wrap_rev { raw_free_cross } else { 0.0 } }
-                AlignContent.FlexEnd => { cross_start = if is_wrap_rev { 0.0 } else { raw_free_cross } }
-                AlignContent.Start => { cross_start = 0.0 }
-                AlignContent.End => { cross_start = raw_free_cross }
+                AlignContent.FlexStart => { cross_start = if cross_is_rev { raw_free_cross } else { 0.0 } }
+                AlignContent.FlexEnd => { cross_start = if cross_is_rev { 0.0 } else { raw_free_cross } }
+                AlignContent.Start => { cross_start = if cross_rtl_flip { raw_free_cross } else { 0.0 } }
+                AlignContent.End => { cross_start = if cross_rtl_flip { 0.0 } else { raw_free_cross } }
                 AlignContent.Center => { cross_start = raw_free_cross * 0.5 }
-                AlignContent.SpaceBetween => { extra_cross_gap = free_cross / (n_lines - 1u64).to_f64() }
+                AlignContent.SpaceBetween => {
+                    if raw_free_cross > 0.0 {
+                        extra_cross_gap = free_cross / (n_lines - 1u64).to_f64()
+                    } else if cross_is_rev {
+                        cross_start = raw_free_cross
+                    }
+                }
                 AlignContent.SpaceAround => {
-                    let per = free_cross / n_lines.to_f64()
-                    cross_start = per * 0.5
-                    extra_cross_gap = per
+                    if raw_free_cross > 0.0 {
+                        let per = free_cross / n_lines.to_f64()
+                        cross_start = per * 0.5
+                        extra_cross_gap = per
+                    } else if cross_is_rev {
+                        cross_start = raw_free_cross
+                    }
                 }
                 AlignContent.SpaceEvenly => {
-                    let per = free_cross / (n_lines + 1u64).to_f64()
-                    cross_start = per
-                    extra_cross_gap = per
+                    if raw_free_cross > 0.0 {
+                        let per = free_cross / (n_lines + 1u64).to_f64()
+                        cross_start = per
+                        extra_cross_gap = per
+                    } else if cross_is_rev {
+                        cross_start = raw_free_cross
+                    }
                 }
             }
         }
@@ -12166,8 +12335,8 @@ priv fn layout_flex_box_impl(
             JustifyContent.SpaceBetween => {
                 if count > 1u64 && jc_pos > 0.0 {
                     extra_gap = jc_pos / (count - 1u64).to_f64()
-                } else if is_reverse && jc_pos > 0.0 {
-                    main_start = jc_pos
+                } else if is_reverse {
+                    main_start = jc_raw
                 }
             }
             JustifyContent.SpaceAround => {
@@ -12175,6 +12344,8 @@ priv fn layout_flex_box_impl(
                     let per = jc_pos / count.to_f64()
                     main_start = per * 0.5
                     extra_gap = per
+                } else if jc_raw < 0.0 && is_reverse {
+                    main_start = jc_raw
                 }
             }
             JustifyContent.SpaceEvenly => {
@@ -12182,6 +12353,8 @@ priv fn layout_flex_box_impl(
                     let per = jc_pos / (count + 1u64).to_f64()
                     main_start = per
                     extra_gap = per
+                } else if jc_raw < 0.0 && is_reverse {
+                    main_start = jc_raw
                 }
             }
         }
@@ -12208,7 +12381,7 @@ priv fn layout_flex_box_impl(
                 let mt_auto = its.margin_top.is_auto()
                 let mb_auto = its.margin_bottom.is_auto()
                 let h_auto = its.height.is_auto()
-                if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && h_auto {
+                if !mt_auto && !mb_auto && flex_align_stretches(eff_align) && h_auto {
                     // FLX-02: clamp stretched row flex item height against min-height / max-height
                     let ipad = resolve_padding(its, cw)
                     let ibdr = resolve_border(its)
@@ -12216,16 +12389,18 @@ priv fn layout_flex_box_impl(
                     let raw_ch = std.f64.max(0.0, line_cross - bm.top - bm.bottom - ivc)
                     let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
                     let target_h = std.f64.max(b.rect.h, clamped_h)
-                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid) {
+                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && !it.is_pseudo
+                        && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32))
+                    {
                         b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h))
                     } else if target_h > b.rect.h + 0.01 {
                         stretch_box_height(mut state, mut fonts, mut b, target_h)
                     }
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
-                    std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
+                    std.f64.max(bm.top, max_baseline - flex_item_baseline_offset(b, bm, state.runs, state.styled.pool.styles.view_of()))
                 } else {
-                    flex_cross_offset(mt_auto, mb_auto, eff_align, line_cross, b.rect.h, bm.top, bm.bottom, is_wrap_rev)
+                    flex_cross_offset(mt_auto, mb_auto, eff_align, line_cross, b.rect.h, bm.top, bm.bottom, cross_is_rev, cross_rtl_flip)
                 }
                 target_x = content_x + main_cursor + m_start
                 target_y = content_y + cross_cursor + cross_off
@@ -12234,7 +12409,7 @@ priv fn layout_flex_box_impl(
                 // FLX-09: stretch column flex items to line_cross even when n_lines > 1
                 let ml_auto = its.margin_left.is_auto()
                 let mr_auto = its.margin_right.is_auto()
-                if !ml_auto && !mr_auto && eff_align == AlignItems.Stretch && its.width.is_auto() && !it.is_anon_text {
+                if !ml_auto && !mr_auto && flex_align_stretches(eff_align) && its.width.is_auto() && !it.is_anon_text {
                     let ipad = resolve_padding(its, cw)
                     let ibdr = resolve_border(its)
                     let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
@@ -12246,7 +12421,7 @@ priv fn layout_flex_box_impl(
                     }
                 }
                 let cross_off = flex_cross_offset(
-                    ml_auto, mr_auto, eff_align, line_cross, b.rect.w, bm.left, bm.right, is_wrap_rev,
+                    ml_auto, mr_auto, eff_align, line_cross, b.rect.w, bm.left, bm.right, cross_is_rev, cross_rtl_flip,
                 )
                 target_x = content_x + cross_cursor + cross_off
                 target_y = content_y + main_cursor + m_start
@@ -12299,8 +12474,10 @@ priv fn layout_flex_box_impl(
                 let eff_a = resolve_item_align(s_align_items, cs_a.align_self)
                 let cross_bias = match eff_a {
                     AlignItems.Center => 0.5
-                    AlignItems.FlexEnd => if is_wrap_rev { 0.0 } else { 1.0 }
-                    _ => if is_wrap_rev { 1.0 } else { 0.0 }
+                    AlignItems.FlexEnd => if cross_is_rev { 0.0 } else { 1.0 }
+                    AlignItems.Start => if cross_rtl_flip { 1.0 } else { 0.0 }
+                    AlignItems.End => if cross_rtl_flip { 0.0 } else { 1.0 }
+                    _ => if cross_is_rev { 1.0 } else { 0.0 }
                 }
                 let bx = if is_row { main_bias } else { cross_bias }
                 let by = if is_row { cross_bias } else { main_bias }
@@ -12318,8 +12495,10 @@ priv fn layout_flex_box_impl(
                 let eff_a = resolve_item_align(s_align_items, cs_f.align_self)
                 let cross_bias = match eff_a {
                     AlignItems.Center => 0.5
-                    AlignItems.FlexEnd => if is_wrap_rev { 0.0 } else { 1.0 }
-                    _ => if is_wrap_rev { 1.0 } else { 0.0 }
+                    AlignItems.FlexEnd => if cross_is_rev { 0.0 } else { 1.0 }
+                    AlignItems.Start => if cross_rtl_flip { 1.0 } else { 0.0 }
+                    AlignItems.End => if cross_rtl_flip { 0.0 } else { 1.0 }
+                    _ => if cross_is_rev { 1.0 } else { 0.0 }
                 }
                 let bx = if is_row { main_bias } else { cross_bias }
                 let by = if is_row { cross_bias } else { main_bias }
@@ -12340,25 +12519,39 @@ priv fn layout_flex_box_impl(
     res_flex
 }
 
-priv fn flex_first_baseline_offset(b: LayoutBox, runs: TextRunPool) -> f64 {
+priv fn flex_first_baseline_offset_opt(b: LayoutBox, runs: TextRunPool, styles: [ComputedStyle]) -> Option<f64> {
     if b.run_len > 0u16 {
-        return runs.run_y(b.run_start.to_u64()) - b.rect.y
+        return .Some(runs.run_y(b.run_start.to_u64()) - b.rect.y)
     }
     for i in 0..b.children.len() {
-        let child_bl = flex_first_baseline_offset(b.children[i], runs)
-        if child_bl > 0.0 {
-            return (b.children[i].rect.y - b.rect.y) + child_bl
+        let ch = b.children[i]
+        let csid = ch.style_id.to_u64()
+        if csid < styles.len() {
+            let cst = styles[csid]
+            if cst.position == Position.Absolute || cst.position == Position.Fixed || cst.float != FloatKind.None {
+                continue
+            }
+        }
+        if flex_first_baseline_offset_opt(ch, runs, styles) is .Some(child_bl) {
+            return .Some((ch.rect.y - b.rect.y) + child_bl)
         }
     }
-    b.rect.h
+    .None
+}
+
+priv fn flex_item_baseline_offset(b: LayoutBox, bm: EdgeValues, runs: TextRunPool, styles: [ComputedStyle]) -> f64 {
+    flex_first_baseline_offset_opt(b, runs, styles) ?? (b.rect.h + bm.bottom)
 }
 
 priv fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
     match item_self {
         AlignSelf.Auto => container_align
+        AlignSelf.Normal => AlignItems.Normal
         AlignSelf.Stretch => AlignItems.Stretch
         AlignSelf.FlexStart => AlignItems.FlexStart
         AlignSelf.FlexEnd => AlignItems.FlexEnd
+        AlignSelf.Start => AlignItems.Start
+        AlignSelf.End => AlignItems.End
         AlignSelf.Center => AlignItems.Center
         AlignSelf.Baseline => AlignItems.Baseline
     }
@@ -12391,55 +12584,288 @@ priv struct GridItemSource {
     is_before_pseudo: bool = true
 }
 
-priv fn grid_track_repeat_min_size(tr: GridTrackSize, cw: f64) -> f64 {
+priv fn grid_eval_breadth(kind: TrackBreadthKind, val: f64, pct: f64, avail_opt: Option<f64>) -> Option<f64> {
+    match kind {
+        TrackBreadthKind.Pt => .Some(val)
+        TrackBreadthKind.Percent => if avail_opt is .Some(a) { .Some(std.f64.max(0.0, (val / 100.0) * a)) } else { .None }
+        TrackBreadthKind.Calc => if avail_opt is .Some(a) { .Some(std.f64.max(0.0, val + (pct / 100.0) * a)) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn grid_breadth_is_definite(kind: TrackBreadthKind, has_avail: bool) -> bool {
+    kind == TrackBreadthKind.Pt || (has_avail && (kind == TrackBreadthKind.Percent || kind == TrackBreadthKind.Calc))
+}
+
+priv fn grid_breadth_is_intrinsic(kind: TrackBreadthKind, has_avail: bool) -> bool {
+    kind == TrackBreadthKind.Auto
+        || kind == TrackBreadthKind.MinContent
+        || kind == TrackBreadthKind.MaxContent
+        || (!has_avail && (kind == TrackBreadthKind.Percent || kind == TrackBreadthKind.Calc))
+}
+
+priv fn grid_track_repeat_min_size(tr: GridTrackSize, avail_opt: Option<f64>) -> f64 {
     match tr.kind {
         TrackSizeKind.Pt => tr.value
-        TrackSizeKind.Percent => (tr.value / 100.0) * cw
+        TrackSizeKind.Percent => if avail_opt is .Some(a) { (tr.value / 100.0) * a } else { 0.0 }
+        TrackSizeKind.Calc => if avail_opt is .Some(a) { std.f64.max(0.0, tr.value + (tr.val_pct / 100.0) * a) } else { std.f64.max(0.0, tr.value) }
         TrackSizeKind.MinMax => {
-            if tr.min_kind == TrackBreadthKind.Pt {
-                tr.min_pt
-            } else if tr.min_kind == TrackBreadthKind.Percent {
-                (tr.min_pt / 100.0) * cw
-            } else if tr.max_kind == TrackBreadthKind.Pt {
-                tr.max_val
-            } else if tr.max_kind == TrackBreadthKind.Percent {
-                (tr.max_val / 100.0) * cw
+            if grid_eval_breadth(tr.min_kind, tr.min_pt, tr.min_pct, avail_opt) is .Some(v) {
+                v
+            } else if grid_eval_breadth(tr.max_kind, tr.max_val, tr.max_pct, avail_opt) is .Some(v) {
+                v
             } else {
                 0.0
             }
         }
-        TrackSizeKind.FitContent => if tr.is_pct { (tr.value / 100.0) * cw } else { tr.value }
+        TrackSizeKind.FitContent => {
+            if tr.max_kind == TrackBreadthKind.Calc {
+                if avail_opt is .Some(a) { std.f64.max(0.0, tr.value + (tr.val_pct / 100.0) * a) } else { std.f64.max(0.0, tr.value) }
+            } else if tr.is_pct {
+                if avail_opt is .Some(a) { (tr.value / 100.0) * a } else { 0.0 }
+            } else {
+                tr.value
+            }
+        }
         _ => 0.0
     }
 }
 
-priv fn grid_track_minmax_spec(tr: GridTrackSize) -> (TrackBreadthKind, f64, TrackBreadthKind, f64, bool) {
+priv fn grid_track_minmax_spec(tr: GridTrackSize) -> (TrackBreadthKind, f64, f64, TrackBreadthKind, f64, f64, bool) {
     match tr.kind {
-        TrackSizeKind.Pt => (TrackBreadthKind.Pt, tr.value, TrackBreadthKind.Pt, tr.value, false)
-        TrackSizeKind.Percent => (TrackBreadthKind.Percent, tr.value, TrackBreadthKind.Percent, tr.value, false)
-        TrackSizeKind.Auto => (TrackBreadthKind.Auto, 0.0, TrackBreadthKind.Auto, 0.0, false)
-        TrackSizeKind.MinContent => (TrackBreadthKind.MinContent, 0.0, TrackBreadthKind.MinContent, 0.0, false)
-        TrackSizeKind.MaxContent => (TrackBreadthKind.MaxContent, 0.0, TrackBreadthKind.MaxContent, 0.0, false)
+        TrackSizeKind.Pt => (TrackBreadthKind.Pt, tr.value, 0.0, TrackBreadthKind.Pt, tr.value, 0.0, false)
+        TrackSizeKind.Percent => (TrackBreadthKind.Percent, tr.value, 0.0, TrackBreadthKind.Percent, tr.value, 0.0, false)
+        TrackSizeKind.Calc => (TrackBreadthKind.Calc, tr.value, tr.val_pct, TrackBreadthKind.Calc, tr.value, tr.val_pct, false)
+        TrackSizeKind.Auto => (TrackBreadthKind.Auto, 0.0, 0.0, TrackBreadthKind.Auto, 0.0, 0.0, false)
+        TrackSizeKind.MinContent => (TrackBreadthKind.MinContent, 0.0, 0.0, TrackBreadthKind.MinContent, 0.0, 0.0, false)
+        TrackSizeKind.MaxContent => (TrackBreadthKind.MaxContent, 0.0, 0.0, TrackBreadthKind.MaxContent, 0.0, 0.0, false)
         TrackSizeKind.FitContent => (
             TrackBreadthKind.Auto,
             0.0,
-            if tr.is_pct { TrackBreadthKind.Percent } else { TrackBreadthKind.Pt },
+            0.0,
+            if tr.max_kind == TrackBreadthKind.Calc { TrackBreadthKind.Calc } else if tr.is_pct { TrackBreadthKind.Percent } else { TrackBreadthKind.Pt },
             tr.value,
+            tr.val_pct,
             true,
         )
-        TrackSizeKind.Fr => (TrackBreadthKind.Auto, 0.0, TrackBreadthKind.Fr, tr.value, false)
-        TrackSizeKind.MinMax => (tr.min_kind, tr.min_pt, tr.max_kind, tr.max_val, false)
+        TrackSizeKind.Fr => (TrackBreadthKind.Auto, 0.0, 0.0, TrackBreadthKind.Fr, tr.value, 0.0, false)
+        TrackSizeKind.MinMax => (tr.min_kind, tr.min_pt, tr.min_pct, tr.max_kind, tr.max_val, tr.max_pct, false)
     }
 }
 
-priv fn grid_row_track_at(r: u64, grid_tpl_rows: [GridTrackSize], grid_auto_rows: [GridTrackSize]) -> Option<GridTrackSize> {
-    if r < grid_tpl_rows.len() {
-        .Some(grid_tpl_rows[r])
+priv fn expand_grid_auto_repeats(
+    raw_tracks: [GridTrackSize],
+    avail_opt: Option<f64>,
+    gap: f64,
+) -> (Vec<GridTrackSize>, Vec<bool>, bool) {
+    let non_auto_sum = 0.0
+    let non_auto_cnt: u64 = 0
+    let auto_pat_sum = 0.0
+    let auto_pat_cnt: u64 = 0
+    for ti in 0..raw_tracks.len() {
+        let tr = raw_tracks[ti]
+        let sz = grid_track_repeat_min_size(tr, avail_opt)
+        if tr.repeat_auto_fill || tr.repeat_auto_fit {
+            auto_pat_sum = auto_pat_sum + sz
+            auto_pat_cnt = auto_pat_cnt + 1u64
+        } else {
+            non_auto_sum = non_auto_sum + sz
+            non_auto_cnt = non_auto_cnt + 1u64
+        }
+    }
+    let auto_rep_cnt: u64 = if auto_pat_cnt > 0u64 {
+        if avail_opt is .Some(avail) {
+            let avail_for_rep = std.f64.max(0.0, avail - non_auto_sum - non_auto_cnt.to_f64() * gap + gap)
+            let rep_unit = std.f64.max(1.0, auto_pat_sum + auto_pat_cnt.to_f64() * gap)
+            std.num.max(1u64, std.num.min(64u64, ((avail_for_rep + 0.001) / rep_unit).to_u64()))
+        } else {
+            1u64
+        }
+    } else {
+        1u64
+    }
+    let out_tracks: Vec<GridTrackSize> = []
+    let out_autofit: Vec<bool> = []
+    let has_auto_fit = false
+    let rti: u64 = 0
+    while rti < raw_tracks.len() {
+        let tr = raw_tracks[rti]
+        if tr.repeat_auto_fill || tr.repeat_auto_fit {
+            let run_start = rti
+            let run_fit = tr.repeat_auto_fit
+            if run_fit { has_auto_fit = true }
+            while rti < raw_tracks.len() && (raw_tracks[rti].repeat_auto_fill || raw_tracks[rti].repeat_auto_fit) {
+                rti = rti + 1u64
+            }
+            for _ in 0..auto_rep_cnt {
+                for ri in run_start..rti {
+                    let concrete = raw_tracks[ri]
+                    concrete.repeat_auto_fill = false
+                    concrete.repeat_auto_fit = false
+                    out_tracks.push(concrete)
+                    out_autofit.push(run_fit)
+                }
+            }
+        } else {
+            out_tracks.push(tr)
+            out_autofit.push(false)
+            rti = rti + 1u64
+        }
+    }
+    (out_tracks, out_autofit, has_auto_fit)
+}
+
+priv fn grid_auto_track_for_signed_idx(signed_idx: i64, explicit_count: u64, auto_tracks: [GridTrackSize]) -> GridTrackSize {
+    if auto_tracks.is_empty() {
+        return GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto }
+    }
+    let m = auto_tracks.len().to_i64()
+    if signed_idx < 0 {
+        let k = ((signed_idx % m) + m) % m
+        auto_tracks[k.to_u64()]
+    } else {
+        let rel = if signed_idx >= explicit_count.to_i64() { signed_idx - explicit_count.to_i64() } else { 0 }
+        auto_tracks[(rel % m).to_u64()]
+    }
+}
+
+priv fn grid_row_track_at(
+    r: u64,
+    row_offset: u64,
+    grid_tpl_rows: [GridTrackSize],
+    grid_auto_rows: [GridTrackSize],
+) -> Option<GridTrackSize> {
+    if r < row_offset {
+        if grid_auto_rows.is_empty() {
+            return .None
+        }
+        return .Some(grid_auto_track_for_signed_idx(r.to_i64() - row_offset.to_i64(), grid_tpl_rows.len(), grid_auto_rows))
+    }
+    let er = r - row_offset
+    if er < grid_tpl_rows.len() {
+        .Some(grid_tpl_rows[er])
     } else if !grid_auto_rows.is_empty() {
-        .Some(grid_auto_rows[(r - grid_tpl_rows.len()) % grid_auto_rows.len()])
+        .Some(grid_auto_rows[(er - grid_tpl_rows.len()) % grid_auto_rows.len()])
     } else {
         .None
     }
+}
+
+priv fn grid_ensure_cols(
+    mut col_tracks: Vec<GridTrackSize>,
+    mut col_is_autofit: Vec<bool>,
+    mut occ: Vec<bool>,
+    placed: [PlacedGridItem],
+    needed_cols: u64,
+    num_rows: u64,
+    col_flow_rows: u64,
+    col_offset: u64,
+    explicit_cols: u64,
+    grid_auto_cols: [GridTrackSize],
+) -> u64 {
+    if needed_cols <= col_tracks.len() {
+        return col_tracks.len()
+    }
+    while col_tracks.len() < needed_cols {
+        let signed_idx = col_tracks.len().to_i64() - col_offset.to_i64()
+        let new_tr = grid_auto_track_for_signed_idx(signed_idx, explicit_cols, grid_auto_cols)
+        col_tracks.push(new_tr)
+        col_is_autofit.push(false)
+    }
+    let nc = col_tracks.len()
+    let rows_cap = std.num.max(num_rows, col_flow_rows)
+    let new_occ: Vec<bool> = Vec.filled<bool>(rows_cap * nc, false)
+    for pi in 0..placed.len() {
+        grid_mark_occ(mut new_occ, nc, placed[pi].row, placed[pi].col, placed[pi].row_span, placed[pi].col_span)
+    }
+    occ = move new_occ
+    nc
+}
+
+priv fn grid_resolve_line_signed(
+    num: i32,
+    name: str,
+    explicit_count: u64,
+    line_names: [Vec<str>],
+) -> i64 {
+    if name.is_empty() {
+        if num > 0 {
+            return num.to_i64() - 1
+        } else if num < 0 {
+            return explicit_count.to_i64() + 1 + num.to_i64()
+        } else {
+            return 0
+        }
+    }
+    // Named line resolution (CSS Grid §8.3)
+    let matches: Vec<i64> = []
+    for li in 0..line_names.len() {
+        for nm in line_names[li] {
+            if nm == name {
+                matches.push(li.to_i64())
+                break
+            }
+        }
+    }
+    if !matches.is_empty() {
+        if num < 0 {
+            let back = (-num).to_u64()
+            if back <= matches.len() {
+                return matches[matches.len() - back]
+            }
+            return 0 - (back - matches.len()).to_i64()
+        } else {
+            let nth: u64 = if num <= 1 { 1 } else { num.to_u64() }
+            if nth <= matches.len() {
+                return matches[nth - 1u64]
+            }
+            return explicit_count.to_i64() + (nth - matches.len()).to_i64() - 1
+        }
+    }
+    // Unknown named line falls back to first implicit line past explicit grid (CSS Grid §8.3)
+    explicit_count.to_i64()
+}
+
+priv fn grid_placement_is_explicit(pl: GridPlacement) -> bool {
+    pl.start != 0 || pl.end != 0 || !pl.start_name.is_empty() || !pl.end_name.is_empty()
+}
+
+priv fn grid_resolve_axis_signed(
+    pl: GridPlacement,
+    explicit_count: u64,
+    line_names: [Vec<str>],
+) -> (i64, u64) {
+    let span = std.num.max(1u64, pl.span.to_u64())
+    let has_start = pl.start != 0 || !pl.start_name.is_empty()
+    let has_end = pl.end != 0 || !pl.end_name.is_empty()
+    if has_start && has_end {
+        let s_idx = grid_resolve_line_signed(pl.start, pl.start_name, explicit_count, line_names)
+        let e_idx = grid_resolve_line_signed(pl.end, pl.end_name, explicit_count, line_names)
+        if s_idx == e_idx {
+            return (s_idx, 1u64)
+        } else if s_idx < e_idx {
+            return (s_idx, (e_idx - s_idx).to_u64())
+        } else {
+            return (e_idx, (s_idx - e_idx).to_u64())
+        }
+    }
+    if has_start {
+        let s_idx = grid_resolve_line_signed(pl.start, pl.start_name, explicit_count, line_names)
+        return (s_idx, span)
+    }
+    if has_end {
+        let e_idx = grid_resolve_line_signed(pl.end, pl.end_name, explicit_count, line_names)
+        return (e_idx - span.to_i64(), span)
+    }
+    (0, span)
+}
+
+priv fn grid_align_stretches(eff_align: AlignItems, is_replaced: bool) -> bool {
+    eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !is_replaced)
+}
+
+priv fn grid_justify_stretches(eff_j: JustifyItems, is_replaced: bool) -> bool {
+    eff_j == JustifyItems.Stretch || ((eff_j == JustifyItems.Normal || eff_j == JustifyItems.Auto) && !is_replaced)
 }
 
 // CSS Grid §11.7.1: Iterative FindFrSize freeze loop with max(1.0, sum_fr) divisor (GRD-02, GRD-03, GRD-12).
@@ -12639,70 +13065,31 @@ priv fn layout_grid_box_impl(
     let s_is_rtl = s.direction == Direction.Rtl
     let is_abs_cb = is_abs_cb_style(s)
 
-    // GRD-10: Subtract non-auto-repeated track sizes and gutters before calculating repeat(auto-fill/auto-fit) count.
-    let raw_col_tracks = s.grid_template_columns.clone()
-    let non_auto_sum = 0.0
-    let non_auto_cnt: u64 = 0
-    let auto_pat_sum = 0.0
-    let auto_pat_cnt: u64 = 0
-    for ti in 0..raw_col_tracks.len() {
-        let tr = raw_col_tracks[ti]
-        let sz = grid_track_repeat_min_size(tr, cw)
-        if tr.repeat_auto_fill || tr.repeat_auto_fit {
-            auto_pat_sum = auto_pat_sum + sz
-            auto_pat_cnt = auto_pat_cnt + 1u64
-        } else {
-            non_auto_sum = non_auto_sum + sz
-            non_auto_cnt = non_auto_cnt + 1u64
-        }
-    }
-    let auto_rep_cnt: u64 = if auto_pat_cnt > 0u64 {
-        let avail_for_rep = std.f64.max(0.0, cw - non_auto_sum - non_auto_cnt.to_f64() * s_col_gap + s_col_gap)
-        let rep_unit = std.f64.max(1.0, auto_pat_sum + auto_pat_cnt.to_f64() * s_col_gap)
-        std.num.max(1u64, std.num.min(64u64, ((avail_for_rep + 0.001) / rep_unit).to_u64()))
-    } else {
-        1u64
-    }
+    // GRD-10 + R2-GRD-16: Expand repeat(auto-fill/auto-fit) on BOTH columns and rows.
+    let (col_tracks, col_is_autofit, has_auto_fit) = expand_grid_auto_repeats(s.grid_template_columns.view_of(), .Some(cw), s_col_gap)
+    let (grid_tpl_rows, row_is_autofit_tpl, has_row_auto_fit) = expand_grid_auto_repeats(s.grid_template_rows.view_of(), definite_ch, s_row_gap)
+    let col_line_names = s.grid_col_line_names.clone()
+    let row_line_names = s.grid_row_line_names.clone()
+    let grid_auto_cols = s.grid_auto_columns.clone()
+    let grid_auto_rows = s.grid_auto_rows.clone()
 
-    let col_tracks: Vec<GridTrackSize> = []
-    let col_is_autofit: Vec<bool> = []
-    let has_auto_fit = false
-    let rti: u64 = 0
-    while rti < raw_col_tracks.len() {
-        let tr = raw_col_tracks[rti]
-        if tr.repeat_auto_fill || tr.repeat_auto_fit {
-            let run_start = rti
-            let run_fit = tr.repeat_auto_fit
-            if run_fit { has_auto_fit = true }
-            while rti < raw_col_tracks.len() && (raw_col_tracks[rti].repeat_auto_fill || raw_col_tracks[rti].repeat_auto_fit) {
-                rti = rti + 1u64
-            }
-            for _ in 0..auto_rep_cnt {
-                for ri in run_start..rti {
-                    let concrete = raw_col_tracks[ri]
-                    concrete.repeat_auto_fill = false
-                    concrete.repeat_auto_fit = false
-                    col_tracks.push(concrete)
-                    col_is_autofit.push(run_fit)
-                }
-            }
-        } else {
-            col_tracks.push(tr)
-            col_is_autofit.push(false)
-            rti = rti + 1u64
-        }
-    }
+    // R2-GRD-05: Tracks created solely by grid-template-areas (or default implicit grid) default to `auto` (not `1fr`).
     if col_tracks.is_empty() && !s.grid_template_areas.is_empty() && !s.grid_template_areas[0].is_empty() {
         for _ in 0..s.grid_template_areas[0].len() {
-            col_tracks.push(GridTrackSize { kind: TrackSizeKind.Fr, value: 1.0, min_pt: 0.0, max_val: 1.0, max_is_fr: true, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Fr })
+            col_tracks.push(GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto })
             col_is_autofit.push(false)
         }
     }
+    let explicit_cols = col_tracks.len()
     if col_tracks.is_empty() {
-        col_tracks.push(GridTrackSize { kind: TrackSizeKind.Fr, value: 1.0, min_pt: 0.0, max_val: 1.0, max_is_fr: true, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Fr })
+        let def_tr = if !grid_auto_cols.is_empty() {
+            grid_auto_cols[0]
+        } else {
+            GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto }
+        }
+        col_tracks.push(def_tr)
         col_is_autofit.push(false)
     }
-    let num_cols = col_tracks.len()
 
     let area_rects: Vec<(str, u64, u64, u64, u64)> = []
     for ar in 0..s.grid_template_areas.len() {
@@ -12728,10 +13115,7 @@ priv fn layout_grid_box_impl(
             }
         }
     }
-    let explicit_rows = std.num.max(s.grid_template_rows.len(), s.grid_template_areas.len())
-    let grid_auto_cols = s.grid_auto_columns.clone()
-    let grid_tpl_rows = s.grid_template_rows.clone()
-    let grid_auto_rows = s.grid_auto_rows.clone()
+    let explicit_rows = std.num.max(grid_tpl_rows.len(), s.grid_template_areas.len())
 
     // GRD-11: Collect direct non-whitespace text children as anonymous grid items and stably sort by `order`.
     let item_sources: Vec<GridItemSource> = []
@@ -12825,11 +13209,73 @@ priv fn layout_grid_box_impl(
         }
     }
 
+    // R2-GRD-02 + R2-GRD-03 + R2-GRD-04: Pre-scan explicit item placements to find leading/trailing implicit tracks.
+    let exp_col_ref = std.num.max(1u64, if explicit_cols > 0u64 { explicit_cols } else { col_tracks.len() })
+    let exp_row_ref = std.num.max(1u64, explicit_rows)
+    let min_col_s: i64 = 0
+    let max_col_end_s: i64 = col_tracks.len().to_i64()
+    let min_row_s: i64 = 0
+    let max_row_end_s: i64 = explicit_rows.to_i64()
+    for i in 0..item_sources.len() {
+        let src = item_sources[i]
+        if src.is_anon_text { continue }
+        let cs = state.styled.pool.styles[src.style_id.to_u64()]
+        if !cs.grid_area.is_empty() {
+            let matched = for ai in 0..area_rects.len() {
+                if area_rects[ai].0 == cs.grid_area { break true }
+            } else { false }
+            if !matched {
+                if explicit_cols.to_i64() + 1 > max_col_end_s { max_col_end_s = explicit_cols.to_i64() + 1 }
+                if explicit_rows.to_i64() + 1 > max_row_end_s { max_row_end_s = explicit_rows.to_i64() + 1 }
+            }
+            continue
+        }
+        if grid_placement_is_explicit(cs.grid_column) {
+            let (cs_i, csp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
+            if cs_i < min_col_s { min_col_s = cs_i }
+            if cs_i + csp.to_i64() > max_col_end_s { max_col_end_s = cs_i + csp.to_i64() }
+        }
+        if grid_placement_is_explicit(cs.grid_row) {
+            let (rs_i, rsp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
+            if rs_i < min_row_s { min_row_s = rs_i }
+            if rs_i + rsp.to_i64() > max_row_end_s { max_row_end_s = rs_i + rsp.to_i64() }
+        }
+    }
+    let col_offset: u64 = (-min_col_s).to_u64()
+    let row_offset: u64 = (-min_row_s).to_u64()
+    if col_offset > 0u64 {
+        let new_cols: Vec<GridTrackSize> = []
+        let new_af: Vec<bool> = []
+        for k in 0..col_offset {
+            let s_idx = k.to_i64() - col_offset.to_i64()
+            new_cols.push(grid_auto_track_for_signed_idx(s_idx, explicit_cols, grid_auto_cols.view_of()))
+            new_af.push(false)
+        }
+        for ci in 0..col_tracks.len() {
+            new_cols.push(col_tracks[ci])
+            new_af.push(col_is_autofit[ci])
+        }
+        col_tracks = move new_cols
+        col_is_autofit = move new_af
+    }
+    let target_cols = (max_col_end_s + col_offset.to_i64()).to_u64()
+    while col_tracks.len() < target_cols {
+        let s_idx = col_tracks.len().to_i64() - col_offset.to_i64()
+        col_tracks.push(grid_auto_track_for_signed_idx(s_idx, explicit_cols, grid_auto_cols.view_of()))
+        col_is_autofit.push(false)
+    }
+    let num_cols = col_tracks.len()
+    let num_rows: u64 = (max_row_end_s + row_offset.to_i64()).to_u64()
+
     let occ: Vec<bool> = []
     let placed: Vec<PlacedGridItem> = []
     let auto_items: Vec<GridItemSource> = []
-    let num_rows: u64 = explicit_rows
+    let step2_items: Vec<GridItemSource> = []
+    let is_col_flow = s_auto_flow == GridAutoFlow.Column || s_auto_flow == GridAutoFlow.ColumnDense
+    let is_dense = s_auto_flow == GridAutoFlow.RowDense || s_auto_flow == GridAutoFlow.ColumnDense
 
+    // CSS Grid §8.5 Step 1: Place items with a definite position in BOTH axes (and grid-area).
+    // Collect Step 2 items (locked to primary axis only) separately so they never collide with Step 1 items!
     for i in 0..item_sources.len() {
         let src = item_sources[i]
         if src.is_anon_text {
@@ -12848,46 +13294,93 @@ priv fn layout_grid_box_impl(
                 }
             }
             if matched_area is .Some(ar_box) {
-                let (r0, r1, c0, c1) = ar_box
-                let c_sp = std.num.min(num_cols - std.num.min(c0, num_cols - 1u64), c1 - c0 + 1u64)
-                let r_sp = r1 - r0 + 1u64
-                let c_cl = std.num.min(c0, num_cols - 1u64)
-                grid_mark_occ(mut occ, num_cols, r0, c_cl, r_sp, c_sp)
+                let (r0_raw, r1_raw, c0_raw, c1_raw) = ar_box
+                let r0 = r0_raw + row_offset
+                let c0 = c0_raw + col_offset
+                let c_sp = c1_raw - c0_raw + 1u64
+                let r_sp = r1_raw - r0_raw + 1u64
+                if c0 + c_sp > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c0 + c_sp, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+                }
+                grid_mark_occ(mut occ, num_cols, r0, c0, r_sp, c_sp)
                 if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
-                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c_cl, col_span: c_sp, row: r0, row_span: r_sp })
+                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c0, col_span: c_sp, row: r0, row_span: r_sp })
+                continue
+            } else {
+                // CSS Grid §8.3: unknown named grid-area resolves to first implicit track past explicit grid!
+                let r0 = explicit_rows + row_offset
+                let c0 = explicit_cols + col_offset
+                if c0 + 1u64 > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c0 + 1u64, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+                }
+                grid_mark_occ(mut occ, num_cols, r0, c0, 1u64, 1u64)
+                if r0 + 1u64 > num_rows { num_rows = r0 + 1u64 }
+                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c0, col_span: 1u64, row: r0, row_span: 1u64 })
                 continue
             }
         }
 
-        let has_col_exp = cs.grid_column.start != 0 || cs.grid_column.end != 0
-        let has_row_exp = cs.grid_row.start != 0 || cs.grid_row.end != 0
-        let is_col_flow_pre = s_auto_flow == GridAutoFlow.Column || s_auto_flow == GridAutoFlow.ColumnDense
-        // CSS Grid §8.5: Step 1 (definite row+col) & Step 2 (locked to primary axis: row in row-flow,
-        // col in col-flow) place before Step 3; column-only definite items in row-flow stay in DOM order!
-        let lock_before_auto = if is_col_flow_pre { has_col_exp } else { has_row_exp }
-        if lock_before_auto {
-            let (c, c_span) = grid_resolve_axis(cs.grid_column, num_cols, true)
-            let row_ref = std.num.max(1u64, explicit_rows)
-            let (r, r_span) = if has_row_exp {
-                grid_resolve_axis(cs.grid_row, row_ref, false)
-            } else {
-                let rr: u64 = 0
-                let rs = std.num.max(1u64, cs.grid_row.span.to_u64())
-                while !grid_cell_free(occ.view_of(), num_cols, rr, c, rs, c_span) {
-                    rr = rr + 1u64
-                }
-                (rr, rs)
+        let has_col_exp = grid_placement_is_explicit(cs.grid_column)
+        let has_row_exp = grid_placement_is_explicit(cs.grid_row)
+        if has_col_exp && has_row_exp {
+            let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
+            let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
+            let c = (cs_i + col_offset.to_i64()).to_u64()
+            let r = (rs_i + row_offset.to_i64()).to_u64()
+            if c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
             }
             grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
             if r + r_span > num_rows { num_rows = r + r_span }
             placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c, col_span: c_span, row: r, row_span: r_span })
+        } else if (is_col_flow && has_col_exp) || (!is_col_flow && has_row_exp) {
+            step2_items.push(src)
         } else {
             auto_items.push(src)
         }
     }
 
-    let is_col_flow = s_auto_flow == GridAutoFlow.Column || s_auto_flow == GridAutoFlow.ColumnDense
-    let is_dense = s_auto_flow == GridAutoFlow.RowDense || s_auto_flow == GridAutoFlow.ColumnDense
+    // CSS Grid §8.5 Step 2: Process items locked to the primary axis (row-locked in row-flow, col-locked in col-flow).
+    for i in 0..step2_items.len() {
+        let src = step2_items[i]
+        let item_cid = src.node_id
+        let csid = src.style_id
+        let cs = state.styled.pool.styles[csid.to_u64()]
+        if is_col_flow {
+            let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
+            let c = (cs_i + col_offset.to_i64()).to_u64()
+            let r_span = std.num.max(1u64, cs.grid_row.span.to_u64())
+            if c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+            }
+            let r: u64 = 0
+            while !grid_cell_free(occ.view_of(), num_cols, r, c, r_span, c_span) {
+                r = r + 1u64
+            }
+            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
+            if r + r_span > num_rows { num_rows = r + r_span }
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c, col_span: c_span, row: r, row_span: r_span })
+        } else {
+            // R2-GRD-01: Row-locked item with auto column scans for the first free column in that row!
+            let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
+            let r = (rs_i + row_offset.to_i64()).to_u64()
+            let c_span = std.num.max(1u64, cs.grid_column.span.to_u64())
+            if c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+            }
+            let c: u64 = 0
+            while !grid_cell_free(occ.view_of(), num_cols, r, c, r_span, c_span) {
+                c = c + 1u64
+                if c + c_span > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+                }
+            }
+            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
+            if r + r_span > num_rows { num_rows = r + r_span }
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c, col_span: c_span, row: r, row_span: r_span })
+        }
+    }
+
     let scan_r: u64 = 0
     let scan_c: u64 = 0
     let col_flow_rows = std.num.max(1u64, num_rows)
@@ -12896,47 +13389,67 @@ priv fn layout_grid_box_impl(
         let src = auto_items[i]
         let item_cid = src.node_id
         let csid = src.style_id
-        let (has_col_exp, def_c, c_span, r_span) = if src.is_anon_text {
-            (false, 0u64, 1u64, 1u64)
+        let (has_col_exp, def_c, has_row_exp, def_r, c_span, r_span) = if src.is_anon_text {
+            (false, 0u64, false, 0u64, 1u64, 1u64)
         } else {
             let cs = state.styled.pool.styles[csid.to_u64()]
-            let hce = cs.grid_column.start != 0 || cs.grid_column.end != 0
-            let (dc, dsp) = if hce {
-                grid_resolve_axis(cs.grid_column, num_cols, true)
+            let hce = grid_placement_is_explicit(cs.grid_column)
+            let hre = grid_placement_is_explicit(cs.grid_row)
+            let (dc, csp) = if hce {
+                let (ci, sp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
+                ((ci + col_offset.to_i64()).to_u64(), sp)
             } else {
-                (0u64, std.num.min(num_cols, std.num.max(1u64, cs.grid_column.span.to_u64())))
+                (0u64, std.num.max(1u64, cs.grid_column.span.to_u64()))
             }
-            (hce, dc, dsp, std.num.max(1u64, cs.grid_row.span.to_u64()))
+            let (dr, rsp) = if hre {
+                let (ri, sp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
+                ((ri + row_offset.to_i64()).to_u64(), sp)
+            } else {
+                (0u64, std.num.max(1u64, cs.grid_row.span.to_u64()))
+            }
+            (hce, dc, hre, dr, csp, rsp)
         }
         if is_dense {
             scan_r = 0u64
             scan_c = 0u64
         }
         if is_col_flow {
-            if r_span > col_flow_rows { col_flow_rows = r_span }
-            while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
-                scan_r = scan_r + 1u64
-                if scan_r + r_span > col_flow_rows {
-                    scan_r = 0u64
+            if has_row_exp {
+                // R2-GRD-07: In column-flow, honor definite grid-row on auto-placed items!
+                if def_r + r_span > col_flow_rows { col_flow_rows = def_r + r_span }
+                if !is_dense && scan_r > def_r {
+                    scan_c = scan_c + 1u64
+                }
+                scan_r = def_r
+                if scan_c + c_span > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+                }
+                while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
                     scan_c = scan_c + 1u64
                     if scan_c + c_span > num_cols {
-                        let new_tr = if !grid_auto_cols.is_empty() {
-                            grid_auto_cols[(num_cols) % grid_auto_cols.len()]
-                        } else {
-                            GridTrackSize { kind: TrackSizeKind.Fr, value: 1.0, min_pt: 0.0, max_val: 1.0, max_is_fr: true, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Fr }
+                        num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+                    }
+                }
+            } else {
+                if r_span > col_flow_rows { col_flow_rows = r_span }
+                if scan_c + c_span > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+                }
+                while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
+                    scan_r = scan_r + 1u64
+                    if scan_r + r_span > col_flow_rows {
+                        scan_r = 0u64
+                        scan_c = scan_c + 1u64
+                        if scan_c + c_span > num_cols {
+                            num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
                         }
-                        num_cols = num_cols + 1u64
-                        col_tracks.push(new_tr)
-                        col_is_autofit.push(false)
-                        let new_occ: Vec<bool> = Vec.filled<bool>(std.num.max(num_rows, col_flow_rows) * num_cols, false)
-                        for pi in 0..placed.len() {
-                            grid_mark_occ(mut new_occ, num_cols, placed[pi].row, placed[pi].col, placed[pi].row_span, placed[pi].col_span)
-                        }
-                        occ = move new_occ
                     }
                 }
             }
         } else if has_col_exp {
+            if def_c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), def_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+            }
             if !is_dense && scan_c > def_c {
                 scan_r = scan_r + 1u64
             }
@@ -12945,6 +13458,9 @@ priv fn layout_grid_box_impl(
                 scan_r = scan_r + 1u64
             }
         } else {
+            if c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
+            }
             while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
                 scan_c = scan_c + 1u64
                 if scan_c + c_span > num_cols {
@@ -13001,35 +13517,28 @@ priv fn layout_grid_box_impl(
     let col_max_is_fr: Vec<bool> = Vec.filled<bool>(num_cols, false)
     let col_fr_vals: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
 
-    // Step 1: Initialize Track Sizes (percentages resolve against full container `cw`, not `cw - gaps` — GRD-09)
+    // Step 1: Initialize Track Sizes (percentages & calc() resolve against full container `cw` — GRD-09, R2-GRD-08)
     for c in 0..num_cols {
-        let (min_k, min_v, max_k, max_v, is_fit) = grid_track_minmax_spec(col_tracks[c])
+        let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(col_tracks[c])
         col_min_kinds.push(min_k)
         col_max_kinds.push(max_k)
         col_is_fit[c] = is_fit
         if col_collapsed[c] {
             continue
         }
-        let b_sz = match min_k {
-            TrackBreadthKind.Pt => min_v
-            TrackBreadthKind.Percent => (min_v / 100.0) * cw
-            _ => 0.0
-        }
+        let b_sz = grid_eval_breadth(min_k, min_v, min_pct, .Some(cw)) ?? 0.0
         col_w[c] = b_sz
         if is_fit {
-            col_fit_limit[c] = if max_k == TrackBreadthKind.Percent { (max_v / 100.0) * cw } else { max_v }
+            col_fit_limit[c] = grid_eval_breadth(max_k, max_v, max_pct, .Some(cw)) ?? max_v
+            col_gl_inf[c] = true
+        } else if grid_eval_breadth(max_k, max_v, max_pct, .Some(cw)) is .Some(mx) {
+            col_gl[c] = std.f64.max(b_sz, mx)
+        } else if max_k == TrackBreadthKind.Fr {
+            col_max_is_fr[c] = true
+            col_fr_vals[c] = std.f64.max(0.0, max_v)
             col_gl_inf[c] = true
         } else {
-            match max_k {
-                TrackBreadthKind.Pt => { col_gl[c] = std.f64.max(b_sz, max_v) }
-                TrackBreadthKind.Percent => { col_gl[c] = std.f64.max(b_sz, (max_v / 100.0) * cw) }
-                TrackBreadthKind.Fr => {
-                    col_max_is_fr[c] = true
-                    col_fr_vals[c] = std.f64.max(0.0, max_v)
-                    col_gl_inf[c] = true
-                }
-                _ => { col_gl_inf[c] = true }
-            }
+            col_gl_inf[c] = true
         }
     }
 
@@ -13058,7 +13567,15 @@ priv fn layout_grid_box_impl(
             if min_k == TrackBreadthKind.MinContent {
                 col_w[c] = std.f64.max(col_w[c], item_min_c)
             } else if min_k == TrackBreadthKind.Auto {
-                col_w[c] = std.f64.max(col_w[c], item_min_auto)
+                // R2-GRD-09 (CSS Grid §6.6): clamp automatic minimum contribution to definite track max breadth!
+                let eff_auto = if !col_is_fit[c] && !col_gl_inf[c] && grid_breadth_is_definite(max_k, true)
+                    && (p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto())
+                {
+                    std.f64.min(item_min_auto, col_gl[c])
+                } else {
+                    item_min_auto
+                }
+                col_w[c] = std.f64.max(col_w[c], eff_auto)
             } else if min_k == TrackBreadthKind.MaxContent {
                 col_w[c] = std.f64.max(col_w[c], item_max_c)
             }
@@ -13084,7 +13601,7 @@ priv fn layout_grid_box_impl(
             }
         }
 
-        // Step 2b: Intrinsic contributions of multi-column spanning items (GRD-04)
+        // Step 2b: Intrinsic contributions of multi-column spanning items (GRD-04, R2-GRD-09)
         for pi in 0..placed.len() {
             let p = placed[pi]
             if p.col_span <= 1u64 { continue }
@@ -13094,6 +13611,8 @@ priv fn layout_grid_box_impl(
             let active_in_span: u64 = 0
             let sum_base = 0.0
             let sum_gl = 0.0
+            let all_def_max = true
+            let sum_def_max = 0.0
             for dc in 0..p.col_span {
                 let c = p.col + dc
                 if c >= num_cols || col_collapsed[c] { continue }
@@ -13101,6 +13620,11 @@ priv fn layout_grid_box_impl(
                 if col_max_is_fr[c] { spans_fr = true }
                 sum_base = sum_base + col_w[c]
                 sum_gl = sum_gl + (if col_gl_inf[c] { col_w[c] } else { col_gl[c] })
+                if !col_is_fit[c] && !col_gl_inf[c] && grid_breadth_is_definite(col_max_kinds[c], true) {
+                    sum_def_max = sum_def_max + col_gl[c]
+                } else {
+                    all_def_max = false
+                }
                 let mk = col_min_kinds[c]
                 if mk == TrackBreadthKind.Auto || mk == TrackBreadthKind.MinContent || mk == TrackBreadthKind.MaxContent {
                     intr_min_cnt = intr_min_cnt + 1u64
@@ -13112,7 +13636,14 @@ priv fn layout_grid_box_impl(
             }
             if intr_min_cnt == 0u64 && intr_max_cnt == 0u64 { continue }
             let sp_gaps = if active_in_span > 1u64 { s_col_gap * (active_in_span - 1u64).to_f64() } else { 0.0 }
-            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw, grid_before_txt, grid_after_txt)
+            let (item_min_c, item_max_c, item_min_auto_raw) = measure_grid_item_contrib(state, fonts, p, sid, cw, grid_before_txt, grid_after_txt)
+            let item_min_auto = if all_def_max
+                && (p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto())
+            {
+                std.f64.min(item_min_auto_raw, sum_def_max + sp_gaps)
+            } else {
+                item_min_auto_raw
+            }
             let min_need = std.f64.max(0.0, item_min_auto - (sum_base + sp_gaps))
             if intr_min_cnt > 0u64 && min_need > 0.001 {
                 let add = min_need / intr_min_cnt.to_f64()
@@ -13292,7 +13823,7 @@ priv fn layout_grid_box_impl(
             let mr_auto = ps.margin_right.is_auto()
             let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
             let forced_w: Option<f64> = if ps.width.is_auto() && !ml_auto && !mr_auto
-                && (eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto)
+                && grid_justify_stretches(eff_j, false)
             {
                 let ipad = resolve_padding(ps, span_w)
                 let ibdr = resolve_border(ps)
@@ -13306,18 +13837,23 @@ priv fn layout_grid_box_impl(
             layout_pseudo_item_box(mut state, mut fonts, p.style_id, p.node_id, ptxt, span_w, child_avail_h, href, forced_w, .None)
         } else {
             let ps = state.styled.pool.styles[p.style_id.to_u64()]
+            let is_rep = is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg)
             let cm = resolve_margin(ps, span_w)
             let ml_auto = ps.margin_left.is_auto()
             let mr_auto = ps.margin_right.is_auto()
             let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+            let j_stretches = grid_justify_stretches(eff_j, is_rep)
             let forced_w: Option<f64> = if ps.width.is_auto() {
                 let ipad = resolve_padding(ps, span_w)
                 let ibdr = resolve_border(ps)
                 let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
-                if !ml_auto && !mr_auto && (eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto) {
+                if !ml_auto && !mr_auto && j_stretches {
                     // GRD-06: clamp stretched grid item width against min-width / max-width
                     let raw_cw = std.f64.max(0.0, span_w - cm.left - cm.right - ihc)
                     .Some(clamp_content_width_node(state, fonts, p.node_id, ps, raw_cw, span_w, ipad, ibdr, cm) + ihc)
+                } else if is_rep {
+                    // R2-GRD-17: Replaced grid items under default `normal` alignment keep intrinsic size!
+                    .None
                 } else {
                     let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
                     let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
@@ -13330,78 +13866,285 @@ priv fn layout_grid_box_impl(
             } else {
                 .None
             }
-            layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, forced_w)
+            // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
+            let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
+            let saved_sub_sid = p.style_id
+            if is_subgrid_c {
+                let sub_st = state.styled.pool.get(saved_sub_sid)
+                let sub_cols: Vec<GridTrackSize> = []
+                for dc in 0..p.col_span {
+                    let c = p.col + dc
+                    if c < num_cols && !col_collapsed[c] {
+                        let tw = col_w[c]
+                        sub_cols.push(GridTrackSize { kind: TrackSizeKind.Pt, value: tw, min_pt: tw, max_val: tw, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
+                    }
+                }
+                sub_st.grid_template_columns = sub_cols
+                sub_st.subgrid_cols = false
+                if sub_st.column_gap == 0.0 && sub_st.column_gap_pct == 0.0 {
+                    sub_st.column_gap = eff_col_gap
+                    sub_st.column_gap_pct = 0.0
+                }
+                state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
+            }
+            let laid = layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, forced_w)
+            if is_subgrid_c {
+                state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
+            }
+            laid
         }
         item_boxes.push(.Some(move b))
     }
 
-    // CSS Grid Track Sizing for Rows (GRD-02, GRD-05, GRD-07, GRD-09, GRD-12)
+    // R2-GRD-16: Collapse unoccupied auto-fit rows
+    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    if has_row_auto_fit {
+        let row_used: Vec<bool> = Vec.filled<bool>(num_rows, false)
+        for pi in 0..placed.len() {
+            for dr in 0..placed[pi].row_span {
+                if placed[pi].row + dr < num_rows {
+                    row_used[placed[pi].row + dr] = true
+                }
+            }
+        }
+        for r in 0..num_rows {
+            let is_af = if r >= row_offset && (r - row_offset) < row_is_autofit_tpl.len() {
+                row_is_autofit_tpl[r - row_offset]
+            } else {
+                false
+            }
+            if is_af && !row_used[r] {
+                row_collapsed[r] = true
+            }
+        }
+    }
+    let active_rows: u64 = 0
+    for r in 0..num_rows {
+        if !row_collapsed[r] { active_rows = active_rows + 1u64 }
+    }
+
+    // CSS Grid §11 Track Sizing Algorithm for Rows (GRD-02, GRD-05, R2-GRD-10, R2-GRD-11, R2-GRD-12, R2-GRD-16)
     let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_gl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_gl_inf: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
+    let row_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
+    let row_is_fit: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_fit_limit: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let row_is_fr: Vec<bool> = Vec.filled<bool>(num_rows, false)
     let row_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let row_is_auto: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_is_fixed: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let has_def_ch = definite_ch.is_some()
 
+    // Step 1: Initialize Row Track Sizes
     for r in 0..num_rows {
-        let tr_opt = grid_row_track_at(r, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
+        let tr_opt = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
         if tr_opt is .Some(tr) {
-            let (min_k, min_v, max_k, max_v, is_fit) = grid_track_minmax_spec(tr)
-            match min_k {
-                TrackBreadthKind.Pt => { row_h[r] = min_v }
-                TrackBreadthKind.Percent => {
-                    if definite_ch is .Some(dch) {
-                        row_h[r] = (min_v / 100.0) * dch
-                    }
-                }
-                _ => ()
-            }
-            if !is_fit && max_k == TrackBreadthKind.Fr {
+            let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
+            row_min_kinds.push(min_k)
+            row_max_kinds.push(max_k)
+            row_is_fit[r] = is_fit
+            if row_collapsed[r] { continue }
+            let b_sz = grid_eval_breadth(min_k, min_v, min_pct, definite_ch) ?? 0.0
+            row_h[r] = b_sz
+            if is_fit {
+                row_fit_limit[r] = grid_eval_breadth(max_k, max_v, max_pct, definite_ch) ?? max_v
+                row_gl_inf[r] = true
+            } else if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(mx) {
+                row_gl[r] = std.f64.max(b_sz, mx)
+            } else if max_k == TrackBreadthKind.Fr {
                 row_is_fr[r] = true
                 row_fr_vals[r] = std.f64.max(0.0, max_v)
-            } else if !is_fit && max_k == TrackBreadthKind.Auto {
-                row_is_auto[r] = true
-            } else if !is_fit && (tr.kind == TrackSizeKind.Pt || (tr.kind == TrackSizeKind.Percent && definite_ch.is_some())) {
-                row_is_fixed[r] = true
+                row_gl_inf[r] = true
+            } else {
+                row_gl_inf[r] = true
+                if max_k == TrackBreadthKind.Auto { row_is_auto[r] = true }
             }
         } else {
-            row_is_auto[r] = true
+            row_min_kinds.push(TrackBreadthKind.Auto)
+            row_max_kinds.push(TrackBreadthKind.Auto)
+            if !row_collapsed[r] {
+                row_gl_inf[r] = true
+                row_is_auto[r] = true
+            }
         }
     }
+
+    // R2-GRD-12: Compute per-row baseline metrics for single-row baseline-aligned items
+    let row_max_bl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_max_under: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let item_baselines: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
+
+    // Step 2a: Non-spanning items (row_span == 1)
     for i in 0..placed.len() {
         let p = placed[i]
+        if p.row_span != 1u64 || p.row >= num_rows || row_collapsed[p.row] { continue }
+        let r = p.row
         if item_boxes[i] is .Some(ib) {
             let im = box_margin(ib, state.edges)
             let ih = ib.rect.h + im.top + im.bottom
-            if p.row_span == 1u64 && !row_is_fixed[p.row] {
-                row_h[p.row] = std.f64.max(row_h[p.row], ih)
+            let ps_bl = state.styled.pool.styles[p.style_id.to_u64()]
+            let eff_a_bl = if p.is_anon_text { s_align_items } else { resolve_item_align(s_align_items, ps_bl.align_self) }
+            if eff_a_bl == AlignItems.Baseline && (p.is_anon_text || (!ps_bl.margin_top.is_auto() && !ps_bl.margin_bottom.is_auto())) {
+                let bl_raw = flex_item_baseline_offset(ib, im, state.runs, state.styled.pool.styles.view_of())
+                item_baselines[i] = bl_raw
+                let bl = bl_raw + im.top
+                row_max_bl[r] = std.f64.max(row_max_bl[r], bl)
+                row_max_under[r] = std.f64.max(row_max_under[r], ih - bl)
+            }
+            let min_k = row_min_kinds[r]
+            let max_k = row_max_kinds[r]
+            if grid_breadth_is_intrinsic(min_k, has_def_ch) {
+                let eff_ih = if min_k == TrackBreadthKind.Auto && !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(max_k, has_def_ch)
+                    && (p.is_anon_text || ps_bl.min_height.is_auto())
+                {
+                    std.f64.min(ih, row_gl[r])
+                } else {
+                    ih
+                }
+                row_h[r] = std.f64.max(row_h[r], eff_ih)
+            }
+            if row_is_fit[r] || grid_breadth_is_intrinsic(max_k, has_def_ch) {
+                let contrib = if row_is_fit[r] { std.f64.min(ih, row_fit_limit[r]) } else { ih }
+                if row_gl_inf[r] {
+                    row_gl[r] = contrib
+                    row_gl_inf[r] = false
+                } else {
+                    row_gl[r] = std.f64.max(row_gl[r], contrib)
+                }
             }
         }
     }
+    for r in 0..num_rows {
+        if !row_collapsed[r] && (row_max_bl[r] > 0.0 || row_max_under[r] > 0.0) {
+            let bl_need = row_max_bl[r] + row_max_under[r]
+            if grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
+                let eff_bl = if !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(row_max_kinds[r], has_def_ch) {
+                    std.f64.min(bl_need, row_gl[r])
+                } else {
+                    bl_need
+                }
+                row_h[r] = std.f64.max(row_h[r], eff_bl)
+            }
+            if row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
+                if row_gl_inf[r] { row_gl[r] = bl_need; row_gl_inf[r] = false }
+                else { row_gl[r] = std.f64.max(row_gl[r], bl_need) }
+            }
+        }
+        if !row_collapsed[r] && !row_gl_inf[r] && row_gl[r] < row_h[r] {
+            row_gl[r] = row_h[r]
+        }
+    }
+
+    // Step 2b: Multi-row spanning items (R2-GRD-11: distribute excess to intrinsic/flexible rows, NOT fixed rows!)
     for i in 0..placed.len() {
         let p = placed[i]
-        if p.row_span > 1u64 {
-            if item_boxes[i] is .Some(ib) {
-                let im = box_margin(ib, state.edges)
-                let ih = ib.rect.h + im.top + im.bottom
-                let sum_r = s_row_gap * (p.row_span - 1u64).to_f64()
-                for dr in 0..p.row_span {
-                    sum_r = sum_r + row_h[p.row + dr]
+        if p.row_span <= 1u64 { continue }
+        if item_boxes[i] is .Some(ib) {
+            let im = box_margin(ib, state.edges)
+            let ih = ib.rect.h + im.top + im.bottom
+            let active_sp: u64 = 0
+            let sum_r = 0.0
+            let intr_min_cnt: u64 = 0
+            let flex_or_intr_max_cnt: u64 = 0
+            for dr in 0..p.row_span {
+                let r = p.row + dr
+                if r >= num_rows || row_collapsed[r] { continue }
+                active_sp = active_sp + 1u64
+                sum_r = sum_r + row_h[r]
+                if grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
+                    intr_min_cnt = intr_min_cnt + 1u64
                 }
-                if ih > sum_r {
-                    row_h[p.row + p.row_span - 1u64] = row_h[p.row + p.row_span - 1u64] + (ih - sum_r)
+                if row_is_fr[r] || row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
+                    flex_or_intr_max_cnt = flex_or_intr_max_cnt + 1u64
+                }
+            }
+            if active_sp > 1u64 {
+                sum_r = sum_r + s_row_gap * (active_sp - 1u64).to_f64()
+            }
+            let excess = ih - sum_r
+            if excess > 0.001 {
+                if intr_min_cnt > 0u64 {
+                    let add = excess / intr_min_cnt.to_f64()
+                    for dr in 0..p.row_span {
+                        let r = p.row + dr
+                        if r < num_rows && !row_collapsed[r] && grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
+                            let next_h = row_h[r] + add
+                            row_h[r] = if !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(row_max_kinds[r], has_def_ch) {
+                                std.f64.min(next_h, row_gl[r])
+                            } else {
+                                next_h
+                            }
+                        }
+                    }
+                } else if flex_or_intr_max_cnt > 0u64 {
+                    let add = excess / flex_or_intr_max_cnt.to_f64()
+                    for dr in 0..p.row_span {
+                        let r = p.row + dr
+                        if r < num_rows && !row_collapsed[r] && (row_is_fr[r] || row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch)) {
+                            row_h[r] = row_h[r] + add
+                        }
+                    }
                 }
             }
         }
     }
-    let total_row_gaps = if num_rows > 1u64 { s_row_gap * (num_rows - 1u64).to_f64() } else { 0.0 }
+
+    // Step 2c: Finalize infinite growth limits on non-fr rows
+    for r in 0..num_rows {
+        if !row_collapsed[r] && !row_is_fr[r] {
+            if row_gl_inf[r] || row_gl[r] < row_h[r] {
+                row_gl[r] = row_h[r]
+                row_gl_inf[r] = false
+            }
+        }
+    }
+
+    let total_row_gaps = if active_rows > 1u64 { s_row_gap * (active_rows - 1u64).to_f64() } else { 0.0 }
+
+    // Step 3: Maximize Tracks (§11.6 — R2-GRD-10)
     if definite_ch is .Some(dch) {
-        // GRD-05 + GRD-02 + GRD-12: Iterative FindFrSize over ALL rows (including grid-auto-rows!)
+        for _step in 0..32u32 {
+            let sum_h = total_row_gaps
+            let grow_cnt: u64 = 0
+            for r in 0..num_rows {
+                if row_collapsed[r] { continue }
+                sum_h = sum_h + row_h[r]
+                if !row_is_fr[r] && row_gl[r] > row_h[r] + 0.001 {
+                    grow_cnt = grow_cnt + 1u64
+                }
+            }
+            let free_h = dch - sum_h
+            if free_h <= 0.001 || grow_cnt == 0u64 { break }
+            let share = free_h / grow_cnt.to_f64()
+            let grew_any = false
+            for r in 0..num_rows {
+                if !row_collapsed[r] && !row_is_fr[r] && row_gl[r] > row_h[r] + 0.001 {
+                    let add = std.f64.min(share, row_gl[r] - row_h[r])
+                    row_h[r] = row_h[r] + add
+                    grew_any = true
+                }
+            }
+            if !grew_any { break }
+        }
+    } else {
+        // Indefinite container height: free space is indefinite, so non-fr tracks grow to their finite growth limits!
+        for r in 0..num_rows {
+            if !row_collapsed[r] && !row_is_fr[r] && !row_gl_inf[r] && row_gl[r] > row_h[r] {
+                row_h[r] = row_gl[r]
+            }
+        }
+    }
+
+    if definite_ch is .Some(dch) {
+        // Step 4: Iterative FindFrSize over ALL rows (including grid-auto-rows!)
         grid_expand_fr_tracks(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
-        if (s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch) && num_rows > 0u64 {
+        // Step 5: Stretch `auto` rows
+        if (s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch) && active_rows > 0u64 {
             let used_h = total_row_gaps
             let auto_cnt: u64 = 0
             for r in 0..num_rows {
+                if row_collapsed[r] { continue }
                 used_h = used_h + row_h[r]
                 if row_is_auto[r] {
                     auto_cnt = auto_cnt + 1u64
@@ -13410,7 +14153,7 @@ priv fn layout_grid_box_impl(
             if auto_cnt > 0u64 && dch > used_h + 0.01 {
                 let add_each = (dch - used_h) / auto_cnt.to_f64()
                 for r in 0..num_rows {
-                    if row_is_auto[r] {
+                    if !row_collapsed[r] && row_is_auto[r] {
                         row_h[r] = row_h[r] + add_each
                     }
                 }
@@ -13420,20 +14163,20 @@ priv fn layout_grid_box_impl(
 
     let total_gh = total_row_gaps
     for r in 0..num_rows {
-        total_gh = total_gh + row_h[r]
+        if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
     }
     let raw_free_gh = if definite_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)
     let (ac_start, ac_extra_gap): (f64, f64) = match s_align_content {
         AlignContent.Center => (raw_free_gh * 0.5, 0.0)
         AlignContent.FlexEnd | AlignContent.End => (raw_free_gh, 0.0)
-        AlignContent.SpaceBetween => (0.0, if num_rows > 1u64 { free_gh / (num_rows - 1u64).to_f64() } else { 0.0 })
-        AlignContent.SpaceAround => if num_rows > 0u64 {
-            let step = free_gh / num_rows.to_f64()
+        AlignContent.SpaceBetween => (0.0, if active_rows > 1u64 { free_gh / (active_rows - 1u64).to_f64() } else { 0.0 })
+        AlignContent.SpaceAround => if active_rows > 0u64 {
+            let step = free_gh / active_rows.to_f64()
             (step * 0.5, step)
         } else { (0.0, 0.0) }
         AlignContent.SpaceEvenly => {
-            let step = free_gh / (num_rows + 1u64).to_f64()
+            let step = free_gh / (active_rows + 1u64).to_f64()
             (step, step)
         }
         AlignContent.Normal | AlignContent.Stretch | AlignContent.FlexStart | AlignContent.Start => (0.0, 0.0)
@@ -13442,9 +14185,16 @@ priv fn layout_grid_box_impl(
 
     let row_y: Vec<f64> = Vec.with_capacity<f64>(num_rows)
     let ry = border.top + pad.top + ac_start
+    let seen_active_r: u64 = 0
     for r in 0..num_rows {
-        row_y.push(ry)
-        ry = ry + row_h[r] + (if r + 1u64 < num_rows { eff_row_gap } else { 0.0 })
+        if row_collapsed[r] {
+            row_y.push(ry)
+        } else {
+            if seen_active_r > 0u64 { ry = ry + eff_row_gap }
+            row_y.push(ry)
+            ry = ry + row_h[r]
+            seen_active_r = seen_active_r + 1u64
+        }
     }
     let auto_ch = std.f64.max(0.0, total_gh)
 
@@ -13454,10 +14204,19 @@ priv fn layout_grid_box_impl(
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
         let bm = box_margin(b, state.edges)
         let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let is_rep = !p.is_anon_text && !p.is_pseudo && is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg)
         let span_w = item_span_ws[i]
-        let span_h = eff_row_gap * (p.row_span - 1u64).to_f64()
+        let span_h = 0.0
+        let active_r_sp: u64 = 0
         for dr in 0..p.row_span {
-            span_h = span_h + row_h[p.row + dr]
+            let r = p.row + dr
+            if r < num_rows && !row_collapsed[r] {
+                span_h = span_h + row_h[r]
+                active_r_sp = active_r_sp + 1u64
+            }
+        }
+        if active_r_sp > 1u64 {
+            span_h = span_h + eff_row_gap * (active_r_sp - 1u64).to_f64()
         }
         let eff_align = if p.is_anon_text { s_align_items } else { resolve_item_align(s_align_items, ps.align_self) }
         let ps_h_auto = p.is_anon_text || ps.height.is_auto()
@@ -13469,22 +14228,74 @@ priv fn layout_grid_box_impl(
         let ps_pos = if p.is_anon_text { Position.Static } else { ps.position }
         let ps_z = if p.is_anon_text { Z_INDEX_AUTO } else { ps.z_index }
 
-        // GRD-06 + GRD-08: suppress stretch when auto margins present; clamp stretched height to min/max-height
-        if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && ps_h_auto && !p.is_anon_text {
+        // GRD-06 + GRD-08 + R2-GRD-14 + R2-GRD-17: stretch height (suppressing default `normal` on replaced items),
+        // and re-layout flex/grid/subgrid/pct-height subtrees at definite stretched height!
+        let is_subgrid_c = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
+        let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
+        let a_stretches = grid_align_stretches(eff_align, is_rep)
+        let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
+        if want_stretch || is_subgrid_r {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
             let raw_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - ivc)
             let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
-            let target_h = std.f64.max(b.rect.h, clamped_h)
-            if target_h > b.rect.h + 0.01 && b.kind == BoxKind.Flex {
-                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, .Some(b.rect.w), .Some(target_h))
+            let target_h = if want_stretch { std.f64.max(b.rect.h, clamped_h) } else { b.rect.h }
+            let needs_relayout = is_subgrid_r
+                || (target_h > b.rect.h + 0.01 && !p.is_pseudo
+                    && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
+            if needs_relayout {
+                let saved_sub_sid = p.style_id
+                if is_subgrid_c || is_subgrid_r {
+                    let sub_st = state.styled.pool.get(saved_sub_sid)
+                    if is_subgrid_c {
+                        let sub_cols: Vec<GridTrackSize> = []
+                        for dc in 0..p.col_span {
+                            let c = p.col + dc
+                            if c < num_cols && !col_collapsed[c] {
+                                let tw = col_w[c]
+                                sub_cols.push(GridTrackSize { kind: TrackSizeKind.Pt, value: tw, min_pt: tw, max_val: tw, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
+                            }
+                        }
+                        sub_st.grid_template_columns = sub_cols
+                        sub_st.subgrid_cols = false
+                        if sub_st.column_gap == 0.0 && sub_st.column_gap_pct == 0.0 {
+                            sub_st.column_gap = eff_col_gap
+                            sub_st.column_gap_pct = 0.0
+                        }
+                    }
+                    if is_subgrid_r {
+                        let sub_rows: Vec<GridTrackSize> = []
+                        for dr in 0..p.row_span {
+                            let r = p.row + dr
+                            if r < num_rows && !row_collapsed[r] {
+                                let th = row_h[r]
+                                sub_rows.push(GridTrackSize { kind: TrackSizeKind.Pt, value: th, min_pt: th, max_val: th, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
+                            }
+                        }
+                        sub_st.grid_template_rows = sub_rows
+                        sub_st.subgrid_rows = false
+                        if sub_st.row_gap == 0.0 && sub_st.row_gap_pct == 0.0 {
+                            sub_st.row_gap = eff_row_gap
+                            sub_st.row_gap_pct = 0.0
+                        }
+                    }
+                    state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
+                }
+                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, .Some(b.rect.w), .Some(target_h))
+                if is_subgrid_c || is_subgrid_r {
+                    state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
+                }
             } else if target_h > b.rect.h + 0.01 {
                 stretch_box_height(mut state, mut fonts, mut b, target_h)
             }
         }
-        // GRD-08: margin: auto overrides align-self / justify-self on both axes
-        let y_off = flex_cross_offset(mt_auto, mb_auto, eff_align, span_h, b.rect.h, bm.top, bm.bottom, false)
+        // GRD-08 + R2-GRD-12 + R2-GRD-15: margin: auto overrides align-self / justify-self; baseline & margin-box center
+        let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
+            std.f64.max(bm.top, row_max_bl[p.row] - item_baselines[i])
+        } else {
+            flex_cross_offset(mt_auto, mb_auto, eff_align, span_h, b.rect.h, bm.top, bm.bottom, false, false)
+        }
         let eff_j = if ps_j_self != JustifyItems.Auto { ps_j_self } else { s_justify_items }
         let x_off = if ml_auto && mr_auto {
             std.f64.max(0.0, (span_w - b.rect.w) * 0.5)
@@ -13495,7 +14306,7 @@ priv fn layout_grid_box_impl(
         } else {
             match eff_j {
                 JustifyItems.End => span_w - b.rect.w - bm.right
-                JustifyItems.Center => (span_w - b.rect.w) * 0.5
+                JustifyItems.Center => bm.left + (span_w - b.rect.w - bm.left - bm.right) * 0.5
                 _ => bm.left
             }
         }
@@ -13512,7 +14323,7 @@ priv fn layout_grid_box_impl(
         children_boxes.push(move b)
     }
 
-    // POS-01: Compute aligned static positions for direct abspos/fixed children of this grid container
+    // POS-01 + R2-GRD-13: Compute aligned static positions AND grid-area containing blocks (CSS Grid §9) for abspos children!
     if !grid_direct_abs.is_empty() || !grid_direct_fixed.is_empty() {
         let st_gr = state.styled.pool.styles[sid.to_u64()]
         let est_ch = if definite_ch is .Some(dch) {
@@ -13524,6 +14335,10 @@ priv fn layout_grid_box_impl(
         }
         let g_cx = border.left + pad.left
         let g_cy = border.top + pad.top
+        let pad_x0 = border.left
+        let pad_y0 = border.top
+        let pad_x1 = box_w - border.right
+        let pad_y1 = border.top + pad.top + est_ch + pad.bottom
         for gi in 0..grid_direct_abs.len() {
             let (p_idx, cid_a) = grid_direct_abs[gi]
             if p_idx < state.pending_abs.len() {
@@ -13537,11 +14352,82 @@ priv fn layout_grid_box_impl(
                 let eff_a = resolve_item_align(s_align_items, cs_a.align_self)
                 let by = match eff_a {
                     AlignItems.Center => 0.5
-                    AlignItems.FlexEnd => 1.0
+                    AlignItems.FlexEnd | AlignItems.End => 1.0
                     _ => 0.0
                 }
-                state.pending_abs[p_idx].static_x = g_cx + bx * cw
-                state.pending_abs[p_idx].static_y = g_cy + by * est_ch
+                let cb_x0 = g_cx
+                let cb_x1 = g_cx + cw
+                let cb_y0 = g_cy
+                let cb_y1 = g_cy + est_ch
+                let has_grid_cb = false
+                if is_abs_cb {
+                    if !cs_a.grid_area.is_empty() {
+                        for ai in 0..area_rects.len() {
+                            if area_rects[ai].0 == cs_a.grid_area {
+                                let (_, r0_a, r1_a, c0_a, c1_a) = area_rects[ai]
+                                let c0 = std.num.min(c0_a + col_offset, num_cols - 1u64)
+                                let c1 = std.num.min(c1_a + col_offset, num_cols - 1u64)
+                                let r0 = std.num.min(r0_a + row_offset, if num_rows > 0u64 { num_rows - 1u64 } else { 0u64 })
+                                let r1 = std.num.min(r1_a + row_offset, if num_rows > 0u64 { num_rows - 1u64 } else { 0u64 })
+                                cb_x0 = col_x[c0]
+                                cb_x1 = col_x[c1] + col_w[c1]
+                                if num_rows > 0u64 {
+                                    cb_y0 = row_y[r0]
+                                    cb_y1 = row_y[r1] + row_h[r1]
+                                }
+                                has_grid_cb = true
+                                break
+                            }
+                        }
+                    } else if grid_placement_is_explicit(cs_a.grid_column) || grid_placement_is_explicit(cs_a.grid_row) {
+                        has_grid_cb = true
+                        cb_x0 = pad_x0
+                        cb_x1 = pad_x1
+                        cb_y0 = pad_y0
+                        cb_y1 = pad_y1
+                        if grid_placement_is_explicit(cs_a.grid_column) && num_cols > 0u64 {
+                            let has_cs = cs_a.grid_column.start != 0 || !cs_a.grid_column.start_name.is_empty()
+                            let has_ce = cs_a.grid_column.end != 0 || !cs_a.grid_column.end_name.is_empty()
+                            if has_cs {
+                                let ls = grid_resolve_line_signed(cs_a.grid_column.start, cs_a.grid_column.start_name, exp_col_ref, col_line_names.view_of()) + col_offset.to_i64()
+                                if ls <= 0 { cb_x0 = col_x[0] }
+                                else if ls.to_u64() < num_cols { cb_x0 = col_x[ls.to_u64()] }
+                                else { cb_x0 = col_x[num_cols - 1u64] + col_w[num_cols - 1u64] }
+                            }
+                            if has_ce {
+                                let le = grid_resolve_line_signed(cs_a.grid_column.end, cs_a.grid_column.end_name, exp_col_ref, col_line_names.view_of()) + col_offset.to_i64()
+                                if le <= 0 { cb_x1 = col_x[0] }
+                                else if le.to_u64() <= num_cols { cb_x1 = col_x[le.to_u64() - 1u64] + col_w[le.to_u64() - 1u64] }
+                                else { cb_x1 = col_x[num_cols - 1u64] + col_w[num_cols - 1u64] }
+                            }
+                        }
+                        if grid_placement_is_explicit(cs_a.grid_row) && num_rows > 0u64 {
+                            let has_rs = cs_a.grid_row.start != 0 || !cs_a.grid_row.start_name.is_empty()
+                            let has_re = cs_a.grid_row.end != 0 || !cs_a.grid_row.end_name.is_empty()
+                            if has_rs {
+                                let ls = grid_resolve_line_signed(cs_a.grid_row.start, cs_a.grid_row.start_name, exp_row_ref, row_line_names.view_of()) + row_offset.to_i64()
+                                if ls <= 0 { cb_y0 = row_y[0] }
+                                else if ls.to_u64() < num_rows { cb_y0 = row_y[ls.to_u64()] }
+                                else { cb_y0 = row_y[num_rows - 1u64] + row_h[num_rows - 1u64] }
+                            }
+                            if has_re {
+                                let le = grid_resolve_line_signed(cs_a.grid_row.end, cs_a.grid_row.end_name, exp_row_ref, row_line_names.view_of()) + row_offset.to_i64()
+                                if le <= 0 { cb_y1 = row_y[0] }
+                                else if le.to_u64() <= num_rows { cb_y1 = row_y[le.to_u64() - 1u64] + row_h[le.to_u64() - 1u64] }
+                                else { cb_y1 = row_y[num_rows - 1u64] + row_h[num_rows - 1u64] }
+                            }
+                        }
+                    }
+                }
+                if has_grid_cb {
+                    let gcb = Rect { x: cb_x0, y: cb_y0, w: std.f64.max(0.0, cb_x1 - cb_x0), h: std.f64.max(0.0, cb_y1 - cb_y0) }
+                    state.pending_abs[p_idx].custom_cb = .Some(gcb)
+                    state.pending_abs[p_idx].static_x = gcb.x + bx * gcb.w
+                    state.pending_abs[p_idx].static_y = gcb.y + by * gcb.h
+                } else {
+                    state.pending_abs[p_idx].static_x = g_cx + bx * cw
+                    state.pending_abs[p_idx].static_y = g_cy + by * est_ch
+                }
                 state.pending_abs[p_idx].align_bias_x = bx
                 state.pending_abs[p_idx].align_bias_y = by
                 state.pending_abs[p_idx].has_static = true
@@ -13560,7 +14446,7 @@ priv fn layout_grid_box_impl(
                 let eff_a = resolve_item_align(s_align_items, cs_f.align_self)
                 let by = match eff_a {
                     AlignItems.Center => 0.5
-                    AlignItems.FlexEnd => 1.0
+                    AlignItems.FlexEnd | AlignItems.End => 1.0
                     _ => 0.0
                 }
                 state.pending_fixed[p_idx].static_x = g_cx + bx * cw
