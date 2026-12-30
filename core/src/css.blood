@@ -6298,7 +6298,10 @@ priv fn css_apply_matched_list(
 
     // A <use> instance inherits unspecified text properties from its
     // instance parent, even if the original node lives under styled <defs>.
-    if tree.nodes[node_id.to_u64()].is_svg {
+    let is_svg = tree.nodes[node_id.to_u64()].is_svg
+    let up = tree.nodes[node_id.to_u64()].parent
+    let in_svg = is_svg && up != DOM_NONE && tree.nodes[up.to_u64()].is_svg
+    if is_svg {
         for d in matched {
             let idx = packed_str_idx(CSS_SVG_TEXT_ATTRS, d.property)
             let bits = if idx >= 0 { (1u32 << idx.to_u32()).to_u8() }
@@ -6357,6 +6360,7 @@ priv fn css_apply_matched_list(
         if p == "font" || css_early_property(p) {
             let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
             if !val.is_empty() {
+                if is_svg && p == "color" { css_kv_set(mut style.svg_props, p.clone(), val.clone()) }
                 css_apply_declaration(mut style, parent, p, val, ctx_pre)
             }
         }
@@ -6383,6 +6387,10 @@ priv fn css_apply_matched_list(
             continue
         }
         if css_defer_background_list(mut lists, p, val) { continue }
+        // The outermost <svg> is a CSS box, which already paints its own opacity.
+        if is_svg && packed_str_has(CSS_SVG_PAINT_PROPS, p) && (p != "opacity" || in_svg) {
+            css_kv_set(mut style.svg_props, p.clone(), val.clone())
+        }
         if p == "font" {
             let saved_fs = style.font_size
             css_apply_declaration(mut style, parent, p, val, ctx)
@@ -6413,6 +6421,8 @@ priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str
     })
 }
 
+priv const CSS_SVG_PAINT_PROPS: str = ";color;fill;fill-opacity;fill-rule;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-dasharray;stroke-dashoffset;stroke-opacity;opacity;display;visibility;stop-color;stop-opacity;text-anchor;dominant-baseline;alignment-baseline;"
+
 priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;"
 
 priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_id: u32) -> bool {
@@ -6425,8 +6435,10 @@ priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_i
         while ai < end && ai < tree.attrs.len() {
             let nid = tree.attrs[ai].name_id.to_u64()
             if n.is_svg {
-                if nid < tree.tag_pool.len() && packed_str_has(CSS_SVG_TEXT_ATTRS, tree.tag_pool[nid]) {
-                    return true
+                if nid < tree.tag_pool.len() {
+                    let name: view str = tree.tag_pool[nid]
+                    if packed_str_has(CSS_SVG_TEXT_ATTRS, name) { return true }
+                    if packed_str_has(CSS_SVG_PAINT_PROPS, name) && tree.attr_value(ai).contains("var(") { return true }
                 }
             } else if nid < dom.is_pres_attr.len() && dom.is_pres_attr[nid] {
                 return true
@@ -6499,6 +6511,10 @@ priv fn css_collect_presentational_decls(
                 let v = tree.attr_value(i).trim()
                 let val = if prop < 3 && css_parse_f64(v).is_some() { "${v}px" } else { v }
                 css_push_pres_decl(mut matched, name, val, (i - start).to_u32())
+            } else if packed_str_has(CSS_SVG_PAINT_PROPS, name) {
+                // The renderer reads plain attributes itself. Only var() needs the cascade.
+                let v = tree.attr_value(i)
+                if v.contains("var(") { css_push_pres_decl(mut matched, name, v, (i - start).to_u32()) }
             }
         }
         return

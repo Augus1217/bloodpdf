@@ -174,7 +174,7 @@ priv fn svg_parse_color(raw: str, current_color: Color) -> Option<Color> {
     if s == "transparent" {
         return .Some(Color.transparent())
     }
-    parse_color(s)
+    css_parse_color_with_current(s, current_color)
 }
 
 // ============================================================================
@@ -800,6 +800,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
     if st.use_inheritance && ((pid >= 14 && pid <= 17) || pid >= 21) { return }
     let v = val.trim()
     let vl = svg_lower_ascii(v)
+    if vl == "inherit" { return }
     match pid {
         0 => if vl == "none" { st.visible = false }
         1 => st.visible = !packed_str_has(";hidden;collapse;", vl)
@@ -840,11 +841,28 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
     }
 }
 
-priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, styled: StyledTree) {
-    // 1. Apply 'color' first so 'currentColor' on fill/stroke resolves correctly
-    if svg_get_attr_ci(dom, node_id, "color") is .Some(cv) {
-        svg_apply_prop(mut st, "color", cv, vb_w)
+// Declarations that beat this node's presentation attributes: those the document
+// cascade selected, or the style attribute alone for an unstyled tree.
+priv fn svg_node_decls(dom: DomTree, node_id: u32, styled: StyledTree) -> Vec<(str, str)> {
+    let idx = node_id.to_u64()
+    if idx >= styled.node_style.len() {
+        return svg_parse_inline_style(svg_get_attr_ci(dom, node_id, "style") ?? "")
     }
+    let props: view Vec<str> = styled.pool.styles[styled.node_style[idx].to_u64()].svg_props
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i + 1 < props.len() {
+        out.push((props[i].clone(), props[i + 1].clone()))
+        i += 2
+    }
+    out
+}
+
+priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, styled: StyledTree) {
+    let decls = svg_node_decls(dom, node_id, styled)
+    // 1. Apply 'color' first so 'currentColor' on fill/stroke resolves correctly
+    let color = str_pairs_get(decls, "color") ?? (svg_get_attr_ci(dom, node_id, "color") ?? "")
+    svg_apply_prop(mut st, "color", color, vb_w)
     // 2. Apply presentation attributes
     let idx = node_id.to_u64()
     if idx < dom.nodes.len() && dom.nodes[idx].kind == NodeKind.Element && dom.nodes[idx].data_len > 0 {
@@ -856,27 +874,16 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             let v = dom.attr_value(i)
             if k == "transform" {
                 st.ctm = Matrix2D.mul(st.ctm, parse_svg_transform(v))
-            } else if k != "style" && k != "color" {
+            } else if k != "style" && k != "color" && !v.contains("var(") && !str_pairs_contains(decls, k) {
                 svg_apply_prop(mut st, k, v, vb_w)
             }
             i += 1
         }
     }
-    // 3. Apply inline style="..." (higher specificity than presentation attrs)
-    if svg_get_attr_ci(dom, node_id, "style") is .Some(style_str) {
-        let decls = svg_parse_inline_style(style_str)
-        for i in 0..decls.len() {
-            let (p, v) = decls[i]
-            if p == "color" {
-                svg_apply_prop(mut st, p, v, vb_w)
-            }
-        }
-        for i in 0..decls.len() {
-            let (p, v) = decls[i]
-            if p != "color" {
-                svg_apply_prop(mut st, p, v, vb_w)
-            }
-        }
+    // 3. Apply the winning declarations (higher specificity than presentation attrs)
+    for i in 0..decls.len() {
+        let (p, v) = decls[i]
+        if p != "color" { svg_apply_prop(mut st, p, v, vb_w) }
     }
     // Inline SVG participates in the document cascade. Convert computed
     // lengths from points to CSS pixels before applying the SVG transform.
@@ -937,7 +944,7 @@ priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
     }
 }
 
-priv fn svg_collect_gradient_stops(dom: DomTree, node_id: u32) -> Vec<GradientStop> {
+priv fn svg_collect_gradient_stops(dom: DomTree, node_id: u32, styled: StyledTree) -> Vec<GradientStop> {
     let stops: Vec<GradientStop> = []
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
@@ -948,17 +955,11 @@ priv fn svg_collect_gradient_stops(dom: DomTree, node_id: u32) -> Vec<GradientSt
             } else {
                 svg_parse_f64(off_raw, 0.0)
             }
-            let col_str = svg_get_attr_ci(dom, cid, "stop-color") ?? "black"
-            let op_str = svg_get_attr_ci(dom, cid, "stop-opacity") ?? "1"
-            if svg_get_attr_ci(dom, cid, "style") is .Some(st_s) {
-                let decls = svg_parse_inline_style(st_s)
-                for di in 0..decls.len() {
-                    let (dp, dv) = decls[di]
-                    if dp == "stop-color" { col_str = dv.clone() }
-                    else if dp == "stop-opacity" { op_str = dv.clone() }
-                }
-            }
-            let base_c = svg_parse_color(col_str, Color.black()) ?? Color.black()
+            let decls = svg_node_decls(dom, cid, styled)
+            let col_str = str_pairs_get(decls, "stop-color") ?? (svg_get_attr_ci(dom, cid, "stop-color") ?? "black")
+            let op_str = str_pairs_get(decls, "stop-opacity") ?? (svg_get_attr_ci(dom, cid, "stop-opacity") ?? "1")
+            let current = if cid.to_u64() < styled.node_style.len() { styled.style_of(cid).color } else { Color.black() }
+            let base_c = svg_parse_color(col_str, current) ?? Color.black()
             let sop = std.f64.clamp(svg_parse_f64(op_str, 1.0), 0.0, 1.0)
             let final_a = svg_clamp_u8(base_c.a.to_f64() * sop)
             stops.push(GradientStop {
@@ -982,7 +983,7 @@ priv fn svg_parse_grad_coord(s: str, fallback: f64) -> f64 {
 
 priv const SVG_MAX_DEPTH: u32 = 128
 
-priv fn svg_collect_defs_pass(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, depth: u32, mut defs: SvgDefs) {
+priv fn svg_collect_defs_pass(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, depth: u32, styled: StyledTree, mut defs: SvgDefs) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
@@ -990,18 +991,18 @@ priv fn svg_collect_defs_pass(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, 
     if dom.nodes[idx].kind != NodeKind.Element {
         return
     }
-    let is_grad = svg_collect_defs_single(dom, node_id, vb_w, vb_h, mut defs)
+    let is_grad = svg_collect_defs_single(dom, node_id, vb_w, vb_h, styled, mut defs)
     if is_grad {
         return
     }
     let cid = dom.nodes[idx].first_child
     while cid != DOM_NONE {
-        svg_collect_defs_pass(dom, cid, vb_w, vb_h, depth + 1, mut defs)
+        svg_collect_defs_pass(dom, cid, vb_w, vb_h, depth + 1, styled, mut defs)
         cid = dom.nodes[cid.to_u64()].next_sibling
     }
 }
 
-priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, mut defs: SvgDefs) -> bool {
+priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, mut defs: SvgDefs) -> bool {
     if svg_get_attr_ci(dom, node_id, "id") is .Some(eid) {
         let trimmed = eid.trim()
         if !trimmed.is_empty() {
@@ -1020,7 +1021,7 @@ priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64
         if svg_get_attr_ci(dom, node_id, "id") is .Some(gid) {
             let repeating = svg_lower_ascii(svg_get_attr_ci(dom, node_id, "spreadmethod") ?? "pad") == "repeat"
             let user_space = svg_lower_ascii(svg_get_attr_ci(dom, node_id, "gradientunits") ?? "objectboundingbox") == "userspaceonuse"
-            let stops = svg_collect_gradient_stops(dom, node_id)
+            let stops = svg_collect_gradient_stops(dom, node_id, styled)
             if stops.is_empty() {
                 if svg_parse_href_id(dom, node_id) is .Some(ref_id) {
                     if defs.linear_grad_ids.lookup(ref_id) is .Some(li) {
@@ -1084,7 +1085,7 @@ priv fn svg_collect_defs_single(dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64
     false
 }
 
-priv fn svg_collect_defs(dom: DomTree, root_id: u32, vb_w: f64, vb_h: f64, move images: Map<u32, RasterImageRef>) -> SvgDefs {
+priv fn svg_collect_defs(dom: DomTree, root_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, move images: Map<u32, RasterImageRef>) -> SvgDefs {
     let defs = SvgDefs {
         images
         linear_grad_ids: Map.new<str, u32>()
@@ -1094,7 +1095,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, vb_w: f64, vb_h: f64, move 
         clip_paths: Map.new<str, u32>()
         ids: Map.new<str, u32>()
     }
-    svg_collect_defs_pass(dom, root_id, vb_w, vb_h, 0, mut defs)
+    svg_collect_defs_pass(dom, root_id, vb_w, vb_h, 0, styled, mut defs)
     defs
 }
 
@@ -1898,13 +1899,21 @@ pub fn render_svg_node(
     mut reg: FontRegistry,
     inherited_color: Color,
 ) -> Vec<DrawCommand> {
-    let empty = StyledTree {
-        pool: StylePool.empty()
-        node_style: []
-        before_styles: Map.new()
-        after_styles: Map.new()
+    // A standalone SVG document is styled by its own <style> elements.
+    let css = std.bytes.Bytes.new()
+    for sheet in dom.styles {
+        let text: view str = sheet.trim()
+        let start: u64 = if text.starts_with("<![CDATA[") { 9 } else { 0 }
+        let end = if start > 0 && text.ends_with("]]>") { text.len() - 3 } else { text.len() }
+        css.push_str(text[start..end])
+        css.push_str("\n")
     }
-    render_svg_with_resources(dom, svg_node_id, target, mut reg, inherited_color, empty, Map.new())
+    let styled = if css.len() == 0 {
+        empty_styled_tree()
+    } else {
+        compute_styles(dom, parse_stylesheet(css.into_str_lossy()), target.w, target.h)
+    }
+    render_svg_with_resources(dom, svg_node_id, target, mut reg, inherited_color, styled, Map.new())
 }
 
 pub fn render_svg_with_resources(
@@ -1933,7 +1942,7 @@ pub fn render_svg_with_resources(
     let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
 
-    let defs = svg_collect_defs(dom, svg_node_id, vb_w, vb_h, move images)
+    let defs = svg_collect_defs(dom, svg_node_id, vb_w, vb_h, styled, move images)
 
     let root_st = svg_default_state(base_ctm, inherited_color)
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, styled)
