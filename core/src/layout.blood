@@ -12258,6 +12258,8 @@ priv struct BlockFrame {
     pushed_line_clamp: bool = false
     did_first_letter: bool = false
     did_first_line: bool = false
+    // ::first-line style of an ancestor whose first line is this block's (STYLE_NONE: none).
+    parent_first_line_sid: u32 = STYLE_NONE
 }
 
 priv fn is_plain_block_element(state: LayoutState, node_id: u32) -> bool {
@@ -12526,6 +12528,24 @@ priv fn push_block_frame_or_leaf(
     }
 
     let sid = state.styled.node_style_id(node_id)
+    // CSS Pseudo 4 §2.1: a block's first formatted line may be inside its first in-flow block
+    // child; the ::first-line of the parent (or of its own ancestor) then styles that line.
+    let parent_first_line_sid: u32 = if !frames.is_empty()
+        && state.styled.pool.styles[sid.to_u64()].float == FloatKind.None
+        && state.styled.pool.styles[sid.to_u64()].position != Position.Absolute
+        && state.styled.pool.styles[sid.to_u64()].position != Position.Fixed
+    {
+        let pi = frames.len() - 1u64
+        if frames[pi].did_first_line {
+            STYLE_NONE
+        } else if state.styled.first_line_style_id(frames[pi].node_id) is .Some(pfl) {
+            pfl
+        } else {
+            frames[pi].parent_first_line_sid
+        }
+    } else {
+        STYLE_NONE
+    }
     let pushed_container = false
     if state.styled.pool.styles[sid.to_u64()].container_type != ContainerType.Normal {
         // Entering a container restyles its subtree and can grow the style pool.
@@ -12543,7 +12563,7 @@ priv fn push_block_frame_or_leaf(
         pushed_line_clamp = true
     }
 
-    if setup.can_fast_leaf && !pushed_container {
+    if setup.can_fast_leaf && !pushed_container && parent_first_line_sid == STYLE_NONE {
         let handled = if !frames.is_empty() {
             let p_idx = frames.len() - 1u64
             layout_block_try_fast_leaf(mut state, mut fonts, node_id, avail_w, setup, avail_h, href, mut frames[p_idx].children_boxes)
@@ -12684,6 +12704,7 @@ priv fn push_block_frame_or_leaf(
         pushed_container
         prev_line_clamp
         pushed_line_clamp
+        parent_first_line_sid
     })
 }
 
@@ -13033,7 +13054,13 @@ priv fn flush_block_frame_inline(
     }
     let fln_opt: Option<u32> = if !frame.did_first_line {
         frame.did_first_line = true
-        state.styled.first_line_style_id(frame.node_id)
+        if state.styled.first_line_style_id(frame.node_id) is .Some(own_fl) {
+            .Some(own_fl)
+        } else if frame.parent_first_line_sid != STYLE_NONE {
+            .Some(frame.parent_first_line_sid)
+        } else {
+            .None
+        }
     } else {
         .None
     }
@@ -13912,6 +13939,10 @@ priv fn layout_block_push_into(
         state.layout_depth = saved_d + frames.len().to_u32()
         if !frames.is_empty() {
             let p_idx = frames.len() - 1u64
+            // The parent's first line was this child's: later lines of the parent are not first.
+            if frame.did_first_line && frame.parent_first_line_sid != STYLE_NONE {
+                frames[p_idx].did_first_line = true
+            }
             frames[p_idx].last_child_top_strut = frame.top_margin_strut
             frames[p_idx].last_child_bot_strut = frame.bot_margin_strut
             frames[p_idx].has_last_child_struts = true
