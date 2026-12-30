@@ -12820,31 +12820,82 @@ priv fn has_meaningful_inline_atoms(atoms: [InlineAtom]) -> bool {
     false
 }
 
+// Punctuation that joins the ::first-letter before and after the letter (CSS Pseudo 4 §2.2.1:
+// Unicode classes Ps, Pe, Pi, Pf and Po).
+priv fn first_letter_is_punct(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 0x21u32 && cp <= 0x23u32) || (cp >= 0x25u32 && cp <= 0x2Au32)
+            || cp == 0x2Cu32 || cp == 0x2Eu32 || cp == 0x2Fu32 || cp == 0x3Au32 || cp == 0x3Bu32
+            || cp == 0x3Fu32 || cp == 0x40u32 || (cp >= 0x5Bu32 && cp <= 0x5Du32)
+            || cp == 0x7Bu32 || cp == 0x7Du32
+    }
+    cp == 0xA1u32 || cp == 0xA7u32 || cp == 0xABu32 || cp == 0xB6u32 || cp == 0xB7u32
+        || cp == 0xBBu32 || cp == 0xBFu32 || cp == 0x37Eu32 || cp == 0x387u32
+        || (cp >= 0x55Au32 && cp <= 0x55Fu32) || cp == 0x589u32 || cp == 0x5C0u32 || cp == 0x5C3u32
+        || cp == 0x5C6u32 || cp == 0x5F3u32 || cp == 0x5F4u32 || cp == 0x60Cu32 || cp == 0x60Du32
+        || cp == 0x61Bu32 || cp == 0x61Eu32 || cp == 0x61Fu32 || (cp >= 0x66Au32 && cp <= 0x66Du32)
+        || cp == 0x6D4u32 || cp == 0x964u32 || cp == 0x965u32 || cp == 0x970u32
+        || cp == 0x2016u32 || cp == 0x2017u32 || (cp >= 0x2018u32 && cp <= 0x201Fu32)
+        || (cp >= 0x2020u32 && cp <= 0x2027u32) || (cp >= 0x2030u32 && cp <= 0x203Eu32)
+        || (cp >= 0x2041u32 && cp <= 0x2043u32) || (cp >= 0x2045u32 && cp <= 0x2051u32)
+        || cp == 0x2053u32 || (cp >= 0x2055u32 && cp <= 0x205Eu32)
+        || cp == 0x207Du32 || cp == 0x207Eu32 || cp == 0x208Du32 || cp == 0x208Eu32
+        || (cp >= 0x2308u32 && cp <= 0x230Bu32) || cp == 0x2329u32 || cp == 0x232Au32
+        || (cp >= 0x2768u32 && cp <= 0x2775u32) || (cp >= 0x27E6u32 && cp <= 0x27EFu32)
+        || (cp >= 0x2E00u32 && cp <= 0x2E16u32 && cp != 0x2E17u32)
+        || (cp >= 0x2E18u32 && cp <= 0x2E19u32) || (cp >= 0x2E1Bu32 && cp <= 0x2E2Eu32)
+        || (cp >= 0x3001u32 && cp <= 0x3003u32) || (cp >= 0x3008u32 && cp <= 0x3011u32)
+        || (cp >= 0x3014u32 && cp <= 0x301Bu32) || (cp >= 0x301Du32 && cp <= 0x301Fu32)
+        || cp == 0x303Du32 || cp == 0x30FBu32
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32) || cp == 0xFE30u32
+        || (cp >= 0xFE35u32 && cp <= 0xFE48u32) || (cp >= 0xFE50u32 && cp <= 0xFE57u32)
+        || (cp >= 0xFE59u32 && cp <= 0xFE61u32)
+        || (cp >= 0xFF01u32 && cp <= 0xFF03u32) || (cp >= 0xFF05u32 && cp <= 0xFF0Au32)
+        || cp == 0xFF0Cu32 || cp == 0xFF0Eu32 || cp == 0xFF0Fu32 || cp == 0xFF1Au32 || cp == 0xFF1Bu32
+        || cp == 0xFF1Fu32 || cp == 0xFF20u32 || (cp >= 0xFF3Bu32 && cp <= 0xFF3Du32)
+        || cp == 0xFF5Bu32 || (cp >= 0xFF5Du32 && cp <= 0xFF65u32)
+}
+
+// End of the code point at `i` and of the marks that join it (one typographic letter unit).
+priv fn first_letter_cluster_end(text: str, i: u64) -> u64 {
+    let (_, step) = layout_utf8_next(text, i)
+    let j = i + step
+    while j < text.len() {
+        let (cp, st) = layout_utf8_next(text, j)
+        if !(text_is_combining_mark(cp) || cp == 0x200Cu32 || cp == 0x200Du32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)) {
+            break
+        }
+        j = j + st
+    }
+    j
+}
+
+// Length in bytes of the first letter at the start of a word (Blink
+// FirstLetterPseudoElement::FirstLetterLength): punctuation before the letter, the letter with
+// its combining marks, and punctuation right after it ("(1)", "“Q", "A."). 0 when the word is
+// only punctuation.
 priv fn first_letter_split_byte_len(text: str) -> u64 {
     let n = text.len()
-    let p: u64 = 0u64
-    let saw_letter = false
-    while p < n {
-        let (cp, step) = layout_utf8_next(text, p)
-        // Leading punctuation (quotes, opening brackets, inverted !/?) belongs with ::first-letter
-        let is_lead_punct = cp == 34u32 || cp == 39u32 || cp == 40u32 || cp == 91u32 || cp == 123u32
-            || cp == 0x00A1u32 || cp == 0x00ABu32 || cp == 0x00BFu32
-            || cp == 0x2018u32 || cp == 0x201Cu32 || cp == 0x2039u32
-        if !saw_letter {
-            p = p + step
-            if !is_lead_punct {
-                saw_letter = true
-            }
-        } else {
-            // Attach combining diacritical marks (Mn)
-            if (cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0x064Bu32 && cp <= 0x065Fu32) {
-                p = p + step
-            } else {
-                break
-            }
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, _) = layout_utf8_next(text, i)
+        if !first_letter_is_punct(cp) {
+            break
         }
+        i = first_letter_cluster_end(text, i)
     }
-    p
+    if i >= n {
+        return 0u64
+    }
+    i = first_letter_cluster_end(text, i)
+    while i < n {
+        let (cp, _) = layout_utf8_next(text, i)
+        if !first_letter_is_punct(cp) {
+            break
+        }
+        i = first_letter_cluster_end(text, i)
+    }
+    i
 }
 
 priv fn apply_first_letter_pseudo(
