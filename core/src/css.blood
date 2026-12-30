@@ -2653,6 +2653,19 @@ priv fn CssNodePropStore.set(mut st: CssNodePropStore, node_id: u32, pairs: [str
     }
 }
 
+// All (name, value) pairs a node holds, flattened (empty when none).
+priv fn CssNodePropStore.get_all(st: CssNodePropStore, node_id: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if st.idx.lookup(node_id) is .Some(slot) {
+        let su = slot.to_u64()
+        let b = st.starts[su].to_u64()
+        for i in 0..st.lens[su].to_u64() {
+            out.push(st.kv[b + i].clone())
+        }
+    }
+    out
+}
+
 priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) -> Option<str> {
     if st.idx.lookup(node_id) is .Some(slot) {
         let su = slot.to_u64()
@@ -11746,6 +11759,51 @@ priv fn css_apply_matched_list(
     defined_custom_props
 }
 
+// A pseudo-element's declarations. Custom properties are stored per node id and a pseudo-element
+// shares its element's id, so its custom properties are worked out on top of the element's (which
+// it inherits) and the element's are put back afterwards: a `::before { --x: 1 }` (Tailwind v4's
+// `*, :before, :after, ::backdrop { --tw-...: ... }`) must not replace the custom properties the
+// element's descendants inherit.
+priv fn css_apply_pseudo_matched_list(
+    mut style: ComputedStyle,
+    parent: ComputedStyle,
+    mut matched: Vec<CssMatchedDecl>,
+    tree: DomTree,
+    node_id: u32,
+    mut node_props: CssNodePropStore,
+    rem_pt: f64,
+    rlh_pt: f64,
+    vw_pt: f64,
+    vh_pt: f64,
+    cqw_pt: f64,
+    cqh_pt: f64,
+) {
+    let dummy_svg: Vec<(str, str)> = []
+    let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
+    if !own_cp {
+        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false)
+        return
+    }
+    let saved = node_props.get_all(node_id)
+    let k: u64 = 0
+    while k + 1 < saved.len() {
+        matched.push(CssMatchedDecl {
+            priority_tier: 0u8
+            layer_rank: 0u32
+            spec_a: 0
+            spec_b: 0
+            spec_c: 0
+            order: 0
+            decl_idx: 0u32
+            property: saved[k].clone()
+            value: saved[k + 1u64].clone()
+        })
+        k += 2u64
+    }
+    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false)
+    node_props.set(node_id, saved.view_of())
+}
+
 priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, idx: u32) {
     matched.push(CssMatchedDecl {
         priority_tier: 1
@@ -12577,8 +12635,7 @@ priv fn css_compute_single_element(
     // Pseudo-elements ::before and ::after
     if !matched_before.is_empty() {
         let pb = css_inherit_from(pool.styles[sid.to_u64()])
-        let dummy_svg: Vec<(str, str)> = []
-        let _ = css_apply_matched_list(mut pb, pool.styles[sid.to_u64()], mut matched_before, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false)
+        css_apply_pseudo_matched_list(mut pb, pool.styles[sid.to_u64()], mut matched_before, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt)
         if pb.has_content {
             pb.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pb)
             let b_sid = pool.intern(move pb)
@@ -12587,8 +12644,7 @@ priv fn css_compute_single_element(
     }
     if !matched_after.is_empty() {
         let pa = css_inherit_from(pool.styles[sid.to_u64()])
-        let dummy_svg2: Vec<(str, str)> = []
-        let _ = css_apply_matched_list(mut pa, pool.styles[sid.to_u64()], mut matched_after, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg2, false)
+        css_apply_pseudo_matched_list(mut pa, pool.styles[sid.to_u64()], mut matched_after, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt)
         if pa.has_content {
             pa.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pa)
             let a_sid = pool.intern(move pa)
@@ -12597,23 +12653,20 @@ priv fn css_compute_single_element(
     }
     if !matched_marker.is_empty() {
         let pm = css_inherit_from(pool.styles[sid.to_u64()])
-        let dummy_svg3: Vec<(str, str)> = []
-        let _ = css_apply_matched_list(mut pm, pool.styles[sid.to_u64()], mut matched_marker, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg3, false)
+        css_apply_pseudo_matched_list(mut pm, pool.styles[sid.to_u64()], mut matched_marker, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt)
         let m_sid = pool.intern(move pm)
         marker_styles.insert(node_id, m_sid)
     }
     if !matched_first_line.is_empty() {
         let pfl = css_inherit_from(pool.styles[sid.to_u64()])
-        let dummy_svg4: Vec<(str, str)> = []
-        let _ = css_apply_matched_list(mut pfl, pool.styles[sid.to_u64()], mut matched_first_line, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg4, false)
+        css_apply_pseudo_matched_list(mut pfl, pool.styles[sid.to_u64()], mut matched_first_line, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt)
         pfl.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pfl)
         let fl_sid = pool.intern(move pfl)
         first_line_styles.insert(node_id, fl_sid)
     }
     if !matched_first_letter.is_empty() {
         let pflt = css_inherit_from(pool.styles[sid.to_u64()])
-        let dummy_svg5: Vec<(str, str)> = []
-        let _ = css_apply_matched_list(mut pflt, pool.styles[sid.to_u64()], mut matched_first_letter, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg5, false)
+        css_apply_pseudo_matched_list(mut pflt, pool.styles[sid.to_u64()], mut matched_first_letter, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt)
         pflt.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pflt)
         let flt_sid = pool.intern(move pflt)
         first_letter_styles.insert(node_id, flt_sid)
