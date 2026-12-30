@@ -373,20 +373,30 @@ async function main() {
     assert.throws(() => parseMargin(true), TypeError);
   });
 
-  await test('Unit helper: resolvePageSize supports A4/Letter/Legal/A3/A5, custom objects & rejects unknown', async () => {
+  await test('Unit helper: resolvePageSize supports A0..A6/Letter/Legal/Tabloid/Ledger, custom strings & objects & rejects unknown', async () => {
     assert.deepEqual(resolvePageSize(undefined), { width: 0, height: 0 });
+    assert.deepEqual(resolvePageSize('A0'), PAGE_SIZES.A0);
+    assert.deepEqual(resolvePageSize('A1'), PAGE_SIZES.A1);
+    assert.deepEqual(resolvePageSize('A2'), PAGE_SIZES.A2);
+    assert.deepEqual(resolvePageSize('A3'), PAGE_SIZES.A3);
     assert.deepEqual(resolvePageSize('A4'), PAGE_SIZES.A4);
     assert.deepEqual(resolvePageSize('a4'), PAGE_SIZES.A4);
+    assert.deepEqual(resolvePageSize('A5'), PAGE_SIZES.A5);
+    assert.deepEqual(resolvePageSize('A6'), PAGE_SIZES.A6);
     assert.deepEqual(resolvePageSize('Letter'), PAGE_SIZES.Letter);
     assert.deepEqual(resolvePageSize('Legal'), PAGE_SIZES.Legal);
-    assert.deepEqual(resolvePageSize('A3'), PAGE_SIZES.A3);
-    assert.deepEqual(resolvePageSize('A5'), PAGE_SIZES.A5);
+    assert.deepEqual(resolvePageSize('Tabloid'), PAGE_SIZES.Tabloid);
+    assert.deepEqual(resolvePageSize('Ledger'), PAGE_SIZES.Ledger);
 
     const custom = resolvePageSize({ width: '100mm', height: '150mm' });
     assert.ok(Math.abs(custom.width - (100 * 72) / 25.4) < 1e-6);
     assert.ok(Math.abs(custom.height - (150 * 72) / 25.4) < 1e-6);
 
-    assert.throws(() => resolvePageSize('Tabloid'), TypeError);
+    const customStr = resolvePageSize('100mm,50mm');
+    assert.ok(Math.abs(customStr.width - (100 * 72) / 25.4) < 1e-6);
+    assert.ok(Math.abs(customStr.height - (50 * 72) / 25.4) < 1e-6);
+
+    assert.throws(() => resolvePageSize('B99'), TypeError);
     assert.throws(() => resolvePageSize({ width: 100 }), TypeError);
   });
 
@@ -742,21 +752,28 @@ async function main() {
   // --------------------------------------------------------------------------
   // 4. Render options (pageSize, landscape, margin, css)
   // --------------------------------------------------------------------------
-  await test('Render option: pageSize A4, Letter, Legal & custom emit exact /MediaBox dimensions', async () => {
+  await test('Render option: pageSize A0..A6, Letter, Legal, Tabloid, Ledger & custom emit Chrome 300-DPI /MediaBox dimensions', async () => {
     const html = '<h1>Geometry</h1><p>MediaBox exact dimension verification.</p>';
     const cases = [
-      { pageSize: 'A4', w: 595.28, h: 841.89 },
+      { pageSize: 'A0', w: 2383.92, h: 3371.04 },
+      { pageSize: 'A1', w: 1684.08, h: 2383.92 },
+      { pageSize: 'A2', w: 1191.12, h: 1684.08 },
+      { pageSize: 'A3', w: 841.92, h: 1191.12 },
+      { pageSize: 'A4', w: 595.92, h: 841.92 },
+      { pageSize: 'A5', w: 420.0, h: 595.92 },
+      { pageSize: 'A6', w: 298.08, h: 420.0 },
       { pageSize: 'Letter', w: 612.0, h: 792.0 },
       { pageSize: 'Legal', w: 612.0, h: 1008.0 },
-      { pageSize: 'A3', w: 841.89, h: 1190.55 },
-      { pageSize: 'A5', w: 419.53, h: 595.28 },
-      { pageSize: { width: 400, height: 600 }, w: 400.0, h: 600.0 },
+      { pageSize: 'Tabloid', w: 792.0, h: 1224.0 },
+      { pageSize: 'Ledger', w: 1224.0, h: 792.0 },
+      { pageSize: '100mm,50mm', w: 283.92, h: 142.08 },
+      { pageSize: { width: 400, height: 600 }, w: 400.08, h: 600.0 },
     ];
 
     const engine = await createEngine(rawWasmBytes);
     try {
       for (const c of cases) {
-        const pdf = engine.render(html, { pageSize: c.pageSize, landscape: false });
+        const pdf = engine.render(html, { pageSize: c.pageSize, landscape: false, margin: '5mm' });
         assertValidPdf(pdf, `pageSize=${JSON.stringify(c.pageSize)}`);
         const boxes = extractMediaBoxes(pdf);
         assert.equal(boxes.length, 1, `expected 1 MediaBox for ${JSON.stringify(c.pageSize)}`);
@@ -774,7 +791,7 @@ async function main() {
   await test('Render option: landscape: true swaps /MediaBox width & height for A4, Letter, Legal', async () => {
     const html = '<h1>Landscape</h1><p>Swapped MediaBox test.</p>';
     const cases = [
-      { pageSize: 'A4', w: 841.89, h: 595.28 },
+      { pageSize: 'A4', w: 841.92, h: 595.92 },
       { pageSize: 'Letter', w: 792.0, h: 612.0 },
       { pageSize: 'Legal', w: 1008.0, h: 612.0 },
     ];
@@ -789,6 +806,22 @@ async function main() {
         assert.ok(Math.abs(x1 - c.w) < 0.05, `${c.pageSize} landscape width: got ${x1}, expected ${c.w}`);
         assert.ok(Math.abs(y1 - c.h) < 0.05, `${c.pageSize} landscape height: got ${y1}, expected ${c.h}`);
       }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Render option: preferCssPageSize controls @page { size } vs pageSize (GH #100)', async () => {
+    const html = '<!doctype html><style>@page { size: 50mm 100mm }</style><p>Hi</p>';
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const cssWins = engine.render(html, { pageSize: 'A4' });
+      const [, , w1, h1] = extractMediaBoxes(cssWins)[0];
+      assert.ok(Math.abs(w1 - 142.08) < 0.05 && Math.abs(h1 - 282.96) < 0.05, `default CSS size: got ${w1}x${h1}`);
+
+      const optWins = engine.render(html, { pageSize: 'A4', preferCssPageSize: false });
+      const [, , w2, h2] = extractMediaBoxes(optWins)[0];
+      assert.ok(Math.abs(w2 - 595.92) < 0.05 && Math.abs(h2 - 841.92) < 0.05, `preferCssPageSize=false: got ${w2}x${h2}`);
     } finally {
       engine.dispose();
     }
@@ -1053,7 +1086,7 @@ async function main() {
     assert.ok(text.includes('/Info '), 'Trailer must reference /Info dictionary');
     assert.ok(text.includes('/Title <FEFF'), 'Non-ASCII Turkish /Title must be UTF-16BE <FEFF...>');
     assert.ok(text.includes('/Author <FEFF'), 'Non-ASCII Turkish /Author must be UTF-16BE <FEFF...>');
-    assert.ok(text.includes('/Creator (bloodpdf 1.5.3)'), 'Missing /Creator metadata');
+    assert.ok(text.includes('/Creator (bloodpdf 1.5.4)'), 'Missing /Creator metadata');
   });
 
   // --------------------------------------------------------------------------
@@ -1946,7 +1979,7 @@ async function main() {
       // Verify bit 0 (landscape) + bit 1 (no_compress) work simultaneously
       const landBoxes = extractMediaBoxes(uncompressedLandscape.pdf);
       assert.ok(landBoxes.length >= 1);
-      assert.ok(Math.abs(landBoxes[0][2] - 841.89) < 0.05 && Math.abs(landBoxes[0][3] - 595.28) < 0.05);
+      assert.ok(Math.abs(landBoxes[0][2] - 841.92) < 0.05 && Math.abs(landBoxes[0][3] - 595.92) < 0.05);
       for (const s of getPageContentObjs(uncompressedLandscape.pdf)) {
         assert.ok(!s.dict.includes('/FlateDecode'), 'landscape + compress: false page stream must NOT use /FlateDecode');
       }

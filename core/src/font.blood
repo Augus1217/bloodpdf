@@ -4746,8 +4746,15 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
             let forms = arabic_compute_forms(cps.view_of()[span.start..span.end])
             let item_forms: Vec<ArabicForm> = if has_arab_gsub { [] } else { Vec.with_capacity<ArabicForm>(slen) }
             let has_zwnj = false
+            let has_syrc = false
+            let has_arab_cp = false
             for k in 0..slen {
                 let cp = cps[span.start + k]
+                if (cp >= 0x0700u32 && cp <= 0x074Fu32) || (cp >= 0x0860u32 && cp <= 0x086Fu32) {
+                    has_syrc = true
+                } else if (cp >= 0x0600u32 && cp <= 0x06FFu32) || (cp >= 0x0750u32 && cp <= 0x077Fu32) || (cp >= 0x08A0u32 && cp <= 0x08FFu32) {
+                    has_arab_cp = true
+                }
                 let is_zwnj = cp == 0x200Cu32
                 if is_zwnj { has_zwnj = true }
                 if !is_zwnj && is_format_ignorable_cp(cp) { continue }
@@ -4765,6 +4772,9 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                         ArabicForm.Init => 2u8
                         ArabicForm.Medi => 3u8
                         ArabicForm.Fina => 4u8
+                        ArabicForm.Med2 => 5u8
+                        ArabicForm.Fin2 => 6u8
+                        ArabicForm.Fin3 => 7u8
                     }
                 }
                 items.push(ShapedGlyphItem {
@@ -4794,6 +4804,23 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                 mk_p += 1
             }
 
+            if has_syrc && gsub_off != 0 {
+                // OpenType Syriac shaping pipeline ('syrc', falling back to 'DFLT')
+                let syrc = font_tag(115, 121, 114, 99) // 'syrc'
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(99, 99, 109, 112)], 0u8, mut items) // ccmp
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(105, 115, 111, 108)], 1u8, mut items) // isol
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(102, 105, 110, 97)], 4u8, mut items) // fina
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(102, 105, 110, 50)], 6u8, mut items) // fin2
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(102, 105, 110, 51)], 7u8, mut items) // fin3
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(109, 101, 100, 105)], 3u8, mut items) // medi
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(109, 101, 100, 50)], 5u8, mut items) // med2
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(105, 110, 105, 116)], 2u8, mut items) // init
+                let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(114, 108, 105, 103), font_tag(99, 97, 108, 116)], 0u8, mut items) // rlig + calt
+                if allow_liga {
+                    let _ = ot_run_feats(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, syrc, [font_tag(108, 105, 103, 97)], 0u8, mut items) // liga
+                }
+            }
+            if !has_syrc || has_arab_cp {
             if has_arab_gsub {
                 ot_run_arab_stage(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, 0u64, 0u8, mut items) // ccmp
                 ot_run_arab_stage(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, 1u64, 1u8, mut items) // isol
@@ -4848,6 +4875,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
                     }
                     li += 1
                 }
+            }
             }
 
             // Strip ZWNJ barriers after Arabic GSUB (before mark positioning)

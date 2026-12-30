@@ -29,6 +29,12 @@ public sealed class RenderOptions
     public bool Landscape { get; set; }
 
     /// <summary>
+    /// When <see langword="true"/> (default), CSS <c>@page { size }</c> overrides <see cref="PageSize"/>.
+    /// Set to <see langword="false"/> to match Chrome/Puppeteer's <c>preferCSSPageSize: false</c> so <see cref="PageSize"/> wins.
+    /// </summary>
+    public bool PreferCssPageSize { get; set; } = true;
+
+    /// <summary>
     /// Optional print scale factor between <c>0.1</c> and <c>2.0</c> (defaults to <c>1.0</c>),
     /// matching Chrome's <c>Page.printToPDF({ scale })</c>.
     /// </summary>

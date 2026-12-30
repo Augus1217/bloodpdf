@@ -34,7 +34,9 @@ bloodpdf --stdin -o <output.pdf> [OPTIONS]
 | `--footer-template` | `<file.html>` | HTML printed in the bottom margin of every page |
 | `--font` | `<[Family=]file.ttf>` | Register a TrueType (`.ttf`) or WOFF 1.0 font (repeatable). Without `Family=`, reads family/weight/style from the font's tables/filename |
 | `--image` | `<[name=]file>` | Register a local image (PNG, JPEG, GIF, BMP, or SVG) for `<img src>` / CSS `url()` (repeatable, zero LFI — HTML never reads arbitrary disk paths) |
-| `--page-size` | `A4` \| `Letter` \| `Legal` \| `A3` \| `A5` | Page size (default: `A4` or CSS `@page size`) |
+| `--page-size` | `A0`..`A6` \| `Letter` \| `Legal` \| `Tabloid` \| `Ledger` \| `W,H` | Page size (default: `A4` or CSS `@page size`; custom sizes like `100mm,50mm`, `4in,6in` accept `--margin` units) |
+| `--prefer-css-page-size` | — | Let CSS `@page { size }` override `--page-size` (default) |
+| `--no-prefer-css-page-size` | — | Ignore CSS `@page { size }` dimensions so `--page-size` wins (matching Chrome `preferCSSPageSize: false`) |
 | `--scale` | `0.1`..`2.0` | Print scale factor matching Chrome `Page.printToPDF({ scale })` (default: `1.0`) |
 | `--landscape` | — | Swap page width and height for landscape orientation |
 | `--margin` | `<value>` | CSS margin shorthand, comma- or space-separated (e.g. `15mm`, `20mm,15mm`, `10mm,15mm,20mm,15mm`) |

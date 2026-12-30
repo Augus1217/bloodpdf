@@ -177,6 +177,29 @@ class BloodPdfPythonTests(unittest.TestCase):
         self.assertValidPdf17(pdf)
         self.assertIn(b"/MediaBox [0 0 792 612]", pdf)
 
+        # Puppeteer formats + custom W,H + prefer_css_page_size (GH #99, #100)
+        with bloodpdf.Engine() as engine:
+            tabloid = engine.render("<p>Tabloid</p>", page_size="Tabloid")
+            self.assertIn(b"/MediaBox [0 0 792 1224]", tabloid)
+            ledger = engine.render("<p>Ledger</p>", page_size="Ledger")
+            self.assertIn(b"/MediaBox [0 0 1224 792]", ledger)
+            a6 = engine.render("<p>A6</p>", page_size="A6")
+            self.assertIn(b"/MediaBox [0 0 298.08 420]", a6)
+            custom = engine.render("<p>Label</p>", page_size="100mm,50mm")
+            self.assertIn(b"/MediaBox [0 0 283.92 142.08]", custom)
+            cli_custom = self._render_via_native_cli("<p>Label</p>", "--page-size", "100mm,50mm")
+            self.assertEqual(sha256_hex(custom), sha256_hex(cli_custom))
+
+            css_html = "<!doctype html><style>@page { size: 50mm 100mm }</style><p>Hi</p>"
+            css_wins = engine.render(css_html, page_size="A4")
+            self.assertIn(b"/MediaBox [0 0 142.08 282.96]", css_wins)
+            opt_wins = engine.render(css_html, page_size="A4", prefer_css_page_size=False)
+            self.assertIn(b"/MediaBox [0 0 595.92 841.92]", opt_wins)
+            cli_opt = self._render_via_native_cli(
+                css_html, "--page-size", "A4", "--no-prefer-css-page-size"
+            )
+            self.assertEqual(sha256_hex(opt_wins), sha256_hex(cli_opt))
+
     def test_tagging_is_per_render(self) -> None:
         html = "<h1>Report</h1><p>Summary</p>"
         with bloodpdf.Engine() as engine:
