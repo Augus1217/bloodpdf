@@ -4194,6 +4194,39 @@ priv fn Paginator.place_multicol_slot(
     }
 }
 
+// The break-before value a column flow item starts with: its own, or a forced column break
+// on its first in-flow descendant, which propagates to it (CSS Fragmentation 3 §4.1).
+priv fn mc_break_before(b: LayoutBox, styles: [ComputedStyle], depth: u32) -> BreakValue {
+    let own = styles[b.style_id.to_u64()].break_before
+    if own == BreakValue.Column || b.kind == BoxKind.TextLine {
+        return own
+    }
+    if depth < 32u32 && b.kind == BoxKind.Block && !b.children.is_empty()
+        && b.children[0].kind != BoxKind.TextLine
+        && mc_break_before(b.children[0], styles, depth + 1u32) == BreakValue.Column
+    {
+        return BreakValue.Column
+    }
+    own
+}
+
+// The break-after value a column flow item ends with: its own, or a forced column break on
+// its last in-flow descendant.
+priv fn mc_break_after(b: LayoutBox, styles: [ComputedStyle], depth: u32) -> BreakValue {
+    let own = styles[b.style_id.to_u64()].break_after
+    if own == BreakValue.Column || b.kind == BoxKind.TextLine {
+        return own
+    }
+    let n = b.children.len()
+    if depth < 32u32 && b.kind == BoxKind.Block && n > 0u64
+        && b.children[n - 1u64].kind != BoxKind.TextLine
+        && mc_break_after(b.children[n - 1u64], styles, depth + 1u32) == BreakValue.Column
+    {
+        return BreakValue.Column
+    }
+    own
+}
+
 priv fn mc_pag_collapse_margins(a: f64, b: f64) -> f64 {
     if a >= 0.0 && b >= 0.0 { std.f64.max(a, b) }
     else if a <= 0.0 && b <= 0.0 { std.f64.min(a, b) }
@@ -4433,13 +4466,23 @@ priv fn mc_pag_greedy_fill(
         let st = style_pool.styles[b.style_id.to_u64()]
         let ih = b.rect.h
         let im = box_margin(b, edges)
-        if has_item && (st.break_before == BreakValue.Column || prev_ba == BreakValue.Column) {
+        let st_ba = mc_break_after(b, style_pool.styles.view_of(), 0u32)
+        let forced = has_item
+            && (mc_break_before(b, style_pool.styles.view_of(), 0u32) == BreakValue.Column || prev_ba == BreakValue.Column)
+        if forced {
             cols += 1u64
             col_h = 0.0
             has_item = false
             prev_mb = 0.0
         }
-        let gap_y = if has_item { mc_pag_collapse_margins(prev_mb, im.top) } else { 0.0 }
+        // The top margin after a forced break is kept (CSS Fragmentation 3 §5.2).
+        let gap_y = if has_item {
+            mc_pag_collapse_margins(prev_mb, im.top)
+        } else if forced {
+            std.f64.max(0.0, im.top)
+        } else {
+            0.0
+        }
         let avoid_extra = if !is_pend {
             mc_pag_avoid_keep_h(items, arr_i, end_i, st.break_after, im.bottom, style_pool, edges, target_h)
         } else {
@@ -4459,7 +4502,7 @@ priv fn mc_pag_greedy_fill(
                     col_h = rem_h
                     has_item = true
                     prev_mb = im.bottom
-                    prev_ba = st.break_after
+                    prev_ba = st_ba
                     continue
                 }
             }
@@ -4480,7 +4523,7 @@ priv fn mc_pag_greedy_fill(
         }
         has_item = true
         prev_mb = im.bottom
-        prev_ba = st.break_after
+        prev_ba = st_ba
     }
     if has_item && prev_mb > 0.0 && col_h + prev_mb > target_h + 0.5 {
         let over = col_h + prev_mb - target_h
@@ -4675,16 +4718,14 @@ priv fn Paginator.place_multicol_container(
                 if pending_tail is .Some(pb) {
                     ih = pb.rect.h
                     im = box_margin(pb, p.edge_pool)
-                    let cst = p.style_pool.styles[pb.style_id.to_u64()]
-                    item_bb = cst.break_before
-                    item_ba = cst.break_after
+                    item_bb = mc_break_before(pb, p.style_pool.styles.view_of(), 0u32)
+                    item_ba = mc_break_after(pb, p.style_pool.styles.view_of(), 0u32)
                     item_splittable = mc_pag_can_split_box(pb, p.style_pool, p.edge_pool)
                 } else if item_slots[idx] is .Some(cb) {
                     ih = cb.rect.h
                     im = box_margin(cb, p.edge_pool)
-                    let cst = p.style_pool.styles[cb.style_id.to_u64()]
-                    item_bb = cst.break_before
-                    item_ba = cst.break_after
+                    item_bb = mc_break_before(cb, p.style_pool.styles.view_of(), 0u32)
+                    item_ba = mc_break_after(cb, p.style_pool.styles.view_of(), 0u32)
                     item_splittable = mc_pag_can_split_box(cb, p.style_pool, p.edge_pool)
                     avoid_extra = mc_pag_avoid_keep_h(
                         item_slots.view_of(), idx, run_end, item_ba, im.bottom, p.style_pool, p.edge_pool, target_h,
@@ -4704,13 +4745,14 @@ priv fn Paginator.place_multicol_container(
                 let forced_col = col_has_item && (item_bb == BreakValue.Column || col_prev_ba == BreakValue.Column)
                 if forced_col {
                     if col_idx + 1u64 < mc_cols {
-                        max_col_h = std.f64.max(max_col_h, col_y - col_top_y)
+                        // Margins adjoining a forced break are kept (CSS Fragmentation 3 §5.2).
+                        max_col_h = std.f64.max(max_col_h, col_y - col_top_y + std.f64.max(0.0, col_prev_mb))
                         col_idx += 1u64
                         col_y = col_top_y
                         col_has_item = false
                         col_prev_mb = 0.0
                         col_prev_ba = BreakValue.Auto
-                        gap_y = 0.0
+                        gap_y = std.f64.max(0.0, im.top)
                     } else {
                         break
                     }
