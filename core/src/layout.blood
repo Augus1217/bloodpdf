@@ -2813,14 +2813,22 @@ priv fn measure_node_intrinsic_impl(
         } else {
             2.0
         }
-        let nat_w = if sz.has_width && sz.width > 0.0 {
+        // Only a ratio (a viewBox, no width or height): no natural size, so it adds no
+        // width (CSS Sizing 3 §5.1; Chrome fills what it is given, 0 in a shrink-to-fit
+        // box) unless a CSS height or min/max size gives it one through the ratio.
+        let ratio_only = sz.has_viewbox && !sz.has_width && !sz.has_height
+        let nat_w = if ratio_only {
+            0.0
+        } else if sz.has_width && sz.width > 0.0 {
             sz.width
         } else if sz.has_height && sz.height > 0.0 {
             if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { SVG_DEFAULT_WIDTH_PT }
         } else {
             SVG_DEFAULT_WIDTH_PT
         }
-        let nat_h = if sz.has_height && sz.height > 0.0 {
+        let nat_h = if ratio_only {
+            0.0
+        } else if sz.has_height && sz.height > 0.0 {
             sz.height
         } else if sz.has_viewbox && ar > 0.001 {
             nat_w / ar
@@ -3726,10 +3734,11 @@ priv fn layout_svg_element(
     } else if sz.has_height && sz.height > 0.0 {
         if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { SVG_DEFAULT_WIDTH_PT }
     } else if sz.has_viewbox {
-        // Inline <svg viewBox="..."> without width/height: fill containing block width
-        // (or 300px = 225pt fallback when containing block width is indefinite).
+        // Inline <svg viewBox="..."> without width/height: fill containing block width,
+        // which is 0 in a shrink-to-fit box it alone fills (or 300px = 225pt fallback when
+        // the containing block width is indefinite).
         let inner_avail = avail_w - pad.left - pad.right - border.left - border.right - margin.left - margin.right
-        if avail_w < 1.0e7 && inner_avail > 0.0 { inner_avail } else { SVG_DEFAULT_WIDTH_PT }
+        if avail_w < 1.0e7 && avail_w >= 0.0 { std.f64.max(0.0, inner_avail) } else { SVG_DEFAULT_WIDTH_PT }
     } else {
         // Default replaced object size: 300px x 150px (225pt x 112.5pt)
         SVG_DEFAULT_WIDTH_PT
@@ -10647,8 +10656,11 @@ priv fn build_float_box(
         let min_box = std.f64.max(0.0, iw.min_w - hm)
         let max_box = std.f64.max(min_box, iw.max_w - hm)
         let avail_box = std.f64.max(1.0, flow_w - hm)
-        let raw_w = std.f64.min(max_box, std.f64.max(min_box, avail_box)) + 0.05
         let h_chrome = fl_pad.left + fl_pad.right + fl_border.left + fl_border.right
+        // +0.05: rounding slack for text; none when the content adds no width, where a
+        // picture with only a ratio would fill it and be drawn as a sliver
+        let slack = if max_box > h_chrome + 0.001 { 0.05 } else { 0.0 }
+        let raw_w = std.f64.min(max_box, std.f64.max(min_box, avail_box)) + slack
         let cfw = clamp_content_width(fl_s, std.f64.max(0.0, raw_w - h_chrome), flow_w, fl_pad, fl_border)
         cfw + h_chrome
     }
