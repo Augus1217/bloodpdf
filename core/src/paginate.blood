@@ -1752,6 +1752,28 @@ priv fn collect_box_plain_text(b: LayoutBox, runs: TextRunPool, mut out: str) ->
     collect_box_plain_text_depth(b, runs, mut out, 0u32)
 }
 
+priv const MAX_STRING_SET_LEN: u64 = 4096
+priv const MAX_FILTER_DRAW_CMDS: u64 = 16384
+
+priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) -> () {
+    if dst.len() >= max_bytes || src.is_empty() {
+        return
+    }
+    let rem = max_bytes - dst.len()
+    if src.len() <= rem {
+        dst.push_str(src)
+        return
+    }
+    let cut = rem
+    while cut > 0 && (src.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    if cut > 0 {
+        let v: view str = src[0..cut]
+        dst.push_str(v)
+    }
+}
+
 priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, box_y: f64) -> () {
     let sid = b.style_id.to_u64()
     if p.style_pool.styles[sid].string_set.is_empty() {
@@ -1779,38 +1801,41 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
     let n_ss = p.style_pool.styles[sid].string_set.len()
     for si in 0..n_ss {
         let op = p.style_pool.styles[sid].string_set[si]
-        let val = ""
+        let val_buf = std.bytes.Bytes.new()
         for ti in 0..op.content.len() {
+            if val_buf.len() >= MAX_STRING_SET_LEN {
+                break
+            }
             match op.content[ti] {
                 ContentToken.Text { value } => {
                     if value == "__content__" {
-                        val.push(box_txt)
+                        push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     } else if value == "__content_before__" {
-                        val.push(before_txt)
+                        push_capped_bytes(mut val_buf, before_txt, MAX_STRING_SET_LEN)
                     } else if value == "__content_after__" {
-                        val.push(after_txt)
+                        push_capped_bytes(mut val_buf, after_txt, MAX_STRING_SET_LEN)
                     } else if value == "__content_first_letter__" {
-                        val.push(first_letter_str(box_txt))
+                        push_capped_bytes(mut val_buf, first_letter_str(box_txt), MAX_STRING_SET_LEN)
                     } else {
-                        val.push(value)
+                        push_capped_bytes(mut val_buf, value, MAX_STRING_SET_LEN)
                     }
                 }
                 ContentToken.StringRef { name, .. } => {
                     if name == "content" || name == "content()" || name == "text" {
-                        val.push(box_txt)
+                        push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     } else if str_pairs_get(p.pages[pg_u].string_last.view_of(), name) is .Some(prev) {
-                        val.push(prev)
+                        push_capped_bytes(mut val_buf, prev, MAX_STRING_SET_LEN)
                     }
                 }
                 ContentToken.Attr { name } => {
                     if name == "content" || name == "text" {
-                        val.push(box_txt)
+                        push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     }
                 }
-                ContentToken.CounterPage => val.push(std.text.show(page_index + 1u32))
+                ContentToken.CounterPage => push_capped_bytes(mut val_buf, std.text.show(page_index + 1u32), MAX_STRING_SET_LEN)
                 ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
                     if name == "page" {
-                        val.push(format_counter_value(style, (page_index + 1u32).to_i32()))
+                        push_capped_bytes(mut val_buf, format_counter_value(style, (page_index + 1u32).to_i32()), MAX_STRING_SET_LEN)
                     }
                 }
                 ContentToken.CounterPages
@@ -1826,8 +1851,9 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
             }
         }
         if op.content.is_empty() {
-            val = box_txt.clone()
+            push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
         }
+        let val = std.text.from_utf8_lossy(val_buf.view_of())
         let at_page_start = p.pages[pg_u].boxes.is_empty() && box_y <= p.pages[pg_u].content_y + 1.0
         if !str_pairs_contains(p.pages[pg_u].string_first.view_of(), op.name) {
             p.pages[pg_u].string_first.push((op.name.clone(), val.clone()))
@@ -3420,7 +3446,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 || p.style_pool.styles[sid].overflow != Overflow.Visible
                 || p.style_pool.styles[sid].opacity < 0.999
             box_h = box.rect.h
-            box_has_explicit_h = !p.style_pool.styles[sid].height.is_auto() || !p.style_pool.styles[sid].min_height.is_auto()
+            box_has_explicit_h = has_definite_block_size(p.style_pool.styles[sid])
             own_mt = effective_margin_top(box, p.style_pool, p.edge_pool, 0u32)
             box_laid_w = box_laid_page_w(box, p.extras.view_of(), p.laid_page_w)
             // R2-PAG-05: Always collapse redundant forced break-before/break-after on first/last-child chains
@@ -5181,6 +5207,12 @@ priv fn band_can_fragment_in(
     any_splittable_overflow
 }
 
+// `calc-size(auto, …)` leaves `height` auto, but its result is still a set size
+// that later fragments have to fill.
+priv fn has_definite_block_size(st: ComputedStyle) -> bool {
+    !st.height.is_auto() || !st.min_height.is_auto() || st.calc_height.is_some()
+}
+
 priv fn Paginator.place_banded_container(
     mut p: Paginator,
     move box: LayoutBox,
@@ -5381,7 +5413,7 @@ priv fn Paginator.place_banded_container(
         // R2-PAG-16: Only definite height/min-height reserves remaining block-size across
         // fragments; auto-height grids shrink to placed row heights without inflating by truncated row-gap.
         let st_g = p.style_pool.styles[box.style_id.to_u64()]
-        let has_explicit_h = !st_g.height.is_auto() || !st_g.min_height.is_auto()
+        let has_explicit_h = has_definite_block_size(st_g)
         if has_explicit_h {
             let remaining = start_y + box.rect.h
             for pg in start_page..p.cur_page {
@@ -5641,7 +5673,8 @@ priv fn table_break_before_advance(
         emit_table_group_list(mut p, footers, x_offset, spacing_v, false)
     }
     if draw_table_chrome {
-        let max_frag_y1 = p.page_content_h()
+        // An enclosing table or box can keep room at the top of every page.
+        let max_frag_y1 = p.continuation_top + p.page_content_h()
         let frag_y1 = if brk_side == BreakValue.Auto {
             max_frag_y1
         } else {
@@ -8812,6 +8845,7 @@ priv fn extract_inline_foreground(
                     let tb = make_layout_box(
                         BoxKind.TextLine, b.rect, b.style_id, b.edges_id, b.run_start, b.run_len, [],
                     )
+                    tb.flags = BOX_FLAG_RUNS_ONLY
                     b.run_len = 0u16
                     inlines.push(HoistedBox { box: move tb, clips: anc_clips.clone() })
                 }
@@ -9833,21 +9867,28 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                 }
             }
             FilterOp.DropShadow { offset_x, offset_y, blur, color } => {
-                let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color)
-                let combined: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(shadow_cmds.len() + cur.len())
-                for sc in move shadow_cmds { combined.push(move sc) }
-                for c in move cur { combined.push(move c) }
-                cur = move combined
+                if cur.len() <= MAX_FILTER_DRAW_CMDS / 2u64 {
+                    let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color)
+                    let combined: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(shadow_cmds.len() + cur.len())
+                    for sc in move shadow_cmds { combined.push(move sc) }
+                    for c in move cur { combined.push(move c) }
+                    cur = move combined
+                }
             }
             FilterOp.Blur { radius } => {
-                if radius > 0.25 {
-                    let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cur.len() * 4u64)
+                if radius > 0.25 && cur.len() < MAX_FILTER_DRAW_CMDS {
+                    let cap = if cur.len() * 4u64 > MAX_FILTER_DRAW_CMDS { MAX_FILTER_DRAW_CMDS } else { cur.len() * 4u64 }
+                    let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cap)
                     for c in move cur {
-                        match c {
-                            DrawCommand.FillRect { rect, radii, color } => {
-                                emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
+                        if blurred.len() < MAX_FILTER_DRAW_CMDS {
+                            match c {
+                                DrawCommand.FillRect { rect, radii, color } => {
+                                    emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
+                                }
+                                other => blurred.push(move other)
                             }
-                            other => blurred.push(move other)
+                        } else {
+                            blurred.push(move c)
                         }
                     }
                     cur = move blurred
@@ -9935,7 +9976,7 @@ priv fn push_row_cell_tasks(
         // Once any cell in the row needs the isolated path (e.g. box-shadow), stop pre-painting
         // later cells so their backgrounds don't paint behind an earlier cell's shadow.
         let can_decorate = c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
-            && (c.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+            && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u8
             && paint_r.w > 0.0 && paint_r.h > 0.0
             && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
             && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
@@ -10091,8 +10132,12 @@ priv fn run_paint_stack(
                     }
                 }
 
-                if visible && !decorated && paint_r.w > 0.0 && paint_r.h > 0.0 {
-                    if !style_pool.styles[sid].box_shadows.is_empty() {
+                let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u8
+                let own_decorations = visible && !decorated && !runs_only
+                let own_background = own_decorations
+                    || (visible && !decorated && style_pool.styles[sid].background_clip == BackgroundClip.Text)
+                if own_background && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    if !runs_only && !style_pool.styles[sid].box_shadows.is_empty() {
                         let sh_cut = if has_extra { extras[b.extra_id.to_u64()].slice_cut_edges } else { 0u8 }
                         let sh_yoff = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_y_offset } else { 0.0 }
                         let sh_th = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_total_h } else { 0.0 }
@@ -10152,7 +10197,7 @@ priv fn run_paint_stack(
                             radii, bg_r, bg_rad, is_collapsed_table,
                         )
                     }
-                    if !style_pool.styles[sid].box_shadows.is_empty() {
+                    if !runs_only && !style_pool.styles[sid].box_shadows.is_empty() {
                         // PNT-06: Inset box-shadow clips strictly to the rounded padding-box!
                         let inset_pad_r = snap_rect_px(inset_background_rect(box_paint_raw, edges.border))
                         let inset_pad_rad = clamp_radii_to_rect(inset_radii(radii, edges.border), inset_pad_r)
@@ -10162,7 +10207,7 @@ priv fn run_paint_stack(
 
                 // TBL-01 & TBL-10: Never paint uncollapsed box borders on table rows/sections (in either
                 // separate or collapse mode) or on a collapsed <table> box itself!
-                if visible && !decorated && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                if own_decorations && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     let st = style_pool.styles[sid]
                     if has_fs_gap {
                         // Paint left, right, bottom borders normally, then split top border around <legend> gap!
@@ -10206,7 +10251,12 @@ priv fn run_paint_stack(
                         paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
                     }
                 }
-                let ov_clip_opt = compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
+                // Hoisted text already sits inside its box's clip.
+                let ov_clip_opt: Option<(Rect, CornerRadii)> = if runs_only {
+                    .None
+                } else {
+                    compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
+                }
                 let clip_overflow = ov_clip_opt.is_some()
                 if pushed_line_baseline {
                     let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
@@ -10418,13 +10468,13 @@ priv fn run_paint_stack(
                     hoisted_clip_count
                     pushed_line_baseline
                     pushed_bg_clip_text
-                    is_collapsed_cell
+                    is_collapsed_cell: is_collapsed_cell && !runs_only
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
                     border_right: style_pool.styles[sid].border_right
                     border_bottom: style_pool.styles[sid].border_bottom
                     border_left: style_pool.styles[sid].border_left
-                    outline: style_pool.styles[sid].outline
+                    outline: if runs_only { OutlineSide.none() } else { style_pool.styles[sid].outline }
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
                 if is_barrier {
