@@ -205,6 +205,8 @@ priv struct Paginator {
     last_break_was_forced: bool = false
     // Total end margin dropped at page breaks so far.
     cut_margins: f64 = 0.0
+    // Room at the page end that the last child of an open box leaves free.
+    held_bottom: f64 = 0.0
     abs_cb_page: u32
     abs_cb_y: f64
     abs_cb_orig_y: f64
@@ -1225,7 +1227,7 @@ priv fn flush_ready_pages(
 
 priv fn Paginator.remaining_h(p: Paginator) -> f64 {
     let pg = p.pages[p.cur_page.to_u64()]
-    std.f64.max(0.0, pg.fragment_h - pg.footnote_h - p.reserved_bottom - p.cursor_y)
+    std.f64.max(0.0, pg.fragment_h - pg.footnote_h - p.reserved_bottom - p.held_bottom - p.cursor_y)
 }
 
 priv fn Paginator.page_content_h(p: Paginator) -> f64 {
@@ -2239,6 +2241,18 @@ priv fn leading_margin(b: LayoutBox, edge_pool: EdgePool, depth: u32) -> f64 {
     std.f64.max(e.margin.top, leading_margin(b.children[0], edge_pool, depth + 1u32))
 }
 
+// Whether the box has a place inside where a page can break: between lines or between boxes.
+priv fn can_break_inside(b: LayoutBox, style_pool: StylePool, depth: u32) -> bool {
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if b.children.is_empty() || is_flex_row(b, style_pool) || has_definite_block_size(st)
+        || st.break_inside == BreakValue.Avoid || depth >= MAX_PAGINATE_DEPTH
+    {
+        return false
+    }
+    if all_children_are_text_lines(b) { return b.children.len() >= st.orphans.to_u64() + st.widows.to_u64() }
+    b.children.len() > 1u64 || can_break_inside(b.children[0], style_pool, depth + 1u32)
+}
+
 priv fn is_flex_row(b: LayoutBox, style_pool: StylePool) -> bool {
     let dir = style_pool.styles[b.style_id.to_u64()].flex_direction
     b.kind == BoxKind.Flex && (dir == FlexDirection.Row || dir == FlexDirection.RowReverse)
@@ -3011,6 +3025,7 @@ priv struct PlaceFrame {
     prev_abs_orig_y: f64
     trailing_margin: f64
     cut_margins_before: f64
+    held_bottom: f64
     prev_child_end_y: f64
     child_start_ys: Vec<f64>
     child_end_ys: Vec<f64>
@@ -3271,7 +3286,13 @@ priv fn step_place_frame(
                 // The end margin inside a flex item can go on after the break.
                 && (!frame.is_item || c_rect_h + frame.trailing_margin <= rem_now + FIT_SLACK)
             {
-                p.advance_page()
+                if frame.child_slots[i] is .Some(child) && can_break_inside(child, p.style_pool, 0u32) {
+                    // Without room for all of the child, the page breaks at the last place inside it.
+                    frame.held_bottom = rem_now - c_rect_h + 0.1
+                    p.held_bottom += frame.held_bottom
+                } else {
+                    p.advance_page()
+                }
             }
         }
 
@@ -3323,6 +3344,7 @@ priv fn Paginator.place_box_iterative(
                 continue
             }
 
+            p.held_bottom -= frame.held_bottom
             if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
                 p.cursor_y = frame.max_page_y
             }
@@ -3854,6 +3876,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         prev_abs_orig_y
         trailing_margin: info.trailing_margin
         cut_margins_before: p.cut_margins
+        held_bottom: 0.0
         prev_child_end_y: info.content_rect_y
         child_start_ys: move child_start_ys
         child_end_ys: move child_end_ys
