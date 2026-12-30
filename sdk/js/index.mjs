@@ -1042,10 +1042,12 @@ export class BloodPdfEngine {
     const weight = normalizeFontWeight(font.weight);
     const italic = resolveFontItalic(font);
 
-    const famSlice = this._writeBytes(familyBytes);
-    const dataSlice = this._writeBytes(dataBytes);
+    let famSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let dataSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
     try {
+      famSlice = this._writeBytes(familyBytes);
+      dataSlice = this._writeBytes(dataBytes);
       const rc = Number(
         this._e.bloodpdf_register_font(
           handle,
@@ -1192,10 +1194,12 @@ export class BloodPdfEngine {
       throw new BloodPdfError(`Image "${name}" has empty data`);
     }
     const nameBytes = textEncoder.encode(name.trim());
-    const nameSlice = this._writeBytes(nameBytes);
-    const dataSlice = this._writeBytes(dataBytes);
+    let nameSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let dataSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
     try {
+      nameSlice = this._writeBytes(nameBytes);
+      dataSlice = this._writeBytes(dataBytes);
       const rc = Number(
         this._e.bloodpdf_register_image(
           handle,
@@ -1290,12 +1294,16 @@ export class BloodPdfEngine {
     if (typeof this._e.bloodpdf_register_attachment !== 'function') {
       throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_register_attachment');
     }
-    const nameSlice = this._writeBytes(textEncoder.encode(att.name));
-    const mimeSlice = this._writeBytes(textEncoder.encode(att.mimeType));
-    const descSlice = this._writeBytes(textEncoder.encode(att.description));
-    const dataSlice = this._writeBytes(att.data);
+    let nameSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let mimeSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let descSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let dataSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
     try {
+      nameSlice = this._writeBytes(textEncoder.encode(att.name));
+      mimeSlice = this._writeBytes(textEncoder.encode(att.mimeType));
+      descSlice = this._writeBytes(textEncoder.encode(att.description));
+      dataSlice = this._writeBytes(att.data);
       const rc = Number(
         this._e.bloodpdf_register_attachment(
           handle,
@@ -1481,7 +1489,7 @@ export class BloodPdfEngine {
     let setPageTemplates = false;
     let setDocOptions = false;
     let setScale = false;
-    let renderInvoked = false;
+    let renderSucceeded = false;
     let trapped = false;
 
     try {
@@ -1564,7 +1572,6 @@ export class BloodPdfEngine {
         }
       }
 
-      renderInvoked = true;
       const rc = Number(
         this._e.bloodpdf_render(
           handle,
@@ -1585,11 +1592,16 @@ export class BloodPdfEngine {
       if (rc < 0) {
         const errMsg = this._readError(handle);
         const warnings = this._readWarnings(handle);
+        if (limitBytes !== null && this._e.memory.buffer.byteLength > limitBytes) {
+          trapped = true;
+          this._checkMemoryLimit(limitBytes);
+        }
         throw new BloodPdfError(errMsg || `bloodpdf_render failed (${rc})`, {
           code: rc,
           warnings,
         });
       }
+      renderSucceeded = true;
 
       const outLen = Number(this._e.bloodpdf_output_len(handle)) >>> 0;
       const pageCount = Number(this._e.bloodpdf_page_count(handle)) >>> 0;
@@ -1646,32 +1658,38 @@ export class BloodPdfEngine {
       throw err;
     } finally {
       if (!trapped) {
-        this._freeSlice(langSlice);
-        this._freeSlice(dateSlice);
-        this._freeSlice(footerSlice);
-        this._freeSlice(headerSlice);
-        this._freeSlice(cssSlice);
-        this._freeSlice(htmlSlice);
-        if (perCallFonts && handle !== 0n) {
-          this._e.bloodpdf_destroy(handle);
-        } else if (handle !== 0n) {
-          if (addedPerCallAttachments) {
-            this._e.bloodpdf_clear_attachments(handle);
-            for (const att of this._registeredAttachments) {
-              this._registerAttachmentOnHandle(handle, att);
+        try {
+          this._freeSlice(langSlice);
+          this._freeSlice(dateSlice);
+          this._freeSlice(footerSlice);
+          this._freeSlice(headerSlice);
+          this._freeSlice(cssSlice);
+          this._freeSlice(htmlSlice);
+          if (perCallFonts && handle !== 0n) {
+            this._e.bloodpdf_destroy(handle);
+          } else if (handle !== 0n) {
+            if (!renderSucceeded) {
+              if (setPageTemplates) {
+                this._e.bloodpdf_set_page_templates(handle, 0, 0, 0, 0);
+              }
+              if (setDocOptions && typeof this._e.bloodpdf_set_document_options === 'function') {
+                this._e.bloodpdf_set_document_options(handle, 0, 0, 0, 0);
+              }
+              if (setScale && typeof this._e.bloodpdf_set_scale === 'function') {
+                this._e.bloodpdf_set_scale(handle, 1.0);
+              }
+            }
+            if (addedPerCallAttachments) {
+              this._e.bloodpdf_clear_attachments(handle);
+              for (const att of this._registeredAttachments) {
+                this._registerAttachmentOnHandle(handle, att);
+              }
             }
           }
-          if (!renderInvoked) {
-            if (setPageTemplates) {
-              this._e.bloodpdf_set_page_templates(handle, 0, 0, 0, 0);
-            }
-            if (setDocOptions && typeof this._e.bloodpdf_set_document_options === 'function') {
-              this._e.bloodpdf_set_document_options(handle, 0, 0, 0, 0);
-            }
-            if (setScale && typeof this._e.bloodpdf_set_scale === 'function') {
-              this._e.bloodpdf_set_scale(handle, 1.0);
-            }
-          }
+        } catch (cleanupErr) {
+          // Any failure or Wasm trap during cleanup re-instantiates cleanly so no
+          // per-call templates, options, or attachments can leak to the next render.
+          this._recoverFromTrap(cleanupErr);
         }
       }
     }

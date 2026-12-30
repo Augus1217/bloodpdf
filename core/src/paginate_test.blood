@@ -2886,6 +2886,37 @@ test "pre-wrap can split a word across styled spans after print shrink reaches i
     assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
 }
 
+test "a background tile fills its rounded size and is not repeated under an opaque border" {
+    let svg = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Crect width='10' height='10' fill='%23f00'/%3E%3C/svg%3E\")"
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0}
+    .small{width:80px;height:20px;background:${svg} 0 0/6.4px 6.6px no-repeat}
+    .framed{width:40px;height:40px;border:4px solid #000;background:${svg} 0 0/40px 40px}</style>
+    <div class="small"></div><div class="framed"></div>
+    """, RenderOptions.default())
+    let tiles: Vec<Matrix2D> = []
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.Transform { matrix } { tiles.push(matrix) }
+    }
+    // Chrome paints one 6x7px tile, and one 40x40px tile inside the frame.
+    assert tiles.len() == 2u64
+    assert pt_approx(tiles[0].a * 4.8, 4.5, 0.01) && pt_approx(tiles[0].d * 4.95, 5.25, 0.01)
+    assert pt_approx(tiles[0].e, 0.0, 0.01) && pt_approx(tiles[0].f, 0.0, 0.01)
+    assert pt_approx(tiles[1].a * 30.0, 30.0, 0.01) && pt_approx(tiles[1].d * 30.0, 30.0, 0.01)
+    assert pt_approx(tiles[1].e, 3.0, 0.01) && pt_approx(tiles[1].f, 18.0, 0.01)
+
+    // A cell can win over the collapsed border of the table, and the tiles then show in its place.
+    let cell = pt_run_paginate("""
+    <style>table{border-collapse:collapse;border:8px solid #000;background:${svg} 0 0/20px 20px}
+    td{padding:0;width:40px;height:40px;border:4px dashed #000}</style><table><td></td></table>
+    """, RenderOptions.default())
+    let drawn: u32 = 0
+    for cmd in cell.pages[0].commands {
+        if cmd is DrawCommand.Transform { .. } { drawn += 1 }
+    }
+    assert drawn == 16
+}
+
 test "gh61 table row solid and gradient backgrounds clip to each cell border-radius" {
     let out = pt_run_paginate("""
     <style>@page { size: 300pt 300pt; margin: 0 } body { margin: 0 }</style>
@@ -3568,6 +3599,173 @@ test "absolute grid child follows a named anchor past cloned padding" {
     let .Some(target) = pt_page_find_text_run(out.pages[1], "Target") else { assert false; return }
     let .Some(label) = pt_page_find_text_run(out.pages[1], "Label") else { assert false; return }
     assert pt_approx(label.y - target.y, 2.0, 0.1)
+}
+
+/// Outer box of every rectangle, path or frame a page paints in one color.
+priv fn pt_painted(page: PageDisplayList, color: Color) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { rect, color: c, .. } => if c == color { out.push(rect) }
+            DrawCommand.StrokeRect { rect, color: c, width, .. } => if c == color {
+                out.push(Rect { x: rect.x - width * 0.5, y: rect.y - width * 0.5, w: rect.w + width, h: rect.h + width })
+            }
+            DrawCommand.DrawPath { path } => if path.fill_color == .Some(color) { out.push(compute_path_bbox(path.ops)) }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Top and bottom edge of everything a page paints in one color.
+priv fn pt_painted_span(page: PageDisplayList, color: Color) -> (f64, f64) {
+    let top: f64 = 999.0
+    let bottom: f64 = 0.0
+    for r in pt_painted(page, color) {
+        top = top.min(r.y)
+        bottom = bottom.max(r.y + r.h)
+    }
+    (top, bottom)
+}
+
+priv fn pt_same_rect(r: Rect, x: f64, y: f64, right: f64, bottom: f64) -> bool {
+    pt_approx(r.x, x, 0.05) && pt_approx(r.y, y, 0.05)
+        && pt_approx(r.x + r.w, right, 0.05) && pt_approx(r.y + r.h, bottom, 0.05)
+}
+
+test "a payment form keeps its fixed positions above the page end" {
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    .form{position:relative;height:300px}svg{position:absolute;left:0;bottom:0;width:400px;height:120px}
+    .payee{position:absolute;left:5cm;bottom:2cm;width:2cm;height:.5cm;display:flex;align-items:center;background:#0c0}
+    .code{position:absolute;left:-.5px;bottom:calc(5mm + 2px);transform:translateY(.4px);background:#00c;
+        font:12px/1 monospace;letter-spacing:.5px;white-space:pre}</style>
+    <div class="form"><svg viewBox="0 0 400 120"><rect x="20" y="30" width="360" height="1" fill="#c00"/></svg>
+    <div class="payee">PAYEE</div><div class="code">12  345 #</div></div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let page = out.pages[0]
+    let rule = pt_painted(page, Color.rgb(204, 0, 0))
+    let payee = pt_painted(page, Color.rgb(0, 204, 0))
+    let code = pt_painted(page, Color.rgb(0, 0, 204))
+    assert rule.len() == 1u64 && payee.len() == 1u64 && code.len() == 1u64
+    let moves: Vec<f64> = []
+    for cmd in page.commands { if cmd is DrawCommand.Transform { matrix } { moves.push(matrix.f) } }
+    assert moves.len() == 2u64
+    // Chrome paints the drawing from 180px with its rule at 210 - 211px, and the boxes at
+    // 189,206 - 265,224px and 0,267.4 - 69,279.4px, of which .4px is the translation.
+    assert pt_approx(moves[0], 135.0, 0.01) && pt_same_rect(rule[0], 15.0, 22.5, 285.0, 23.25)
+    assert pt_same_rect(payee[0], 141.75, 154.5, 198.75, 168.0)
+    assert pt_approx(moves[1], 0.3, 0.01) && pt_same_rect(code[0], 0.0, 200.25, 51.75, 209.25)
+    // Both spaces and the letter spacing after every character count.
+    let .Some(run) = pt_page_find_text_run(page, "#") else { assert false; return }
+    assert pt_approx(run.x + run.width, 51.6, 0.01)
+}
+
+test "row borders join a repeated flex header on every page" {
+    let rows = ""
+    for i in 1..9u32 { rows = "${rows}<tr><td><div class=\"row item\"><div>R${i}</div><div>${i}00</div></div></td></tr>" }
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 300px;margin:40px 20px 0}body{margin:0;font:16px/20px sans-serif}
+    table{width:100%;border-collapse:collapse}td,th{padding:0;font-weight:400}
+    .row{display:flex;padding:5px 10px;break-inside:avoid}.row>*{flex:1 1 0;min-width:0}
+    .head{background:#c00;border-radius:10px 10px 0 0}
+    .item{border:0 solid #00c;border-width:0 1px}.last{border-bottom-width:1px;border-radius:0 0 10px 10px}</style>
+    <table><thead><tr><th><div class="row head"><div>NAME</div><div>SUM</div></div></th></tr></thead>
+    <tbody>${rows}<tr><td><div class="row item last"><div>R9</div><div>900</div></div></td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Chrome fits seven 30px rows under the 30px header and starts page 2 with R8.
+    assert pt_page_contains_text(out.pages[0], "R7") && !pt_page_contains_text(out.pages[0], "R8")
+    let bottoms = [210.0f64, 98.25]
+    for i in 0..2u64 {
+        assert pt_page_count_matching_runs(out.pages[i], "NAME") == 1u32
+        let heads = pt_painted(out.pages[i], Color.rgb(204, 0, 0))
+        assert heads.len() == 1u64 && pt_same_rect(heads[0], 15.0, 30.0, 285.0, 52.5)
+        let (top, bottom) = pt_painted_span(out.pages[i], Color.rgb(0, 0, 204))
+        assert pt_approx(top, 52.5, 0.05) && pt_approx(bottom, bottoms[i], 0.05)
+    }
+}
+
+test "a cloned rounded table repeats its frame and heading band on every page" {
+    let rows = ""
+    for i in 1..10u32 { rows = "${rows}<tr><td>R${i}</td></tr>" }
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 300px;margin:40px 20px 0}body{margin:0;font:16px/20px sans-serif}
+    table{width:100%;border-spacing:0;border:1px solid #00c;border-radius:10px;
+        box-decoration-break:clone;background:linear-gradient(#c00 31px,#fff 31px)}
+    td,th{padding:5px 10px;font-weight:400;text-align:left}</style>
+    <table><thead><tr><th>NAME</th></tr></thead><tbody>${rows}</tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "R7") && pt_page_contains_text(out.pages[1], "R8")
+    // Chrome frames 40 - 300px and 40 - 132px, with the 31px band at the top of both.
+    let bottoms = [225.0f64, 99.0]
+    for i in 0..2u64 {
+        let (top, bottom) = pt_painted_span(out.pages[i], Color.rgb(0, 0, 204))
+        assert pt_approx(top, 30.0, 0.05) && pt_approx(bottom, bottoms[i], 0.05)
+        let banded = false
+        for cmd in out.pages[i].commands {
+            if cmd is DrawCommand.FillLinearGradient { rect, gradient, .. } && rect.y > 0.0 && rect.y < 40.0 {
+                let stop = gradient.stops[0]
+                assert stop.color == Color.rgb(204, 0, 0)
+                assert pt_approx(rect.y + rect.h * stop.offset + stop.offset_pt, 54.0, 0.8)
+                banded = true
+            }
+        }
+        assert banded
+    }
+}
+
+test "ruled lines continue their pattern on the next page and stop at the content box" {
+    let svg = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 30' preserveAspectRatio='none'%3E%3Crect y='29' width='400' height='1' fill='%23c00'/%3E%3C/svg%3E\")"
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 200px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    .ruled{line-height:30px;padding-bottom:40px;background:${svg} 0 0/100% 30px;background-clip:content-box}</style>
+    <div style="height:40px">TOP</div><div class="ruled">A1<br>A2<br>A3<br>A4<br>A5<br>A6<br>A7</div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "A5") && pt_page_contains_text(out.pages[1], "A6")
+    // Chrome continues the pattern where page 1 cut it: page 2 is ruled at 19px and 49px,
+    // and no tile starts below its 60px of text.
+    let first = [30.0f64, -7.5]
+    let ends = [150.0f64, 45.0]
+    for i in 0..2u64 {
+        let tops: Vec<f64> = []
+        for cmd in out.pages[i].commands { if cmd is DrawCommand.Transform { matrix } { tops.push(matrix.f) } }
+        assert !tops.is_empty()
+        for k in 0..tops.len() { assert pt_approx(tops[k], first[i] + 22.5 * k.to_f64(), 0.05) }
+        let last = tops[tops.len() - 1]
+        assert last < ends[i] && last + 22.5 >= ends[i]
+    }
+}
+
+test "side borders run to the page end and close only on the last page" {
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 200px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .head{padding:10px;background:#ddd}.body{display:flow-root;border:0 solid #00c;border-width:0 2px 2px}
+    p{margin:10px}</style>
+    <div class="head">HEAD</div><div class="body"><p>B1<br>B2<br>B3<br>B4<br>B5<br>B6<br>B7<br>B8</p></div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "B5") && pt_page_contains_text(out.pages[1], "B6")
+    // Chrome: 60 - 180px on page 1 without a bottom edge, 20 - 92px on page 2 with one.
+    let tops = [45.0f64, 15.0]
+    let bottoms = [135.0f64, 69.0]
+    for i in 0..2u64 {
+        let sides: u64 = 0u64
+        let ends: u64 = 0u64
+        for rect in pt_painted(out.pages[i], Color.rgb(0, 0, 204)) {
+            if rect.w < 2.0 {
+                sides += 1u64
+                assert pt_approx(rect.y, tops[i], 0.05) && pt_approx(rect.y + rect.h, bottoms[i], 0.05)
+            } else {
+                ends += 1u64
+                assert pt_same_rect(rect, 15.0, 67.5, 285.0, 69.0)
+            }
+        }
+        assert sides == 2u64 && ends == i
+    }
 }
 
 test "gh82 paginate @top-left font shorthand matches @top-right longhands" {

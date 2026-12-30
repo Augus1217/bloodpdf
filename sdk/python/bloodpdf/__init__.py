@@ -27,7 +27,7 @@ __all__ = [
     "resolve_page_size",
 ]
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 PAGE_SIZES: dict[str, tuple[float, float]] = {
     "A0": (2383.94, 3370.39),
@@ -412,7 +412,12 @@ class Engine:
                 f"bloodpdf.wasm must have 0 host imports, found {len(imports)}: {names}"
             )
         self._imports = imports
+        self._registered_fonts: list[tuple[str, bytes, int, int]] = []
+        self._registered_images: list[tuple[str, bytes]] = []
+        self._registered_attachments: list[tuple[bytes, bytes, bytes, int, bytes]] = []
+        self._init_wasm_instance()
 
+    def _init_wasm_instance(self) -> None:
         self._store = wasmtime.Store(self._engine)
         self._instance = wasmtime.Instance(self._store, self._module, [])
         exports = self._instance.exports(self._store)
@@ -446,7 +451,16 @@ class Engine:
         self._handle = int(self._funcs["bloodpdf_create"](self._store))
         if self._handle == 0:
             raise BloodPdfError("bloodpdf_create() failed to allocate engine handle")
-        self._registered_attachments: list[tuple[str, str, str, int, bytes]] = []
+
+    def _recover_from_trap(self) -> None:
+        """Re-instantiate the Wasm store after a trap or failed cleanup and restore persistent assets."""
+        self._init_wasm_instance()
+        for fam, ttf_bytes, w, it in self._registered_fonts:
+            self._register_font_on_handle(self._handle, fam, ttf_bytes, weight=w, italic=bool(it))
+        for img_name, img_bytes in self._registered_images:
+            self._register_image_on_handle(self._handle, img_name, img_bytes)
+        for att in self._registered_attachments:
+            self._register_attachment_on_handle(self._handle, att)
 
     @property
     def abi_version(self) -> int:
@@ -559,9 +573,10 @@ class Engine:
         w = _normalize_weight(weight)
         it = _normalize_italic(italic)
 
-        fam_ptr, fam_len = self._write_bytes(fam_bytes)
-        data_ptr, data_len = self._write_bytes(ttf_bytes)
+        fam_ptr = fam_len = data_ptr = data_len = 0
         try:
+            fam_ptr, fam_len = self._write_bytes(fam_bytes)
+            data_ptr, data_len = self._write_bytes(ttf_bytes)
             rc = int(
                 self._funcs["bloodpdf_register_font"](
                     self._store,
@@ -591,17 +606,64 @@ class Engine:
         italic: bool | str = False,
     ) -> int:
         """Persistently register a TrueType (`.ttf`) font on this engine instance."""
+        if not isinstance(family, str) or not family.strip():
+            raise ValueError("Font registration requires a non-empty family name")
+        if isinstance(data, (str, os.PathLike)):
+            ttf_bytes = Path(data).read_bytes()
+        else:
+            ttf_bytes = bytes(data)
+        if not ttf_bytes:
+            raise BloodPdfError(f'Font "{family}" has empty TTF data')
+        fam_clean = family.strip()
+        w = _normalize_weight(weight)
+        it = _normalize_italic(italic)
         with self._lock:
             self._ensure_open()
-            return self._register_font_on_handle(self._handle, family, data, weight=weight, italic=italic)
+            try:
+                rc = self._register_font_on_handle(self._handle, fam_clean, ttf_bytes, weight=w, italic=bool(it))
+                self._registered_fonts.append((fam_clean, ttf_bytes, w, it))
+                return rc
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during register_font: {exc}") from exc
 
     def clear_fonts(self) -> None:
         """Remove all persistently registered custom fonts from this engine instance."""
         with self._lock:
             self._ensure_open()
-            rc = int(self._funcs["bloodpdf_clear_fonts"](self._store, self._handle))
+            try:
+                rc = int(self._funcs["bloodpdf_clear_fonts"](self._store, self._handle))
+                if rc < 0:
+                    raise BloodPdfError(f"bloodpdf_clear_fonts failed ({rc})", code=rc)
+                self._registered_fonts.clear()
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._registered_fonts.clear()
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during clear_fonts: {exc}") from exc
+
+    def _register_image_on_handle(self, handle: int, name: str, img_bytes: bytes) -> int:
+        name_bytes = name.strip().encode("utf-8")
+        name_ptr = name_len = data_ptr = data_len = 0
+        try:
+            name_ptr, name_len = self._write_bytes(name_bytes)
+            data_ptr, data_len = self._write_bytes(img_bytes)
+            rc = int(
+                self._funcs["bloodpdf_register_image"](
+                    self._store,
+                    handle,
+                    name_ptr,
+                    name_len,
+                    data_ptr,
+                    data_len,
+                )
+            )
             if rc < 0:
-                raise BloodPdfError(f"bloodpdf_clear_fonts failed ({rc})", code=rc)
+                msg = self._read_error(handle)
+                raise BloodPdfError(msg or f"bloodpdf_register_image failed ({rc})", code=rc)
+            return rc
+        finally:
+            self._free_slice(data_ptr, data_len)
+            self._free_slice(name_ptr, name_len)
 
     def register_image(
         self,
@@ -618,37 +680,34 @@ class Engine:
         if not img_bytes:
             raise BloodPdfError(f'Image "{name}" has empty data')
 
-        name_bytes = name.strip().encode("utf-8")
+        name_clean = name.strip()
+        name_clean.encode("utf-8")
         with self._lock:
             self._ensure_open()
-            name_ptr, name_len = self._write_bytes(name_bytes)
-            data_ptr, data_len = self._write_bytes(img_bytes)
             try:
-                rc = int(
-                    self._funcs["bloodpdf_register_image"](
-                        self._store,
-                        self._handle,
-                        name_ptr,
-                        name_len,
-                        data_ptr,
-                        data_len,
-                    )
-                )
-                if rc < 0:
-                    msg = self._read_error(self._handle)
-                    raise BloodPdfError(msg or f"bloodpdf_register_image failed ({rc})", code=rc)
+                rc = self._register_image_on_handle(self._handle, name_clean, img_bytes)
+                self._registered_images = [
+                    item for item in self._registered_images if item[0] != name_clean
+                ]
+                self._registered_images.append((name_clean, img_bytes))
                 return rc
-            finally:
-                self._free_slice(data_ptr, data_len)
-                self._free_slice(name_ptr, name_len)
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during register_image: {exc}") from exc
 
     def clear_images(self) -> None:
         """Remove registered image names. Reset the engine to release the bounded image cache."""
         with self._lock:
             self._ensure_open()
-            rc = int(self._funcs["bloodpdf_clear_images"](self._store, self._handle))
-            if rc < 0:
-                raise BloodPdfError(f"bloodpdf_clear_images failed ({rc})", code=rc)
+            try:
+                rc = int(self._funcs["bloodpdf_clear_images"](self._store, self._handle))
+                if rc < 0:
+                    raise BloodPdfError(f"bloodpdf_clear_images failed ({rc})", code=rc)
+                self._registered_images.clear()
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._registered_images.clear()
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during clear_images: {exc}") from exc
 
     def _register_attachment_on_handle(
         self, handle: int, att: tuple[bytes, bytes, bytes, int, bytes]
@@ -706,27 +765,45 @@ class Engine:
         )
         with self._lock:
             self._ensure_open()
-            rc = self._register_attachment_on_handle(self._handle, att)
-            self._registered_attachments.append(att)
-            return rc
+            try:
+                rc = self._register_attachment_on_handle(self._handle, att)
+                self._registered_attachments.append(att)
+                return rc
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during register_attachment: {exc}") from exc
 
     def clear_attachments(self) -> None:
         """Clear all persistently registered embedded file attachments from this engine."""
         with self._lock:
             self._ensure_open()
-            rc = int(self._funcs["bloodpdf_clear_attachments"](self._store, self._handle))
-            if rc < 0:
-                raise BloodPdfError(f"bloodpdf_clear_attachments failed ({rc})", code=rc)
-            self._registered_attachments.clear()
+            try:
+                rc = int(self._funcs["bloodpdf_clear_attachments"](self._store, self._handle))
+                if rc < 0:
+                    raise BloodPdfError(f"bloodpdf_clear_attachments failed ({rc})", code=rc)
+                self._registered_attachments.clear()
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._registered_attachments.clear()
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during clear_attachments: {exc}") from exc
 
     def reset(self) -> None:
         """Reset this engine instance (clears registered fonts, images, attachments, output, and diagnostics)."""
         with self._lock:
             self._ensure_open()
-            rc = int(self._funcs["bloodpdf_reset"](self._store, self._handle))
-            if rc < 0:
-                raise BloodPdfError(f"bloodpdf_reset failed ({rc})", code=rc)
-            self._registered_attachments.clear()
+            try:
+                rc = int(self._funcs["bloodpdf_reset"](self._store, self._handle))
+                if rc < 0:
+                    raise BloodPdfError(f"bloodpdf_reset failed ({rc})", code=rc)
+                self._registered_fonts.clear()
+                self._registered_images.clear()
+                self._registered_attachments.clear()
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                self._registered_fonts.clear()
+                self._registered_images.clear()
+                self._registered_attachments.clear()
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during reset: {exc}") from exc
 
     def render_detailed(
         self,
@@ -790,10 +867,7 @@ class Engine:
 
         with self._lock:
             self._ensure_open()
-            handle = int(self._funcs["bloodpdf_create"](self._store)) if per_call_fonts else self._handle
-            if handle == 0:
-                raise BloodPdfError("bloodpdf_create() failed for scoped render")
-
+            handle = 0
             html_ptr = html_len = css_ptr = css_len = 0
             header_ptr = header_len = footer_ptr = footer_len = 0
             date_ptr = date_len = lang_ptr = lang_len = 0
@@ -801,8 +875,13 @@ class Engine:
             set_page_templates = False
             set_doc_options = False
             set_scale = False
-            render_invoked = False
+            render_succeeded = False
+            trapped = False
             try:
+                handle = int(self._funcs["bloodpdf_create"](self._store)) if per_call_fonts else self._handle
+                if handle == 0:
+                    raise BloodPdfError("bloodpdf_create() failed for scoped render")
+
                 if per_call_fonts and fonts is not None:
                     for f in fonts:
                         self._register_font_on_handle(
@@ -812,6 +891,8 @@ class Engine:
                             weight=f.get("weight", 400),
                             italic=f.get("style", f.get("italic", False)),
                         )
+                    for img_name, img_bytes in self._registered_images:
+                        self._register_image_on_handle(handle, img_name, img_bytes)
                     for att in self._registered_attachments:
                         self._register_attachment_on_handle(handle, att)
 
@@ -856,7 +937,6 @@ class Engine:
                         err_msg = self._read_error(handle)
                         raise BloodPdfError(err_msg or f"bloodpdf_set_scale failed ({rc})", code=rc)
 
-                render_invoked = True
                 rc = int(
                     self._funcs["bloodpdf_render"](
                         self._store,
@@ -882,6 +962,7 @@ class Engine:
                         code=rc,
                         warnings=err_warnings,
                     )
+                render_succeeded = True
 
                 out_len = int(self._funcs["bloodpdf_output_len"](self._store, handle)) & 0xFFFFFFFF
                 page_count = int(self._funcs["bloodpdf_page_count"](self._store, handle)) & 0xFFFFFFFF
@@ -891,13 +972,18 @@ class Engine:
                     out_ptr = int(self._funcs["blood_alloc"](self._store, out_len, 16)) & 0xFFFFFFFF
                     if out_ptr == 0:
                         raise BloodPdfError(f"Wasm blood_alloc({out_len}) failed for PDF output")
+                    copy_trapped = False
                     try:
                         copied = int(self._funcs["bloodpdf_copy_output"](self._store, handle, out_ptr, out_len))
                         if copied < 0:
                             raise BloodPdfError(f"bloodpdf_copy_output failed ({copied})", code=copied)
                         pdf_bytes = bytes(self._memory.read(self._store, out_ptr, out_ptr + copied))
+                    except (wasmtime.Trap, wasmtime.WasmtimeError):
+                        copy_trapped = True
+                        raise
                     finally:
-                        self._funcs["blood_free"](self._store, out_ptr, out_len)
+                        if not copy_trapped:
+                            self._funcs["blood_free"](self._store, out_ptr, out_len)
                 else:
                     pdf_bytes = b""
 
@@ -909,27 +995,37 @@ class Engine:
                     render_ms=render_ms,
                     warnings=warnings,
                 )
+            except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
+                trapped = True
+                self._recover_from_trap()
+                raise BloodPdfError(f"Wasm runtime error during render: {exc}") from exc
             finally:
-                self._free_slice(lang_ptr, lang_len)
-                self._free_slice(date_ptr, date_len)
-                self._free_slice(footer_ptr, footer_len)
-                self._free_slice(header_ptr, header_len)
-                self._free_slice(css_ptr, css_len)
-                self._free_slice(html_ptr, html_len)
-                if per_call_fonts and handle != 0:
-                    self._funcs["bloodpdf_destroy"](self._store, handle)
-                elif handle != 0:
-                    if added_per_call_atts:
-                        self._funcs["bloodpdf_clear_attachments"](self._store, handle)
-                        for att in self._registered_attachments:
-                            self._register_attachment_on_handle(handle, att)
-                    if not render_invoked:
-                        if set_page_templates:
-                            self._funcs["bloodpdf_set_page_templates"](self._store, handle, 0, 0, 0, 0)
-                        if set_doc_options:
-                            self._funcs["bloodpdf_set_document_options"](self._store, handle, 0, 0, 0, 0)
-                        if set_scale and "bloodpdf_set_scale" in self._funcs:
-                            self._funcs["bloodpdf_set_scale"](self._store, handle, 1.0)
+                if not trapped:
+                    try:
+                        self._free_slice(lang_ptr, lang_len)
+                        self._free_slice(date_ptr, date_len)
+                        self._free_slice(footer_ptr, footer_len)
+                        self._free_slice(header_ptr, header_len)
+                        self._free_slice(css_ptr, css_len)
+                        self._free_slice(html_ptr, html_len)
+                        if per_call_fonts and handle != 0:
+                            self._funcs["bloodpdf_destroy"](self._store, handle)
+                        elif handle != 0:
+                            if not render_succeeded:
+                                if set_page_templates:
+                                    self._funcs["bloodpdf_set_page_templates"](self._store, handle, 0, 0, 0, 0)
+                                if set_doc_options:
+                                    self._funcs["bloodpdf_set_document_options"](self._store, handle, 0, 0, 0, 0)
+                                if set_scale and "bloodpdf_set_scale" in self._funcs:
+                                    self._funcs["bloodpdf_set_scale"](self._store, handle, 1.0)
+                            if added_per_call_atts:
+                                self._funcs["bloodpdf_clear_attachments"](self._store, handle)
+                                for att in self._registered_attachments:
+                                    self._register_attachment_on_handle(handle, att)
+                    except Exception:
+                        # Any failure/trap during cleanup triggers a clean Wasm re-instantiation
+                        # so no per-call templates, options, or attachments can ever leak.
+                        self._recover_from_trap()
 
     def render(
         self,

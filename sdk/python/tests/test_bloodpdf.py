@@ -461,6 +461,52 @@ class BloodPdfPythonTests(unittest.TestCase):
                 engine._funcs["bloodpdf_set_document_options"] = orig_doc_opts
             self.assertEqual(engine.render(html), baseline)
 
+            # 5. Failure during finally attachment re-registration still resets templates & recovers persistent assets
+            engine.register_attachment("persist.txt", b"KEEP-PERSIST")
+            with_persist = engine.render(html)
+            orig_scale = engine._funcs["bloodpdf_set_scale"]
+            orig_reg2 = engine._register_attachment_on_handle
+            reg_calls = {"n": 0}
+
+            def fail_in_finally(handle: int, att: tuple[bytes, bytes, bytes, int, bytes]) -> int:
+                reg_calls["n"] += 1
+                if reg_calls["n"] == 2:
+                    raise bloodpdf.BloodPdfError("simulated finally re-reg failure", code=-88)
+                return orig_reg2(handle, att)
+
+            try:
+                engine._funcs["bloodpdf_set_scale"] = lambda *args: -9
+                with mock.patch.object(engine, "_register_attachment_on_handle", side_effect=fail_in_finally):
+                    with self.assertRaises(bloodpdf.BloodPdfError):
+                        engine.render(
+                            html,
+                            attachments=[bloodpdf.PdfAttachment(name="ephem.txt", data=b"TEMP")],
+                            header_template='<div style="font-size:9pt">LEAK-FINALLY-HDR</div>',
+                            lang="de-DE",
+                            scale=0.5,
+                        )
+            finally:
+                engine._funcs["bloodpdf_set_scale"] = orig_scale
+            after_fin_fail = engine.render(html)
+            self.assertEqual(after_fin_fail, with_persist)
+            self.assertIn(b"persist.txt", after_fin_fail)
+            self.assertNotIn(b"ephem.txt", after_fin_fail)
+
+            # 6. Wasm trap recovery re-instantiates store and preserves persistent attachments
+            import wasmtime
+            orig_render = engine._funcs["bloodpdf_render"]
+            try:
+                def raise_trap(*args: Any) -> int:
+                    raise wasmtime.WasmtimeError("simulated wasm trap")
+                engine._funcs["bloodpdf_render"] = raise_trap
+                with self.assertRaises(bloodpdf.BloodPdfError):
+                    engine.render(html)
+            finally:
+                if engine._funcs.get("bloodpdf_render") is raise_trap:
+                    engine._funcs["bloodpdf_render"] = orig_render
+            recovered = engine.render(html)
+            self.assertEqual(recovered, with_persist)
+
 
 if __name__ == "__main__":
     unittest.main()
