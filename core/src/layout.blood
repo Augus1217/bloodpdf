@@ -107,6 +107,31 @@ pub struct RelayoutContext {
     named_page_dims: Vec<(str, f64, f64)>
 }
 
+// A running element whose text holds counter(page) or counter(pages), with the
+// counters in scope where it stands. Its box is laid out again for each page.
+priv struct RunningPageEntry {
+    rid: u32
+    node_id: u32
+    style_id: u32
+    href: str
+    counters: Vec<CounterEntry>
+    counter_depth: u32
+    quote_depth: u32
+}
+
+pub struct RunningPageContext {
+    dom: DomTree
+    node_style: Vec<u32>
+    before_styles: Map<u32, u32>
+    after_styles: Map<u32, u32>
+    viewport_w: f64
+    viewport_h: f64
+    initial_cb: Rect
+    images: Vec<DecodedImage>
+    image_cache: Map<str, u32>
+    entries: Vec<RunningPageEntry>
+}
+
 pub struct LayoutOutput {
     pub root: LayoutBox
     pub fixed_boxes: Vec<LayoutBox>
@@ -120,6 +145,7 @@ pub struct LayoutOutput {
     pub relayout_ctx: Option<RelayoutContext> = .None
     pub footnotes: Vec<FootnoteBoxEntry> = []
     pub running_elements: Vec<RunningElementEntry> = []
+    pub running_pages: Option<RunningPageContext> = .None
 }
 
 @derive(Copy)
@@ -243,6 +269,10 @@ priv struct LayoutState {
     footnote_w_inset: f64 = 0.0
     running_elements: Vec<RunningElementEntry> = []
     in_running_layout: bool = false
+    // The page number and page count, once pagination knows them
+    running_page: Option<(u32, u32)> = .None
+    saw_page_counter: bool = false
+    running_page_entries: Vec<RunningPageEntry> = []
     target_pages: Map<str, u32> = Map.new()
     id_node_map: Map<str, u32> = Map.new()
     id_map_built: bool = false
@@ -1427,6 +1457,7 @@ priv fn collect_flattened_children(state: LayoutState, parent_id: u32) -> Vec<u3
 }
 
 priv fn counters_get(state: LayoutState, name: str) -> i32 {
+    if running_page_counter(state, name) is .Some(v) { return v }
     let n = state.counters.len()
     for ri in 0..n {
         let idx = n - 1u64 - ri
@@ -1918,9 +1949,35 @@ priv fn eval_target_token(mut state: LayoutState, tok: ContentToken, node_id: u3
     }
 }
 
+// counter(page) and counter(pages) inside a running element, laid out for a page.
+priv fn running_page_counter(state: LayoutState, name: str) -> Option<i32> {
+    let .Some((page_num, total_pages)) = state.running_page else { return .None }
+    if name == "page" {
+        .Some(page_num.to_i32())
+    } else if name == "pages" {
+        .Some(total_pages.to_i32())
+    } else {
+        .None
+    }
+}
+
+priv fn page_counter_name(tok: ContentToken) -> str {
+    match tok {
+        ContentToken.CounterPage => "page"
+        ContentToken.CounterPages => "pages"
+        ContentToken.Counter { name, .. } | ContentToken.Counters { name, .. } => {
+            if name == "page" || name == "pages" { name.clone() } else { "" }
+        }
+        _ => ""
+    }
+}
+
 priv fn eval_pseudo_content_with_state(mut state: LayoutState, ps: ComputedStyle, tokens: [ContentToken], node_id: u32) -> str {
     let out = ""
     for i in 0..tokens.len() {
+        if state.in_running_layout && !page_counter_name(tokens[i]).is_empty() {
+            state.saw_page_counter = true
+        }
         match tokens[i] {
             ContentToken.Text { value } => out.push(value)
             ContentToken.Attr { name } => {
@@ -1964,9 +2021,12 @@ priv fn eval_pseudo_content_with_state(mut state: LayoutState, ps: ComputedStyle
             | ContentToken.TargetText { .. } => {
                 out.push(eval_target_token(mut state, tokens[i].clone(), node_id))
             }
-            ContentToken.CounterPage
-            | ContentToken.CounterPages
-            | ContentToken.StringRef { .. }
+            ContentToken.CounterPage | ContentToken.CounterPages => {
+                if running_page_counter(state, page_counter_name(tokens[i])) is .Some(v) {
+                    out.push(std.text.show(v))
+                }
+            }
+            ContentToken.StringRef { .. }
             | ContentToken.Element { .. }
             | ContentToken.Leader { .. } => ()
         }
@@ -2008,9 +2068,12 @@ priv fn eval_pseudo_content_ro(state: LayoutState, ps: ComputedStyle, tokens: [C
             }
             ContentToken.NoOpenQuote => { qd = qd + 1u32 }
             ContentToken.NoCloseQuote => { if qd > 0u32 { qd = qd - 1u32 } }
-            ContentToken.CounterPage
-            | ContentToken.CounterPages
-            | ContentToken.StringRef { .. }
+            ContentToken.CounterPage | ContentToken.CounterPages => {
+                if running_page_counter(state, page_counter_name(tokens[i])) is .Some(v) {
+                    out.push(std.text.show(v))
+                }
+            }
+            ContentToken.StringRef { .. }
             | ContentToken.Element { .. }
             | ContentToken.TargetCounter { .. }
             | ContentToken.TargetCounters { .. }
@@ -5889,16 +5952,16 @@ priv fn emit_footnote_inline(
     }
 }
 
-priv fn layout_running_entry(
+// The box of a running element, laid out against the page area with its corner at 0,0.
+priv fn layout_running_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     node_id: u32,
     sid: u32,
     inherited_href: str,
-) -> u32 {
-    let orig_st = state.styled.pool.styles[sid.to_u64()].clone()
-    let rname = orig_st.running_name.clone()
-    let body_st = orig_st.clone()
+) -> LayoutBox {
+    let body_st = state.styled.pool.styles[sid.to_u64()].clone()
+    let auto_width = body_st.width.is_auto()
     body_st.running_name = ""
     if body_st.display == Display.Inline {
         body_st.display = Display.Block
@@ -5916,7 +5979,7 @@ priv fn layout_running_entry(
         shift_box_tree(mut state, mut rbox, -rbox.rect.x, -rbox.rect.y)
     }
     // Shrink auto-width running block to its natural line width so margin-box alignment works cleanly
-    if orig_st.width.is_auto() {
+    if auto_width {
         let max_lw = footnote_max_line_w(rbox, state.edges, state.extras.view_of(), 0u32)
         if max_lw > 0.0 {
             let re = state.edges.edges[rbox.edges_id.to_u64()]
@@ -5928,11 +5991,34 @@ priv fn layout_running_entry(
     }
     state.styled.node_style[idx] = sid
     state.in_running_layout = prev_in_run
+    rbox
+}
 
+priv fn layout_running_entry(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    sid: u32,
+    inherited_href: str,
+) -> u32 {
     let rid = state.running_elements.len().to_u32()
+    let entry = RunningPageEntry {
+        rid
+        node_id
+        style_id: sid
+        href: inherited_href.clone()
+        counters: state.counters.clone()
+        counter_depth: state.counter_depth
+        quote_depth: state.quote_depth
+    }
+    state.saw_page_counter = false
+    let rbox = layout_running_box(mut state, mut fonts, node_id, sid, inherited_href)
+    if state.saw_page_counter {
+        state.running_page_entries.push(move entry)
+    }
     state.running_elements.push(RunningElementEntry {
         id: rid
-        name: move rname
+        name: state.styled.pool.styles[sid.to_u64()].running_name.clone()
         box: move rbox
     })
     rid
@@ -22348,6 +22434,21 @@ priv fn layout_document_impl(
     ext_images = move state.ext_images
 
     report_unresolved_images(state.unresolved, mut state.warnings)
+    let running_pages: Option<RunningPageContext> = .None
+    if !state.running_page_entries.is_empty() {
+        running_pages = .Some(RunningPageContext {
+            dom: state.dom.clone()
+            node_style: state.styled.node_style.clone()
+            before_styles: state.styled.before_styles.clone()
+            after_styles: state.styled.after_styles.clone()
+            viewport_w
+            viewport_h
+            initial_cb: state.initial_cb
+            images: image_headers(mut state.images)
+            image_cache: state.image_cache.clone()
+            entries: move state.running_page_entries
+        })
+    }
     let lazy_ctx: Option<LazyTableContext> = .None
     let relayout_ctx: Option<RelayoutContext> = .None
     if !state.lazy_sections.is_empty() {
@@ -22396,7 +22497,76 @@ priv fn layout_document_impl(
         relayout_ctx: move relayout_ctx
         footnotes: move state.footnotes
         running_elements: move state.running_elements
+        running_pages: move running_pages
     }
+}
+
+// Copies of `images` without their pixels: layout reads only the dimensions.
+priv fn image_headers(mut images: Vec<DecodedImage>) -> Vec<DecodedImage> {
+    let out: Vec<DecodedImage> = Vec.with_capacity<DecodedImage>(images.len())
+    for i in 0..images.len() {
+        let data = std.mem.take(mut images[i].data)
+        let alpha = std.mem.take(mut images[i].alpha)
+        out.push(images[i].clone())
+        images[i].data = move data
+        images[i].alpha = move alpha
+    }
+    out
+}
+
+/// Lays running element `rid` out again for page `page_num` of `total_pages`.
+/// `None` when it holds no page counter, so its first box serves every page.
+pub fn relayout_running_element(
+    mut ctx: RunningPageContext,
+    rid: u32,
+    page_num: u32,
+    total_pages: u32,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut fonts: FontRegistry,
+) -> Option<LayoutBox> {
+    let found: Option<u64> = for i in 0..ctx.entries.len() {
+        if ctx.entries[i].rid == rid { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ei) = found else { return .None }
+    let styled = StyledTree {
+        pool: std.mem.replace(mut style_pool, StylePool.empty())
+        node_style: std.mem.take(mut ctx.node_style)
+        before_styles: std.mem.replace(mut ctx.before_styles, Map.new<u32, u32>())
+        after_styles: std.mem.replace(mut ctx.after_styles, Map.new<u32, u32>())
+    }
+    let state = new_layout_state(
+        std.mem.replace(mut ctx.dom, empty_dom_tree()), move styled, ImageCache.new(), ctx.viewport_w, ctx.viewport_h,
+    )
+    state.edges = std.mem.replace(mut edge_pool, EdgePool.empty())
+    state.runs = std.mem.replace(mut run_pool, TextRunPool.new())
+    state.extras = std.mem.take(mut extras)
+    state.images = std.mem.take(mut ctx.images)
+    state.image_cache = std.mem.replace(mut ctx.image_cache, Map.new<str, u32>())
+    state.initial_cb = ctx.initial_cb
+    state.counters = ctx.entries[ei].counters.clone()
+    state.counter_depth = ctx.entries[ei].counter_depth
+    state.quote_depth = ctx.entries[ei].quote_depth
+    state.running_page = .Some((page_num, total_pages))
+    let box = layout_running_box(
+        mut state, mut fonts, ctx.entries[ei].node_id, ctx.entries[ei].style_id, ctx.entries[ei].href,
+    )
+
+    ctx.dom = move state.dom
+    ctx.node_style = move state.styled.node_style
+    ctx.before_styles = move state.styled.before_styles
+    ctx.after_styles = move state.styled.after_styles
+    ctx.images = move state.images
+    ctx.image_cache = move state.image_cache
+    style_pool = move state.styled.pool
+    edge_pool = move state.edges
+    run_pool = move state.runs
+    extras = move state.extras
+    .Some(move box)
 }
 
 pub fn relayout_box_at_width(
