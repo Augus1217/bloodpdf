@@ -3289,6 +3289,8 @@ priv fn font_find_best_ttf_slice(
             if score < best_score {
                 best_score = score
                 best_id = .Some(entry.id)
+                // Nothing later can beat an exact match, and the first one wins.
+                if score == 0u32 { break }
             }
         }
     }
@@ -3638,6 +3640,23 @@ pub fn FontRegistry.measure_pair_adjust(
     if font_id >= 14 {
         let idx = (font_id - 14).to_u64()
         if idx < reg.ttfs.len() {
+            let entry = reg.ttfs[idx]
+            let ascii = left_cp >= 32u32 && left_cp < 127u32 && right_cp >= 32u32 && right_cp < 127u32
+            let may_liga = ascii && allow_liga && (ttf_ascii_has_liga(entry.ttf, left_cp.to_u8())
+                || (entry.ttf.has_space_in_gsub && (left_cp == 32u32 || right_cp == 32u32)))
+            if ascii && !may_liga {
+                if !entry.ttf.has_kern { return 0.0 }
+                if !entry.ascii_kern.is_empty() {
+                    let kv = entry.ascii_kern[(left_cp - 32u32).to_u64() * 95u64 + (right_cp - 32u32).to_u64()]
+                    if kv == 0i16 { return 0.0 }
+                    if kv != -32768i16 { return (kv.to_f64() * 1000.0 / entry.ttf.units_per_em.to_f64() / 1000.0) * font_blink_effective_size(font_size) }
+                }
+                let k = font_pair_kern_1000_ro(
+                    entry, (left_cp << 8u32) | right_cp,
+                    (entry.ttf.ascii_gid[left_cp.to_u64()].to_u32() << 16u32) | entry.ttf.ascii_gid[right_cp.to_u64()].to_u32(),
+                )
+                return (k / 1000.0) * font_blink_effective_size(font_size)
+            }
             let eff_sz = font_blink_effective_size(font_size)
             let lg = ttf_cmap_lookup(reg.ttfs[idx].ttf, left_cp)
             let rg = ttf_cmap_lookup(reg.ttfs[idx].ttf, right_cp)
@@ -5398,7 +5417,13 @@ priv fn font_kern_slot(left: u16, right: u16) -> u64 {
     (left.to_u64() * 97 + right.to_u64()) & 255u64
 }
 
-priv fn font_pair_kern_1000_ro(entry: RegisteredTtf, prev_ascii: u8, cur_ascii: u8, prev_gid: u16, cur_gid: u16) -> f64 {
+// Characters and glyph ids come in pairs, left one in the high half: Wasm runtimes
+// pass a fifth argument on the stack, which costs more than the table lookup.
+priv fn font_pair_kern_1000_ro(entry: RegisteredTtf, ascii_pair: u32, gid_pair: u32) -> f64 {
+    let prev_ascii = (ascii_pair >> 8u32).to_u8()
+    let cur_ascii = (ascii_pair & 0xFFu32).to_u8()
+    let prev_gid = (gid_pair >> 16u32).to_u16()
+    let cur_gid = (gid_pair & 0xFFFFu32).to_u16()
     if prev_ascii != 0u8 && cur_ascii != 0u8 && !entry.ascii_kern.is_empty() {
         let kv = entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + (cur_ascii - 32u8).to_u64()]
         if kv != -32768i16 {
@@ -5515,7 +5540,9 @@ pub fn FontRegistry.measure_text(
                 }
             }
             if has_prev && has_kern {
-                let k1000 = font_pair_kern_1000_ro(entry, prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
+                let k1000 = font_pair_kern_1000_ro(
+                    entry, (prev_ascii.to_u32() << 8u32) | cur_ascii.to_u32(), (prev_orig_gid.to_u32() << 16u32) | cur_gid.to_u32(),
+                )
                 if k1000 != 0.0 {
                     total += (k1000 / 1000.0) * eff_sz
                 }
