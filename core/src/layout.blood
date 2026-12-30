@@ -434,6 +434,9 @@ pub fn shift_box_tree_pools_depth(
             for rx in mut extras[eidx].column_rule_xs {
                 rx = rx + dx
             }
+            for sp in mut extras[eidx].column_rule_spans {
+                sp = (sp.0 + dx, sp.1 + dy, sp.2 + dy)
+            }
         }
     }
     let rs = b.run_start.to_u64()
@@ -8242,28 +8245,186 @@ priv fn layout_block_float_child(
     children_boxes.push(move fl_box)
 }
 
-priv fn layout_block_apply_multicol(
+priv fn mc_can_split_block(b: LayoutBox, styles: [ComputedStyle]) -> bool {
+    if b.kind != BoxKind.Block || b.children.len() < 2u64 {
+        return false
+    }
+    let st = styles[b.style_id.to_u64()]
+    if st.column_span_all || st.break_inside == BreakValue.Avoid
+        || !st.transforms.is_empty() || st.overflow != Overflow.Visible
+    {
+        return false
+    }
+    true
+}
+
+priv fn mc_all_text_lines(b: LayoutBox) -> bool {
+    if b.children.is_empty() { return false }
+    for i in 0..b.children.len() {
+        if b.children[i].kind != BoxKind.TextLine { return false }
+    }
+    true
+}
+
+priv fn mc_clone_slice_shell(
     mut state: LayoutState,
-    mut children_boxes: Vec<LayoutBox>,
+    src: LayoutBox,
+    rect: Rect,
+    content_rect: Rect,
+    keep_top: bool,
+    keep_bottom: bool,
+    move kids: Vec<LayoutBox>,
+) -> LayoutBox {
+    let st = state.styled.pool.get(src.style_id)
+    let cur_e = state.edges.edges[src.edges_id.to_u64()]
+    let margin = cur_e.margin
+    let padding = cur_e.padding
+    let border = cur_e.border
+    if !st.clone_decoration {
+        if !keep_top {
+            st.border_top = BorderSide.none()
+            st.border_radius.tl = 0.0
+            st.border_radius.tr = 0.0
+            border.top = 0.0
+            padding.top = 0.0
+            margin.top = 0.0
+        }
+        if !keep_bottom {
+            st.border_bottom = BorderSide.none()
+            st.border_radius.bl = 0.0
+            st.border_radius.br = 0.0
+            border.bottom = 0.0
+            padding.bottom = 0.0
+            margin.bottom = 0.0
+        }
+    } else {
+        if !keep_top { margin.top = 0.0 }
+        if !keep_bottom { margin.bottom = 0.0 }
+    }
+    let new_sid = state.styled.pool.intern(move st)
+    let new_eid = state.edges.intern(BoxEdges { margin, padding, border })
+    let out = make_layout_box(src.kind, rect, new_sid, new_eid, 0u32, 0u16, move kids)
+    out.tag_id = src.tag_id
+    box_set_content_rect(mut out, content_rect, state.edges, mut state.extras)
+    out
+}
+
+// PAG-08: Split a splittable block (e.g. <p> with TextLine children) at `avail_h` across columns.
+priv fn mc_split_block_at(
+    mut state: LayoutState,
+    move item: LayoutBox,
+    avail_h: f64,
+    must_progress: bool,
+) -> (Option<LayoutBox>, Option<LayoutBox>) {
+    let n = item.children.len()
+    let st = state.styled.pool.styles[item.style_id.to_u64()]
+    let e = state.edges.edges[item.edges_id.to_u64()]
+    let top_inset = e.border.top + e.padding.top
+    let bot_inset = e.border.bottom + e.padding.bottom
+    let cr = box_content_rect(item, state.edges, state.extras.view_of())
+    let is_text = mc_all_text_lines(item)
+    let orphans = if is_text { std.num.max(1u64, st.orphans.to_u64()) } else { 1u64 }
+    let widows = if is_text { std.num.max(1u64, st.widows.to_u64()) } else { 1u64 }
+
+    let fit: u64 = 0u64
+    let used = top_inset
+    let prev_y = cr.y
+    while fit < n {
+        let ch = item.children[fit]
+        let g = std.f64.max(0.0, ch.rect.y - prev_y)
+        let extra_b = if fit + 1u64 == n { bot_inset } else { 0.0 }
+        if used + g + ch.rect.h + extra_b <= avail_h + 0.5 {
+            used = used + g + ch.rect.h
+            prev_y = ch.rect.y + ch.rect.h
+            fit += 1u64
+        } else {
+            break
+        }
+    }
+    if fit < orphans && fit < n && !must_progress {
+        return (.None, .Some(move item))
+    }
+    if fit == 0u64 {
+        if !must_progress {
+            return (.None, .Some(move item))
+        }
+        fit = 1u64
+    }
+    if fit >= n {
+        return (.Some(move item), .None)
+    }
+    let rem_after = n - fit
+    if rem_after > 0u64 && rem_after < widows {
+        let needed = widows - rem_after
+        if fit > needed && (fit - needed) >= orphans {
+            fit = fit - needed
+        }
+    }
+    let all_kids = std.mem.take(mut item.children)
+    let head_kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(fit)
+    let tail_kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(n - fit)
+    let ki: u64 = 0u64
+    for ch in move all_kids {
+        if ki < fit { head_kids.push(move ch) } else { tail_kids.push(move ch) }
+        ki += 1u64
+    }
+    let head_last = head_kids[head_kids.len() - 1u64]
+    let head_content_h = std.f64.max(0.0, (head_last.rect.y + head_last.rect.h) - cr.y)
+    let head_h = top_inset + head_content_h
+    let head_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: head_h }
+    let head_cr = Rect { x: cr.x, y: cr.y, w: cr.w, h: head_content_h }
+    let head_box = mc_clone_slice_shell(mut state, item, head_rect, head_cr, true, false, move head_kids)
+
+    let tail_first_y = tail_kids[0].rect.y
+    let tail_last = tail_kids[tail_kids.len() - 1u64]
+    let tail_content_h = std.f64.max(0.0, (tail_last.rect.y + tail_last.rect.h) - tail_first_y)
+    let tail_h = tail_content_h + bot_inset
+    let tail_dy = item.rect.y - tail_first_y
+    for tk in mut tail_kids {
+        shift_box_tree(mut state, mut tk, 0.0, tail_dy)
+    }
+    let tail_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: tail_h }
+    let tail_cr = Rect { x: cr.x, y: item.rect.y, w: cr.w, h: tail_content_h }
+    let tail_box = mc_clone_slice_shell(mut state, item, tail_rect, tail_cr, false, true, move tail_kids)
+    (.Some(move head_box), .Some(move tail_box))
+}
+
+priv fn layout_multicol_segment(
+    mut state: LayoutState,
+    move seg_items: Vec<LayoutBox>,
     sid: u32,
     pad: EdgeValues,
     border: EdgeValues,
     avail_h: f64,
     content_x: f64,
-    content_y: f64,
+    seg_top_y: f64,
     mc_cols: u64,
     mc_col_w: f64,
     mc_gap: f64,
-    mut cursor_y: f64,
-    mut col_rule_xs: Vec<f64>,
-) -> () {
+    is_first_segment: bool,
+    has_spanners: bool,
+    mut out_boxes: Vec<LayoutBox>,
+    mut col_rule_spans: Vec<(f64, f64, f64)>,
+) -> f64 {
+    if seg_items.is_empty() { return 0.0 }
     let flow_h = 0.0
-    let max_item_h = 0.0
+    let min_unit_h = 0.0
     let prev_mb_flow = 0.0
-    for i in 0..children_boxes.len() {
-        let ih = children_boxes[i].rect.h
-        let im = box_margin(children_boxes[i], state.edges)
-        max_item_h = std.f64.max(max_item_h, ih)
+    let styles_view = state.styled.pool.styles.view_of()
+    for i in 0..seg_items.len() {
+        let item = seg_items[i]
+        let ih = item.rect.h
+        let im = box_margin(item, state.edges)
+        if mc_can_split_block(item, styles_view) {
+            let e = state.edges.edges[item.edges_id.to_u64()]
+            let first_h = e.border.top + e.padding.top + item.children[0].rect.h
+            min_unit_h = std.f64.max(min_unit_h, first_h)
+            for ci in 0..item.children.len() {
+                min_unit_h = std.f64.max(min_unit_h, item.children[ci].rect.h)
+            }
+        } else {
+            min_unit_h = std.f64.max(min_unit_h, ih)
+        }
         if i == 0u64 {
             flow_h = flow_h + std.f64.max(0.0, im.top) + ih
         } else {
@@ -8271,18 +8432,27 @@ priv fn layout_block_apply_multicol(
         }
         prev_mb_flow = im.bottom
     }
-    let raw_h = if flow_h > 0.0 { flow_h } else { std.f64.max(0.0, cursor_y - content_y) }
+    let raw_h = flow_h
     let s = state.styled.pool.styles[sid.to_u64()]
-    let has_explicit_h = s.height.resolve_opt(avail_h).is_some()
-    let target_h = if s.height.resolve_opt(avail_h) is .Some(hh) {
-        to_content_h(s, hh, pad, border)
+    let explicit_h_opt: Option<f64> = if !has_spanners {
+        if s.height.resolve_opt(avail_h) is .Some(hh) { .Some(to_content_h(s, hh, pad, border)) } else { .None }
     } else {
-        mc_balanced_height(children_boxes.view_of(), state.edges, mc_cols, std.f64.max(max_item_h, raw_h / mc_cols.to_f64() + 0.5))
+        .None
     }
-    let all_lines = !children_boxes.is_empty()
+    // PAG-14: Honor default column-fill: balance even on explicit-height multicol containers;
+    // only fill sequentially to explicit height when column-fill: auto is specified.
+    let target_h = if s.column_fill_auto && explicit_h_opt is .Some(eh) {
+        eh
+    } else {
+        let start_h = std.f64.max(min_unit_h, raw_h / mc_cols.to_f64() + 0.01)
+        let bal_h = mc_balanced_height(seg_items.view_of(), styles_view, state.edges, state.extras.view_of(), mc_cols, start_h)
+        if explicit_h_opt is .Some(eh) { std.f64.min(bal_h, eh) } else { bal_h }
+    }
+
+    let all_lines = !seg_items.is_empty()
     if all_lines {
-        for i in 0..children_boxes.len() {
-            if children_boxes[i].kind != BoxKind.TextLine {
+        for i in 0..seg_items.len() {
+            if seg_items[i].kind != BoxKind.TextLine {
                 all_lines = false
                 break
             }
@@ -8290,16 +8460,19 @@ priv fn layout_block_apply_multicol(
     }
     let orphans = std.num.max(1u64, s.orphans.to_u64())
     let widows = std.num.max(1u64, s.widows.to_u64())
+    let use_ow_counts = all_lines && explicit_h_opt.is_some()
+        && ((s.column_fill_auto && (orphans > 1u64 || widows > 1u64)) || orphans > 2u64 || widows > 2u64)
     let col_counts: Vec<u64> = []
-    if all_lines && has_explicit_h && (orphans > 1u64 || widows > 1u64) {
-        let total = children_boxes.len()
+    if use_ow_counts {
+        if explicit_h_opt is .Some(eh) { target_h = eh }
+        let total = seg_items.len()
         let idx: u64 = 0
         let c_i: u64 = 0
         while idx < total {
             let fit: u64 = 0
             let used = 0.0
             while idx + fit < total {
-                let lh = children_boxes[idx + fit].rect.h
+                let lh = seg_items[idx + fit].rect.h
                 if fit == 0u64 || used + lh <= target_h + 0.5 || c_i + 1u64 >= mc_cols {
                     used = used + lh
                     fit = fit + 1u64
@@ -8319,35 +8492,113 @@ priv fn layout_block_apply_multicol(
             if c_i + 1u64 < mc_cols { c_i = c_i + 1u64 }
         }
     }
+
     let col_idx: u64 = 0
-    let col_y = content_y
+    let col_y = seg_top_y
     let col_has_item = false
     let col_prev_mb = 0.0
+    let col_prev_ba = BreakValue.Auto
     let in_col: u64 = 0
     let max_col_h = 0.0
-    let reordered_cols: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(children_boxes.len())
-    let old_kids = std.mem.take(mut children_boxes)
-    for item in move old_kids {
+    let max_used_col: u64 = 0u64
+    let queue: Vec<LayoutBox> = move seg_items
+    let qi: u64 = 0u64
+    let pending_tail: Option<LayoutBox> = .None
+    let guard: u32 = 0u32
+    while (pending_tail.is_some() || qi < queue.len()) && guard < 4096u32 {
+        guard += 1u32
+        let item = if std.mem.take(mut pending_tail) is .Some(tb) {
+            move tb
+        } else {
+            let b = std.mem.replace(mut queue[qi], empty_box_sid(BoxKind.Block, 0u32))
+            qi += 1u64
+            move b
+        }
+        let item_st = state.styled.pool.styles[item.style_id.to_u64()]
+        let item_bb = item_st.break_before
+        let item_ba = item_st.break_after
         let ih = item.rect.h
         let im = box_margin(item, state.edges)
         let gap_y = if col_has_item {
             collapse_margins(col_prev_mb, im.top)
-        } else if col_idx == 0u64 {
+        } else if col_idx == 0u64 && is_first_segment {
             std.f64.max(0.0, im.top)
         } else {
             0.0
         }
+        // PAG-15: Honor break-before: column / break-after: column
+        let forced_col_break = col_has_item
+            && col_idx + 1u64 < mc_cols
+            && (item_bb == BreakValue.Column || col_prev_ba == BreakValue.Column)
+        if forced_col_break {
+            max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
+            col_idx += 1u64
+            col_y = seg_top_y
+            col_has_item = false
+            col_prev_mb = 0.0
+            col_prev_ba = BreakValue.Auto
+            in_col = 0u64
+            gap_y = 0.0
+        }
+
+        let col_rem = target_h - (col_y - seg_top_y) - gap_y
+        // PAG-08: Split splittable block children (like <p>) across column boundaries!
+        let can_split = col_idx + 1u64 < mc_cols
+            && ih > col_rem + 0.5
+            && mc_can_split_block(item, state.styled.pool.styles.view_of())
+        if can_split {
+            let (head_opt, tail_opt) = mc_split_block_at(mut state, move item, col_rem, !col_has_item)
+            if head_opt is .Some(head) {
+                col_y = col_y + gap_y
+                let target_x = content_x + col_idx.to_f64() * (mc_col_w + mc_gap) + im.left
+                shift_box_tree(mut state, mut head, target_x - head.rect.x, col_y - head.rect.y)
+                col_y = col_y + head.rect.h
+                max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
+                max_used_col = std.num.max(max_used_col, col_idx)
+                out_boxes.push(move head)
+                if tail_opt is .Some(tail) {
+                    col_idx += 1u64
+                    col_y = seg_top_y
+                    col_has_item = false
+                    col_prev_mb = 0.0
+                    col_prev_ba = BreakValue.Auto
+                    in_col = 0u64
+                    pending_tail = .Some(move tail)
+                } else {
+                    col_has_item = true
+                    col_prev_mb = im.bottom
+                    col_prev_ba = item_ba
+                    in_col += 1u64
+                }
+                continue
+            } else if tail_opt is .Some(whole_back) {
+                // Couldn't fit orphans on current column; advance to next column and retry
+                max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
+                col_idx += 1u64
+                col_y = seg_top_y
+                col_has_item = false
+                col_prev_mb = 0.0
+                col_prev_ba = BreakValue.Auto
+                in_col = 0u64
+                pending_tail = .Some(move whole_back)
+                continue
+            } else {
+                continue
+            }
+        }
+
         let break_col = if !col_counts.is_empty() {
             col_idx < col_counts.len() && in_col >= col_counts[col_idx]
         } else {
-            col_idx + 1u64 < mc_cols && col_has_item && (col_y - content_y) + gap_y + ih > target_h + 0.5
+            col_idx + 1u64 < mc_cols && col_has_item && (col_y - seg_top_y) + gap_y + ih > target_h + 0.5
         }
         if break_col {
-            max_col_h = std.f64.max(max_col_h, col_y - content_y)
-            col_idx = col_idx + 1u64
-            col_y = content_y
+            max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
+            col_idx += 1u64
+            col_y = seg_top_y
             col_has_item = false
             col_prev_mb = 0.0
+            col_prev_ba = BreakValue.Auto
             in_col = 0u64
             gap_y = 0.0
         }
@@ -8355,42 +8606,165 @@ priv fn layout_block_apply_multicol(
         let target_x = content_x + col_idx.to_f64() * (mc_col_w + mc_gap) + im.left
         shift_box_tree(mut state, mut item, target_x - item.rect.x, col_y - item.rect.y)
         col_y = col_y + ih
-        max_col_h = std.f64.max(max_col_h, col_y - content_y)
+        max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
+        max_used_col = std.num.max(max_used_col, col_idx)
         col_has_item = true
         col_prev_mb = im.bottom
-        in_col = in_col + 1u64
-        reordered_cols.push(move item)
+        col_prev_ba = item_ba
+        in_col += 1u64
+        out_boxes.push(move item)
     }
     if col_has_item && col_prev_mb > 0.0 {
-        max_col_h = std.f64.max(max_col_h, (col_y - content_y) + col_prev_mb)
+        max_col_h = std.f64.max(max_col_h, (col_y - seg_top_y) + col_prev_mb)
     }
-    children_boxes = move reordered_cols
-    cursor_y = content_y + max_col_h
-    for c in 0..(mc_cols - 1u64) {
-        let rx = content_x + c.to_f64() * (mc_col_w + mc_gap) + mc_col_w + mc_gap * 0.5
-        col_rule_xs.push(rx)
+    // PAG-19: Only emit column rules between NON-EMPTY adjacent columns (0..max_used_col)!
+    if max_used_col > 0u64 && max_col_h > 0.0 {
+        for c in 0..max_used_col {
+            let rx = content_x + c.to_f64() * (mc_col_w + mc_gap) + mc_col_w + mc_gap * 0.5
+            col_rule_spans.push((rx, seg_top_y, seg_top_y + max_col_h))
+        }
     }
+    max_col_h
 }
 
-// Column balancing for boxes that cannot split: the smallest column height at
-// which the greedy fill (the same rule as the placement loop) needs no more
-// than mc_cols columns. Start from the even share and raise it by the least
-// overflow each round, so no column takes everything that is left over.
-priv fn mc_greedy_fill(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, target_h: f64) -> (u64, f64) {
+priv fn layout_block_apply_multicol(
+    mut state: LayoutState,
+    mut children_boxes: Vec<LayoutBox>,
+    sid: u32,
+    pad: EdgeValues,
+    border: EdgeValues,
+    avail_h: f64,
+    content_x: f64,
+    content_y: f64,
+    mc_cols: u64,
+    mc_col_w: f64,
+    mc_gap: f64,
+    mut cursor_y: f64,
+    mut col_rule_spans: Vec<(f64, f64, f64)>,
+) -> () {
+    let has_spanners = for i in 0..children_boxes.len() {
+        if state.styled.pool.styles[children_boxes[i].style_id.to_u64()].column_span_all {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_spanners {
+        let old_kids = std.mem.take(mut children_boxes)
+        let out_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(old_kids.len())
+        let seg_h = layout_multicol_segment(
+            mut state, move old_kids, sid, pad, border, avail_h, content_x, content_y,
+            mc_cols, mc_col_w, mc_gap, true, false, mut out_boxes, mut col_rule_spans,
+        )
+        children_boxes = move out_boxes
+        cursor_y = content_y + seg_h
+        return
+    }
+    // PAG-13: Partition children around `column-span: all` elements.
+    let old_kids = std.mem.take(mut children_boxes)
+    let out_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(old_kids.len())
+    let cur_seg: Vec<LayoutBox> = []
+    let seg_y: f64 = content_y
+    let prev_mb: f64 = 0.0
+    let is_first = true
+    for item in move old_kids {
+        let is_span = state.styled.pool.styles[item.style_id.to_u64()].column_span_all
+        if is_span {
+            if !cur_seg.is_empty() {
+                let seg_h = layout_multicol_segment(
+                    mut state, std.mem.take(mut cur_seg), sid, pad, border, avail_h, content_x, seg_y,
+                    mc_cols, mc_col_w, mc_gap, is_first, true, mut out_boxes, mut col_rule_spans,
+                )
+                seg_y = seg_y + seg_h
+                prev_mb = 0.0
+                is_first = false
+            }
+            let im = box_margin(item, state.edges)
+            let gap = if is_first { std.f64.max(0.0, im.top) } else { collapse_margins(prev_mb, im.top) }
+            seg_y = seg_y + gap
+            let sx = content_x + im.left
+            shift_box_tree(mut state, mut item, sx - item.rect.x, seg_y - item.rect.y)
+            seg_y = seg_y + item.rect.h
+            prev_mb = im.bottom
+            is_first = false
+            out_boxes.push(move item)
+        } else {
+            cur_seg.push(move item)
+        }
+    }
+    if !cur_seg.is_empty() {
+        let seg_h = layout_multicol_segment(
+            mut state, move cur_seg, sid, pad, border, avail_h, content_x, seg_y,
+            mc_cols, mc_col_w, mc_gap, is_first, true, mut out_boxes, mut col_rule_spans,
+        )
+        seg_y = seg_y + seg_h
+    } else if prev_mb > 0.0 {
+        seg_y = seg_y + prev_mb
+    }
+    children_boxes = move out_boxes
+    cursor_y = seg_y
+}
+
+// Column balancing supporting splittable blocks (PAG-08) and forced column breaks (PAG-15).
+priv fn mc_greedy_fill(
+    boxes: [LayoutBox],
+    styles: [ComputedStyle],
+    edges: EdgePool,
+    extras: [LayoutExtra],
+    mc_cols: u64,
+    target_h: f64,
+) -> (u64, f64) {
     let cols: u64 = 1u64
-    let col_h = 0.0
+    let col_h: f64 = 0.0
     let has_item = false
-    let prev_mb = 0.0
+    let prev_mb: f64 = 0.0
+    let prev_ba = BreakValue.Auto
     let min_over: f64 = -1.0
     for i in 0..boxes.len() {
-        let ih = boxes[i].rect.h
-        let im = box_margin(boxes[i], edges)
+        let b = boxes[i]
+        let st = styles[b.style_id.to_u64()]
+        let ih = b.rect.h
+        let im = box_margin(b, edges)
+        if has_item && (st.break_before == BreakValue.Column || prev_ba == BreakValue.Column) {
+            cols += 1u64
+            col_h = 0.0
+            has_item = false
+            prev_mb = 0.0
+        }
         let gap_y = if has_item {
             collapse_margins(prev_mb, im.top)
         } else if cols == 1u64 {
             std.f64.max(0.0, im.top)
         } else {
             0.0
+        }
+        if mc_can_split_block(b, styles) && col_h + gap_y + ih > target_h + 0.5 {
+            let e = edges.edges[b.edges_id.to_u64()]
+            let top_in = e.border.top + e.padding.top
+            let bot_in = e.border.bottom + e.padding.bottom
+            let cr = box_content_rect(b, edges, extras)
+            let prev_cy = cr.y
+            col_h = col_h + gap_y + top_in
+            let k_n = b.children.len()
+            for ci in 0..k_n {
+                let ch = b.children[ci]
+                let g = std.f64.max(0.0, ch.rect.y - prev_cy)
+                let extra_b = if ci + 1u64 == k_n { bot_in } else { 0.0 }
+                let step = g + ch.rect.h + extra_b
+                if (has_item || ci > 0u64) && col_h + step > target_h + 0.5 {
+                    let over = col_h + step - target_h
+                    if min_over < 0.0 || over < min_over { min_over = over }
+                    cols += 1u64
+                    col_h = ch.rect.h + extra_b
+                } else {
+                    col_h = col_h + step
+                }
+                prev_cy = ch.rect.y + ch.rect.h
+                has_item = true
+            }
+            prev_mb = im.bottom
+            prev_ba = st.break_after
+            continue
         }
         if has_item && col_h + gap_y + ih > target_h + 0.5 {
             let over = col_h + gap_y + ih - target_h
@@ -8404,14 +8778,27 @@ priv fn mc_greedy_fill(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, target
         }
         has_item = true
         prev_mb = im.bottom
+        prev_ba = st.break_after
     }
     (cols, min_over)
 }
 
-priv fn mc_balanced_height(boxes: [LayoutBox], edges: EdgePool, mc_cols: u64, start_h: f64) -> f64 {
+priv fn mc_balanced_height(
+    boxes: [LayoutBox],
+    styles: [ComputedStyle],
+    edges: EdgePool,
+    extras: [LayoutExtra],
+    mc_cols: u64,
+    start_h: f64,
+) -> f64 {
     let h = start_h
-    for _iter in 0..(boxes.len() + 1u64) {
-        let (cols, min_over) = mc_greedy_fill(boxes, edges, mc_cols, h)
+    let total_units: u64 = 1u64
+    for i in 0..boxes.len() {
+        total_units += std.num.max(1u64, boxes[i].children.len())
+    }
+    let max_iters = std.num.min(total_units + 2u64, 512u64)
+    for _iter in 0..max_iters {
+        let (cols, min_over) = mc_greedy_fill(boxes, styles, edges, extras, mc_cols, h)
         if cols <= mc_cols || min_over <= 0.0 {
             return h
         }
@@ -9115,11 +9502,11 @@ priv fn layout_block_finalize_push(
 ) -> () {
     let sid = build_block_style_id(mut state, node_id, avail_w)
     let cursor_y = cursor_y_in
-    let col_rule_xs: Vec<f64> = []
+    let col_rule_spans: Vec<(f64, f64, f64)> = []
     if setup.mc_cols > 1u64 && !children_boxes.is_empty() {
         layout_block_apply_multicol(
             mut state, mut children_boxes, sid, setup.pad, setup.border, avail_h, setup.content_x, setup.content_y,
-            setup.mc_cols, setup.mc_col_w, setup.mc_gap, mut cursor_y, mut col_rule_xs,
+            setup.mc_cols, setup.mc_col_w, setup.mc_gap, mut cursor_y, mut col_rule_spans,
         )
     }
 
@@ -9144,9 +9531,17 @@ priv fn layout_block_finalize_push(
         mut state, mut fonts, BoxKind.Block, node_id, sid, setup.pad, setup.border, margin,
         setup.box_w, box_h, setup.is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
-    if !col_rule_xs.is_empty() {
+    if setup.mc_cols > 1u64 {
         let eidx = box_extra_ensure(mut b, mut state.extras)
-        state.extras[eidx].column_rule_xs = move col_rule_xs
+        state.extras[eidx].mc_cols = setup.mc_cols.to_u32()
+        state.extras[eidx].mc_col_w = setup.mc_col_w
+        state.extras[eidx].mc_gap = setup.mc_gap
+        let xs: Vec<f64> = Vec.with_capacity<f64>(col_rule_spans.len())
+        for sp in col_rule_spans {
+            xs.push(sp.0)
+        }
+        state.extras[eidx].column_rule_xs = move xs
+        state.extras[eidx].column_rule_spans = move col_rule_spans
     }
     out.push(move b)
 }
@@ -9931,7 +10326,9 @@ priv fn layout_split_inline_node(
         split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
 
         let prevent_top_collapse = frame.has_inflow_content || frame.setup.has_top_collapse_barrier
-        let child_w = frame.setup.flow_w
+        let is_col_spanner = frame.setup.mc_cols > 1u64
+            && state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].column_span_all
+        let child_w = if is_col_spanner { frame.setup.cw } else { frame.setup.flow_w }
         let float_extra_x = 0.0
         let float_min_y = frame.cursor_y
         let tr_fl: Vec<FloatExclusion> = []
@@ -10062,7 +10459,9 @@ priv fn layout_block_step_children(
         flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
 
         let prevent_top_collapse = frame.has_inflow_content || frame.setup.has_top_collapse_barrier
-        let child_w = frame.setup.flow_w
+        let is_col_spanner = frame.setup.mc_cols > 1u64
+            && state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].column_span_all
+        let child_w = if is_col_spanner { frame.setup.cw } else { frame.setup.flow_w }
         let float_extra_x = 0.0
         let float_min_y = frame.cursor_y
         let child_floats: Vec<FloatExclusion> = []
@@ -15446,7 +15845,7 @@ pub fn layout_lazy_table_rows_for_page(
     while ri < n_rows {
         let tr_sid = state.styled.node_style_id(lazy.sections[sec_idx].rows[ri].node_id).to_u64()
         let brk_before = state.styled.pool.styles[tr_sid].break_before
-        let need_bb = brk_before == BreakValue.Always || brk_before == BreakValue.Left || brk_before == BreakValue.Right
+        let need_bb = brk_before == BreakValue.Always || brk_before == BreakValue.Left || brk_before == BreakValue.Right || brk_before == BreakValue.Recto || brk_before == BreakValue.Verso
         if ri > start_ri && need_bb {
             break
         }
@@ -15464,7 +15863,7 @@ pub fn layout_lazy_table_rows_for_page(
             lazy.sections[sec_idx].rows[ri - 2u64].cells = []
         }
         let brk_after = state.styled.pool.styles[row_box.style_id.to_u64()].break_after
-        let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right
+        let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
         out.push(move row_box)
         acc_h = acc_h + rh + spacing_v
         ri += 1u64
