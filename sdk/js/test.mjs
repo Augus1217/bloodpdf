@@ -3266,7 +3266,7 @@ async function main() {
         { compress: false }
       );
       assertValidPdf(r52.pdf, 'gh52');
-      assert.equal(r52.pageCount, 3, 'gh52 expected 3 pages (UA border-spacing: 2px on 80-row table)');
+      assert.equal(r52.pageCount, 2, 'gh52 expected 2 pages (Chrome parity on bare 80-row table)');
       const t52 = latin1.decode(r52.pdf);
       assert.ok(t52.includes('Row 1') && t52.includes('Row 40') && t52.includes('Row 80') && t52.includes('After'), 'gh52 all 80 rows and After must render');
 
