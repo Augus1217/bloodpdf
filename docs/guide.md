@@ -33,6 +33,7 @@ bloodpdf --stdin -o <output.pdf> [OPTIONS]
 | `--header-template` | `<file.html>` | HTML printed in the top margin of every page |
 | `--footer-template` | `<file.html>` | HTML printed in the bottom margin of every page |
 | `--font` | `<[Family=]file.ttf>` | Register a TrueType (`.ttf`) or WOFF 1.0 font (repeatable). Without `Family=`, reads family/weight/style from the font's tables/filename |
+| `--image` | `<[name=]file>` | Register a local image (PNG, JPEG, GIF, BMP, or SVG) for `<img src>` / CSS `url()` (repeatable, zero LFI — HTML never reads arbitrary disk paths) |
 | `--page-size` | `A4` \| `Letter` \| `Legal` \| `A3` \| `A5` | Page size (default: `A4` or CSS `@page size`) |
 | `--scale` | `0.1`..`2.0` | Print scale factor matching Chrome `Page.printToPDF({ scale })` (default: `1.0`) |
 | `--landscape` | — | Swap page width and height for landscape orientation |
@@ -55,10 +56,12 @@ bloodpdf --stdin -o <output.pdf> [OPTIONS]
 cat report.html | bloodpdf --stdin -o - \
   --css print.css --page-size Letter --landscape --margin 15mm --json > report.pdf
 
-# Explicit font family alias
+# Explicit font family alias and local PNG/SVG images (zero ambient disk reads)
 bloodpdf invoice.html -o invoice.pdf \
   --font "Brand Sans=assets/MyFont-Regular.ttf" \
-  --font "Brand Sans=assets/MyFont-Bold.ttf"
+  --font "Brand Sans=assets/MyFont-Bold.ttf" \
+  --image logo.svg \
+  --image "hero.png=assets/hero-banner.png"
 ```
 
 ---
