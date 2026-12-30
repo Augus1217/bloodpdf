@@ -1507,11 +1507,34 @@ priv fn report_unresolved_images(missing: UnresolvedImages, mut warnings: Vec<st
     if missing.background { warn_image_once(mut warnings, "bg-image source unresolved: register image bytes or use a data URI") }
 }
 
+priv const UNSUPPORTED_IMAGE: str = " format not supported: "
+
 priv fn warn_image_once(mut warnings: Vec<str>, message: str) {
     for w in warnings {
         if w == message { return }
     }
     warnings.push(message.clone())
+}
+
+/// Report a payload that can't be painted as an image.
+pub fn warn_unsupported_image(payload: DataUriPayload, kind: str, mut warnings: Vec<str>) {
+    let format = match payload {
+        // The type comes from the document, so only known ones are repeated.
+        DataUriPayload.Raw { mime, .. } => {
+            if packed_str_has(";image/webp;image/avif;image/heic;image/heif;image/jxl;image/tiff;image/x-icon;", mime) { mime.clone() } else { "unknown" }
+        }
+        DataUriPayload.Font { .. } => "unknown"
+        _ => return
+    }
+    warn_image_once(mut warnings, "$kind$UNSUPPORTED_IMAGE$format (use PNG or JPEG)")
+}
+
+/// Add the warnings of one layout. Table batches and page templates are laid out
+/// on their own, so each can report the same unsupported image.
+pub fn merge_layout_warnings(mut out: Vec<str>, move warnings: Vec<str>) {
+    for w in move warnings {
+        if w.contains(UNSUPPORTED_IMAGE) { warn_image_once(mut out, w) } else { out.push(move w) }
+    }
 }
 
 priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
@@ -1521,11 +1544,8 @@ priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool)
         if payload.is_none() && !src.trim().is_empty() {
             if background { state.unresolved.background = true } else { state.unresolved.img = true }
         }
-        if payload is .Some(DataUriPayload.Raw { mime, .. }) {
-            let kind = if background { "bg-image" } else { "img" }
-            // The type comes from the document, so only known ones are repeated.
-            let format = if packed_str_has(";image/webp;image/avif;image/heic;image/heif;image/jxl;image/tiff;image/x-icon;", mime) { mime.clone() } else { "unknown" }
-            warn_image_once(mut state.warnings, "$kind format not supported: $format (use PNG or JPEG)")
+        if payload is .Some(data) {
+            warn_unsupported_image(data, if background { "bg-image" } else { "img" }, mut state.warnings)
         }
         payload
     } catch {
