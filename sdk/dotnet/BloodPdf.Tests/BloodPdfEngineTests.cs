@@ -92,7 +92,7 @@ public sealed class BloodPdfEngineTests
         // The build and tests run on the same platform. A packaged image
         // should load here, while a portable-only build must compile Wasm.
         var resources = typeof(BloodPdfEngine).Assembly.GetManifestResourceNames();
-        Assert.Equal(resources.Contains("BloodPdf.bloodpdf.cwasm"), engine.IsPrecompiled);
+        Assert.Equal(resources.Contains("BloodPdf.bloodpdf.cwasm.br"), engine.IsPrecompiled);
     }
 
     [Fact]
