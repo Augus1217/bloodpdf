@@ -216,6 +216,7 @@ priv fn font_test_build_custom_ttf(
     is_italic: bool,
     is_fixed: bool,
     num_hmetrics: u16,
+    with_zero: bool = false,
 ) -> Vec<u8> {
     let num_glyphs: u16 = 8
     let sg = font_test_simple_glyph()
@@ -349,6 +350,9 @@ priv fn font_test_build_custom_ttf(
         GlyphUnicodeEntry { gid: 2, codepoint: 0x0056 }, // 'V'
         GlyphUnicodeEntry { gid: 4, codepoint: 0x011F }, // 'ğ' (nested composite!)
     ]
+    if with_zero {
+        entries.push(GlyphUnicodeEntry { gid: 1, codepoint: 0x0030 }) // '0' (600 / 1000 em)
+    }
     let cmap_bytes = font_build_subset_cmap(entries.view_of())
     let name_bytes = font_build_minimal_name(family, ps_name)
 
@@ -2563,4 +2567,50 @@ test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
     let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
     let shaped = font_shape_complex_ttf(ttf, "\u{0627}\u{0627}", false)
     assert shaped.len() == 2
+}
+
+
+// `ch` is the advance of "0" in the element's font (CSS Values 4 §6.1.1; Tailwind's max-w-prose
+// is 65ch): the style session gets the registered faces' advances; without them it stays 0.5em.
+test "css ch unit uses the registered font's zero advance" {
+    let reg = FontRegistry.new()
+    let _ = try {
+        reg.register_ttf(FontInput {
+            family: "ChTest", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("ChTest", "ChTest-Regular", 1000, false, 400, false, false, 8, true)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let html = """
+        <html><head><style>
+            body { font-family: ChTest, sans-serif; font-size: 10pt }
+            .w { width: 10ch }
+            .v { --cw: 4ch; width: var(--cw) }
+            .b { font-weight: bold; width: calc(2ch + 1pt) }
+        </style></head><body><div id="w" class="w">x</div><div id="v" class="v">y</div><div id="b" class="b">z</div><p id="n" style="font-family: Helvetica; width: 10ch">z</p></body></html>
+    """
+    let dom = parse_html(html)
+    let sheet = parse_stylesheet(dom.styles[0])
+    let sess = CssStyleSession.new(sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    sess.ch_faces = reg.ch_faces()
+    sess.style_initial(dom)
+    let st = sess.into_styled_tree()
+    // "0" is 600 of 1000 units: 1ch = 6pt at 10pt
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "w")).width.value - 60.0) < 0.01
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "v")).width.value - 24.0) < 0.01
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "b")).width.value - 13.0) < 0.01
+    // Helvetica resolves to the registered sans-serif face, as FontRegistry.resolve does
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "n")).width.value - 60.0) < 0.01
+    // without registered faces (compute_styles) `ch` stays 0.5em
+    let st0 = compute_styles(dom, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert std.f64.abs(st0.style_of(font_test_find_id(dom, "w")).width.value - 50.0) < 0.01
+}
+
+priv fn font_test_find_id(tree: DomTree, id_val: str) -> u32 {
+    for i in 0..tree.nodes.len() {
+        let nid = i.to_u32()
+        if tree.nodes[i].kind == NodeKind.Element && tree.node_get_attr(nid, "id") == .Some(id_val.clone()) {
+            return nid
+        }
+    }
+    0u32
 }
