@@ -1438,6 +1438,13 @@ priv fn Paginator.project_slot_footnotes(
     }
 }
 
+// How much the footnotes in the box add to the footnote area of the current page.
+priv fn Paginator.footnote_growth(p: Paginator, slot: Option<LayoutBox>) -> f64 {
+    let pg = p.pages[p.cur_page.to_u64()]
+    let (next_h, _, _, _) = p.project_slot_footnotes(slot, pg.footnote_h, pg.footnote_inner_h, pg.footnotes.len())
+    std.f64.max(0.0, next_h - pg.footnote_h)
+}
+
 priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page_idx: u32, is_deferred: bool = false) -> () {
     if p.footnotes.is_empty() || ids.is_empty() { return }
     let pg_u = page_idx.to_u64()
@@ -2249,28 +2256,33 @@ priv fn starts_too_late(b: LayoutBox, avail: f64, style_pool: StylePool, edge_po
     let is_plain_column = is_flex && !is_row && e.border.bottom + e.padding.bottom <= 0.0
     if (is_row || is_plain_column) && !has_definite_block_size(st) {
         let end = b.rect.y
-        for ch in b.children { end = std.f64.max(end, ch.rect.y + ch.rect.h) }
+        for ch in b.children {
+            if !is_out_of_flow(ch, style_pool) { end = std.f64.max(end, ch.rect.y + ch.rect.h) }
+        }
         // The items fit, but not the end of the row or the end margin of the column.
         if end - b.rect.y <= avail + FIT_SLACK { return true }
     }
+    let first: u64 = 0u64
+    while first < b.children.len() && is_out_of_flow(b.children[first], style_pool) { first += 1u64 }
+    if first == b.children.len() { return false }
     // The page can also break in the space above a flex item, or above content that a float has pushed down.
     // In a flex column, the start padding and border count as such space.
-    let edge = if is_row { inset } else if is_flex { 0.0 } else { inset + edge_pool.edges[b.children[0].edges_id.to_u64()].margin.top }
-    if inset <= avail + FIT_SLACK && b.children[0].rect.y - b.rect.y > edge + FIT_SLACK {
+    let edge = if is_row { inset } else if is_flex { 0.0 } else { inset + edge_pool.edges[b.children[first].edges_id.to_u64()].margin.top }
+    if inset <= avail + FIT_SLACK && b.children[first].rect.y - b.rect.y > edge + FIT_SLACK {
         return false
     }
     if all_children_are_text_lines(b) {
         let last = b.children[std.num.min(b.children.len(), std.num.max(st.orphans.to_u64(), 1u64)) - 1u64]
         return last.rect.y + last.rect.h - b.rect.y > avail + FIT_SLACK
     }
-    for i in 0..b.children.len() {
-        let ch = b.children[i]
-        let cst = style_pool.styles[ch.style_id.to_u64()]
-        if cst.position == Position.Absolute || cst.position == Position.Fixed { continue }
-        if cst.float != FloatKind.None { return false }
-        return starts_too_late(ch, avail - (ch.rect.y - b.rect.y), style_pool, edge_pool, depth + 1u32)
-    }
-    false
+    let ch = b.children[first]
+    style_pool.styles[ch.style_id.to_u64()].float == FloatKind.None
+        && starts_too_late(ch, avail - (ch.rect.y - b.rect.y), style_pool, edge_pool, depth + 1u32)
+}
+
+priv fn is_out_of_flow(b: LayoutBox, style_pool: StylePool) -> bool {
+    let position = style_pool.styles[b.style_id.to_u64()].position
+    position == Position.Absolute || position == Position.Fixed
 }
 
 // Whether the box has a place inside where a page can break: between lines or between boxes.
@@ -2644,6 +2656,7 @@ priv fn Paginator.place_abs_slot(
             let saved_ay = p.abs_cb_y
             let saved_aoy = p.abs_cb_orig_y
             let saved_lf = p.last_break_was_forced
+            let saved_cut = p.cut_margins
 
             let st_rel = p.style_pool.get(box.style_id)
             st_rel.position = Position.Relative
@@ -2672,6 +2685,7 @@ priv fn Paginator.place_abs_slot(
             p.abs_cb_y = saved_ay
             p.abs_cb_orig_y = saved_aoy
             p.last_break_was_forced = saved_lf
+            p.cut_margins = saved_cut
             return
         }
         let dx = p.pages[pg_u].content_x + x_offset
@@ -3324,7 +3338,8 @@ priv fn step_place_frame(
             && next_flow_child_idx(frame.child_is_flow.view_of(), i + 1u64, frame.child_count) == frame.child_count
         {
             let has_prior_in_slice = !(p.cur_page == frame.slice_start_page && p.cursor_y <= frame.slice_start_y + frame.top_inset + 0.5)
-            let rem_now = p.remaining_h()
+            // The child's footnotes take their room from the same page.
+            let rem_now = p.remaining_h() - p.footnote_growth(frame.child_slots[i])
             if has_prior_in_slice
                 && c_rect_h <= rem_now + FIT_SLACK
                 && (c_rect_h + frame.trailing_margin + frame.bot_inset) > rem_now + FIT_SLACK
@@ -3721,7 +3736,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         }
         rem = p.remaining_h()
         page_h = p.page_content_h()
-        if box_h <= rem + FIT_SLACK {
+        if box_h + p.footnote_growth(slot) <= rem + FIT_SLACK {
             p.place_atomic_slot(mut slot, x_offset)
             if is_named_participant {
                 p.cur_page_committed = true
@@ -3980,7 +3995,7 @@ priv fn Paginator.place_text_block(
     let remaining_height = if box.rect.h > natural_lines_h + 0.5 || (total_lines == 0u64 && box.rect.h > 0.5) {
         box.rect.h
     } else { 0.0 }
-    while idx < total_lines || remaining_height > 0.5 {
+    while idx < total_lines || remaining_height > FIT_SLACK {
         let slice_top_inset = if is_first_slice || clone_decoration { top_inset } else { 0.0 }
         let rem = p.remaining_h()
         if is_first_slice && total_lines == 0u64 && slice_top_inset > rem + FIT_SLACK && !p.page_is_empty {
@@ -4075,11 +4090,12 @@ priv fn Paginator.place_text_block(
         }
 
         let slice_h = slice_top_inset + lines_h + slice_bot_inset
-        // R2-PAG-07: Non-final fragments of split text blocks extend to fragmentainer block-end.
-        if !is_last_slice && rem > slice_h {
-            slice_h = rem
+        // R2-PAG-07: Non-final fragments of split text blocks extend to fragmentainer block-end,
+        // over the space held back for the end of the containers.
+        if !is_last_slice {
+            slice_h = std.f64.max(slice_h, rem + p.pages[page_idx.to_u64()].held_h)
         }
-        if remaining_height > 0.5 {
+        if remaining_height > FIT_SLACK {
             slice_h = std.f64.max(slice_h, std.f64.min(remaining_height, rem))
             remaining_height = if is_last_slice { 0.0 } else { remaining_height - slice_h }
         }
@@ -4143,7 +4159,7 @@ priv fn Paginator.place_text_block(
 
         idx = idx + fit
         is_first_slice = false
-        if idx < total_lines || remaining_height > 0.5 {
+        if idx < total_lines || remaining_height > FIT_SLACK {
             if idx < total_lines { gaps[idx] = 0.0 }
             p.advance_page()
             flush_ready_pages(mut p, fixed_boxes, mut fonts, images, p.cur_page.to_u64())
@@ -5189,6 +5205,7 @@ priv fn place_parallel_band(
     let last = first
     let bottom = top
     let outer_parallel = p.parallel_flow
+    let saved_cut = p.cut_margins
     p.parallel_flow = true
     p.depth += 1u32
     for k in 0..order.len() {
@@ -5226,6 +5243,7 @@ priv fn place_parallel_band(
     }
     p.depth -= 1u32
     p.parallel_flow = outer_parallel
+    p.cut_margins = saved_cut
     p.cur_page = last
     p.cur_page_name = p.pages[last.to_u64()].page_name.clone()
     p.cursor_y = bottom
