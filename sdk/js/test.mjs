@@ -1086,7 +1086,7 @@ async function main() {
     assert.ok(text.includes('/Info '), 'Trailer must reference /Info dictionary');
     assert.ok(text.includes('/Title <FEFF'), 'Non-ASCII Turkish /Title must be UTF-16BE <FEFF...>');
     assert.ok(text.includes('/Author <FEFF'), 'Non-ASCII Turkish /Author must be UTF-16BE <FEFF...>');
-    assert.ok(text.includes('/Creator (bloodpdf 1.5.4)'), 'Missing /Creator metadata');
+    assert.ok(text.includes('/Creator (bloodpdf 1.6.0)'), 'Missing /Creator metadata');
   });
 
   // --------------------------------------------------------------------------
