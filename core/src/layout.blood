@@ -2389,6 +2389,53 @@ priv fn is_ascii_whitespace_only(s: str) -> bool {
     true
 }
 
+// The text of an anonymous flex or grid item, or of a ::before / ::after that is an item, is a
+// block of its own: the collapsible white space at its start and end goes away (CSS Text 3
+// §4.1.2), so it must not count in the item's size. Spaces, tabs and newlines go for normal /
+// nowrap, spaces and tabs for pre-line, nothing for the pre-* and break-spaces values.
+priv fn trim_item_edge_spaces(s: str, ws: WhiteSpace) -> str {
+    trim_item_edge_spaces_sides(s, ws, true, true)
+}
+
+priv fn trim_item_edge_spaces_sides(s: str, ws: WhiteSpace, at_start: bool, at_end: bool) -> str {
+    if ws != WhiteSpace.Normal && ws != WhiteSpace.Nowrap && ws != WhiteSpace.PreLine {
+        return s.clone()
+    }
+    let keep_nl = ws == WhiteSpace.PreLine
+    let n = s.len()
+    let a: u64 = 0
+    while at_start && a < n {
+        let b = s.byte(a)
+        if !(b == 32u8 || b == 9u8 || (!keep_nl && (b == 10u8 || b == 13u8 || b == 12u8))) {
+            break
+        }
+        a = a + 1u64
+    }
+    let e = n
+    while at_end && e > a {
+        let b = s.byte(e - 1u64)
+        if !(b == 32u8 || b == 9u8 || (!keep_nl && (b == 10u8 || b == 13u8 || b == 12u8))) {
+            break
+        }
+        e = e - 1u64
+    }
+    if a == 0u64 && e == n {
+        return s.clone()
+    }
+    let v: view str = s[a..e]
+    v.to_owned()
+}
+
+// Intrinsic widths of a text child of a flex container: an anonymous flex item.
+priv fn measure_anon_item_text_intrinsic(state: LayoutState, fonts: FontRegistry, node_id: u32) -> IntrinsicWidths {
+    let st = if state.dom.node_parent(node_id) is .Some(pid) {
+        state.styled.pool.styles[state.styled.node_style_id(pid).to_u64()]
+    } else {
+        state.styled.pool.styles[0]
+    }
+    measure_text_intrinsic(fonts, trim_item_edge_spaces(state.dom.node_text(node_id), st.white_space), st)
+}
+
 // ============================================================================
 // Fast Intrinsic Min/Max Content Width Measurement (Zero Box Allocations!)
 // ============================================================================
@@ -2702,7 +2749,8 @@ priv fn measure_flex_pseudo(state: LayoutState, fonts: FontRegistry, node_id: u3
     if !ps.has_content || ps.display == Display.None || ps.position == Position.Absolute || ps.position == Position.Fixed {
         return .None
     }
-    .Some(measure_generated_item(fonts, ps, eval_pseudo_content_ro(state, ps, ps.content.view_of(), node_id)))
+    let txt = eval_pseudo_content_ro(state, ps, ps.content.view_of(), node_id)
+    .Some(measure_generated_item(fonts, ps, trim_item_edge_spaces(txt, ps.white_space)))
 }
 
 priv fn measure_generated_item(fonts: FontRegistry, ps: ComputedStyle, txt: str) -> IntrinsicWidths {
@@ -2951,7 +2999,7 @@ priv fn measure_node_intrinsic_impl(
                     cid = state.dom.next_sibling(cid)
                     continue
                 }
-                let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
+                let iw = measure_anon_item_text_intrinsic(state, fonts, cid)
                 sum_min = sum_min + iw.min_w
                 sum_max = sum_max + iw.max_w
                 max_child_min = std.f64.max(max_child_min, iw.min_w)
@@ -3140,7 +3188,7 @@ priv fn measure_node_intrinsic_impl(
                     cid = state.dom.next_sibling(cid)
                     continue
                 }
-                let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
+                let iw = measure_anon_item_text_intrinsic(state, fonts, cid)
                 max_min = std.f64.max(max_min, iw.min_w)
                 max_max = std.f64.max(max_max, iw.max_w)
                 cid = state.dom.next_sibling(cid)
@@ -14020,6 +14068,7 @@ priv fn flex_try_push_pseudo_item(
         state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt })
         return
     }
+    let txt = trim_item_edge_spaces(txt, ps.white_space)
     let cp = resolve_padding(ps, cw)
     let cb = resolve_border(ps)
     let cm = resolve_margin(ps, cw)
@@ -14585,11 +14634,12 @@ priv fn layout_flex_box_impl(
             continue
         }
         if cn.kind == NodeKind.Text {
-            let ctxt = state.dom.node_text(cid)
-            if is_ascii_whitespace_only(ctxt) {
+            let raw_txt = state.dom.node_text(cid)
+            if is_ascii_whitespace_only(raw_txt) {
                 continue
             }
             let st_now = state.styled.pool.styles[sid.to_u64()]
+            let ctxt = trim_item_edge_spaces(raw_txt, st_now.white_space)
             let base = if is_row {
                 measure_text_intrinsic(fonts, ctxt, st_now).max_w
             } else {
@@ -15981,7 +16031,7 @@ priv fn measure_grid_item_contrib(
 ) -> (f64, f64, f64) {
     if p.is_anon_text {
         let st = state.styled.pool.styles[p.style_id.to_u64()]
-        let iw = measure_text_intrinsic(fonts, state.dom.node_text(p.node_id), st)
+        let iw = measure_text_intrinsic(fonts, trim_item_edge_spaces(state.dom.node_text(p.node_id), st.white_space), st)
         return (iw.min_w, iw.max_w, iw.min_w)
     }
     if p.is_pseudo {
@@ -16182,7 +16232,7 @@ priv fn layout_grid_box_impl(
             } else if bps.position == Position.Absolute {
                 state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid: bsid, ps_text: move txt })
             } else {
-                grid_before_txt = move txt
+                grid_before_txt = trim_item_edge_spaces(txt, bps.white_space)
                 item_sources.push(GridItemSource { node_id, style_id: bsid, order: bps.order, is_anon_text: false, is_pseudo: true, is_before_pseudo: true })
             }
         }
@@ -16236,7 +16286,7 @@ priv fn layout_grid_box_impl(
             } else if aps.position == Position.Absolute {
                 state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid: asid, ps_text: move txt })
             } else {
-                grid_after_txt = move txt
+                grid_after_txt = trim_item_edge_spaces(txt, aps.white_space)
                 item_sources.push(GridItemSource { node_id, style_id: asid, order: aps.order, is_anon_text: false, is_pseudo: true, is_before_pseudo: false })
             }
         }
@@ -16856,7 +16906,7 @@ priv fn layout_grid_box_impl(
         let b = if p.is_anon_text {
             let st_now = state.styled.pool.styles[p.style_id.to_u64()]
             let p_atoms: Vec<InlineAtom> = []
-            let txt = state.dom.node_text(p.node_id)
+            let txt = trim_item_edge_spaces(state.dom.node_text(p.node_id), st_now.white_space)
             push_block_text_atoms(mut p_atoms, mut fonts, txt, st_now, p.style_id, state.dom.nodes[p.node_id.to_u64()].pdf_tag_id, href, false)
             let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, span_w), p.style_id)
             make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: span_w, h: th }, p.style_id, 0u32, 0u32, 0u16, move tlines)
@@ -18342,7 +18392,15 @@ priv fn measure_anon_cell_intrinsic(
         let nid = anon_pool[i]
         let nk = state.dom.nodes[nid.to_u64()].kind
         if nk == NodeKind.Text {
-            let iw = measure_text_node_intrinsic(state, fonts, nid)
+            // The anonymous cell is a block of its own: white space at its start and end
+            // collapses away, as in the anonymous flex and grid items above.
+            let st = if state.dom.node_parent(nid) is .Some(pid) {
+                state.styled.pool.styles[state.styled.node_style_id(pid).to_u64()]
+            } else {
+                state.styled.pool.styles[0]
+            }
+            let txt = trim_item_edge_spaces_sides(state.dom.node_text(nid), st.white_space, i == s_u, i + 1u64 == e_u)
+            let iw = measure_text_intrinsic(fonts, txt, st)
             min_w = std.f64.max(min_w, iw.min_w)
             line_max = line_max + iw.max_w
             max_w = std.f64.max(max_w, line_max)
