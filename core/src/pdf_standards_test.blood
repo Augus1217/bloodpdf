@@ -153,24 +153,40 @@ test "PDF/A-2 warns and skips non-PDF/A attachments" {
     assert saw_att_warn
 }
 
-test "PDF/UA-1 auto-enables tagging, defaults title and lang, and emits pdfuaid:part" {
+test "PDF/UA-1 auto-enables tagging, emits pdfuaid:part, and warns honestly on missing title/lang without fabricating input" {
+    // Well-formed accessible HTML emits author title & lang with no accessibility warnings
+    let opts_ok = RenderOptions.default()
+    opts_ok.compress = false
+    opts_ok.pdf_standard = PdfStandard.PdfUa1
+    let res_ok = render_html_to_pdf("<html lang=\"tr\"><head><title>Erişilebilir Belge</title></head><body><h1>Başlık</h1><p>İçerik</p></body></html>", opts_ok)
+    let pdf_ok = res_ok.pdf_bytes.view_of()
+    for needle in [
+        "<pdfuaid:part>1</pdfuaid:part>",
+        "/MarkInfo << /Marked true >>",
+        "/ViewerPreferences << /DisplayDocTitle true >>",
+        "/Lang (tr)",
+        "/StructTreeRoot ",
+        "/ID [<",
+    ] {
+        assert engine_test_bytes_contains_ascii(pdf_ok, needle)
+    }
+
+    // Missing title & lang: never fabricates fake Untitled Document or /Lang (en); emits actionable warnings
     let opts = RenderOptions.default()
     opts.compress = false
     opts.pdf_standard = PdfStandard.PdfUa1
     let res = render_html_to_pdf("<p>Accessible content</p>", opts)
     let pdf = res.pdf_bytes.view_of()
-    for needle in [
-        "<pdfuaid:part>1</pdfuaid:part>",
-        "/Title (Untitled Document)",
-        "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Untitled Document</rdf:li></rdf:Alt></dc:title>",
-        "/MarkInfo << /Marked true >>",
-        "/ViewerPreferences << /DisplayDocTitle true >>",
-        "/Lang (en)",
-        "/StructTreeRoot ",
-        "/ID [<",
-    ] {
-        assert engine_test_bytes_contains_ascii(pdf, needle)
+    assert engine_test_bytes_contains_ascii(pdf, "<pdfuaid:part>1</pdfuaid:part>")
+    assert !engine_test_bytes_contains_ascii(pdf, "/Title (Untitled Document)")
+    assert !engine_test_bytes_contains_ascii(pdf, "/Lang (en)")
+    let saw_title = false
+    let saw_lang = false
+    for w in res.warnings {
+        if w.contains("missing document <title>") { saw_title = true }
+        if w.contains("missing document language") { saw_lang = true }
     }
+    assert saw_title && saw_lang
 }
 
 test "forbid_std14 forces embedded TTF fallback for monospace, serif, SVG Courier and MathML" {
@@ -292,7 +308,7 @@ test "Factur-X / ZUGFeRD / XRechnung detection and PDF/A-3 XMP extension schema"
     assert !engine_test_bytes_contains_ascii(res2.pdf_bytes.view_of(), "pdfaExtension:schemas")
 }
 
-test "PDF/UA-1 normalizes skipped and non-H1-starting heading levels without mutating plain tagged PDFs" {
+test "PDF/UA-1 preserves author heading levels verbatim and warns on skipped hierarchy" {
     let html_skip = "<html lang='en'><head><title>H</title></head><body><h1>One</h1><h3>Skipped</h3><h1>Again</h1><h4>Also Skipped</h4></body></html>"
     let html_h3 = "<html lang='en'><head><title>H</title></head><body><h3>Starts Three</h3><h5>Five</h5></body></html>"
 
@@ -303,23 +319,23 @@ test "PDF/UA-1 normalizes skipped and non-H1-starting heading levels without mut
     let r1 = render_html_to_pdf(html_skip, opts)
     let p1 = r1.pdf_bytes.view_of()
     assert engine_test_count_ascii(p1, "/S /H1 ") == 2u64
-    assert engine_test_count_ascii(p1, "/S /H2 ") == 2u64
-    assert engine_test_count_ascii(p1, "/S /H3 ") == 0u64
-    assert engine_test_count_ascii(p1, "/S /H4 ") == 0u64
+    assert engine_test_count_ascii(p1, "/S /H3 ") == 1u64
+    assert engine_test_count_ascii(p1, "/S /H4 ") == 1u64
+    let saw_skip = false
+    for w in r1.warnings {
+        if w.contains("heading hierarchy skips level (H1 -> H3)") { saw_skip = true }
+    }
+    assert saw_skip
 
     let r2 = render_html_to_pdf(html_h3, opts)
     let p2 = r2.pdf_bytes.view_of()
-    assert engine_test_count_ascii(p2, "/S /H1 ") == 1u64
-    assert engine_test_count_ascii(p2, "/S /H2 ") == 1u64
-    assert engine_test_count_ascii(p2, "/S /H3 ") == 0u64
-    assert engine_test_count_ascii(p2, "/S /H5 ") == 0u64
-
-    // Plain --tagged without PDF/UA or PDF/A-2a/3a keeps original heading tags
-    let plain = RenderOptions.default()
-    plain.compress = false
-    plain.tagged = true
-    let rp = render_html_to_pdf(html_h3, plain)
-    assert engine_test_count_ascii(rp.pdf_bytes.view_of(), "/S /H3 ") == 1u64
+    assert engine_test_count_ascii(p2, "/S /H3 ") == 1u64
+    assert engine_test_count_ascii(p2, "/S /H5 ") == 1u64
+    let saw_start = false
+    for w in r2.warnings {
+        if w.contains("heading hierarchy starts at H3 instead of H1") { saw_start = true }
+    }
+    assert saw_start
 }
 
 test "PDF/UA-1 marks ClipText (7 Tr) runs, decorative images, table scope=both, and synced keywords" {
@@ -348,10 +364,15 @@ test "PDF/UA-1 marks ClipText (7 Tr) runs, decorative images, table scope=both, 
 
     // ClipText 7 Tr is wrapped inside marked content (BDC)
     assert engine_test_bytes_contains_ascii(pdf, "BT\n7 Tr\n/Span << /MCID ")
-    // Only the 2 non-decorative images become /S /Figure (one with /Alt (Image), one with /Alt (Meaningful))
+    // Only the 2 non-decorative images become /S /Figure; missing alt is NOT fabricated (warns instead)
     assert engine_test_count_ascii(pdf, "/S /Figure ") == 2u64
-    assert engine_test_bytes_contains_ascii(pdf, "/Alt (Image)")
+    assert !engine_test_bytes_contains_ascii(pdf, "/Alt (Image)")
     assert engine_test_bytes_contains_ascii(pdf, "/Alt (Meaningful)")
+    let saw_alt_warn = false
+    for w in res.warnings {
+        if w.contains("missing alt text") { saw_alt_warn = true }
+    }
+    assert saw_alt_warn
     // Table attributes: /Scope /Both, /Scope /Row, /Scope /Column (default for bare TH), /RowSpan 2, /ColSpan 2
     assert engine_test_bytes_contains_ascii(pdf, "/Scope /Both")
     assert engine_test_bytes_contains_ascii(pdf, "/Scope /Row")

@@ -165,6 +165,65 @@ priv fn warn_if_unembedded_fonts_used(fonts: FontRegistry, standard: PdfStandard
     }
 }
 
+priv fn engine_heading_level(role: str) -> u8 {
+    match role {
+        "H1" => 1u8
+        "H2" => 2u8
+        "H3" => 3u8
+        "H4" => 4u8
+        "H5" => 5u8
+        "H6" => 6u8
+        _ => 0u8
+    }
+}
+
+priv fn warn_accessibility_issues(
+    tags: TagTree,
+    meta: DocumentMeta,
+    cfg: PdfStandardConfig,
+    mut warnings: Vec<str>,
+) -> () {
+    if !cfg.standard.requires_tagged() {
+        return
+    }
+    let label = match cfg.standard {
+        PdfStandard.PdfA2a => "pdfa-2a"
+        PdfStandard.PdfA3a => "pdfa-3a"
+        PdfStandard.PdfUa1 => "pdfua-1"
+        _ => "tagged"
+    }
+    if meta.title.is_empty() {
+        warnings.push("pdf_standard ($label): missing document <title> (required by PDF/UA-1 & tagged PDF/A)")
+    }
+    if cfg.lang.is_empty() && tags.lang.is_empty() {
+        warnings.push("pdf_standard ($label): missing document language (<html lang=\"...\"> or --lang)")
+    }
+    let missing_alt: u64 = 0u64
+    let last_h: u8 = 0u8
+    let skipped_h: bool = false
+    for i in 1..tags.nodes.len() {
+        let n = tags.nodes[i]
+        if n.role == "Figure" && n.alt.is_empty() {
+            missing_alt += 1u64
+        }
+        let hlvl = engine_heading_level(n.role)
+        if hlvl > 0u8 {
+            if !skipped_h && hlvl > last_h + 1u8 {
+                skipped_h = true
+                if last_h == 0u8 {
+                    warnings.push("pdf_standard ($label): heading hierarchy starts at H$hlvl instead of H1")
+                } else {
+                    warnings.push("pdf_standard ($label): heading hierarchy skips level (H$last_h -> H$hlvl)")
+                }
+            }
+            last_h = hlvl
+        }
+    }
+    if missing_alt > 0u64 {
+        warnings.push("pdf_standard ($label): $missing_alt non-decorative image(s)/figure(s) missing alt text (use alt=\"...\" or alt=\"\" for decorative images)")
+    }
+}
+
 priv fn render_dom_impl(
     move dom: DomTree,
     move options: RenderOptions,
@@ -236,6 +295,7 @@ priv fn render_dom_impl(
 
     let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut warnings)
+    warn_accessibility_issues(tags, meta, std_cfg, mut warnings)
     fonts.collect_missing_glyph_warnings(mut warnings)
     if register_option_fonts {
         fonts = FontRegistry.new()
@@ -615,6 +675,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
     let std_cfg = build_standard_config(mut r.options, mut r.warnings)
     let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
     warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut r.warnings)
+    warn_accessibility_issues(r.tags, r.meta, std_cfg, mut r.warnings)
     fonts.collect_missing_glyph_warnings(mut r.warnings)
     if r.register_option_fonts {
         fonts = FontRegistry.new()
