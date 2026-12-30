@@ -203,6 +203,8 @@ priv struct Paginator {
     reserved_bottom: f64
     page_is_empty: bool
     last_break_was_forced: bool = false
+    // Total end margin dropped at page breaks so far.
+    cut_margins: f64 = 0.0
     abs_cb_page: u32
     abs_cb_y: f64
     abs_cb_orig_y: f64
@@ -2976,6 +2978,8 @@ priv fn maybe_relayout_slot_for_cur_page(
 }
 
 priv struct PlaceFrame {
+    // The gap between the items of a flex column.
+    flex_row_gap: Option<f64>
     slot: Option<LayoutBox>
     x_offset: f64
     brk_after: BreakValue
@@ -2985,6 +2989,7 @@ priv struct PlaceFrame {
     bot_inset: f64
     laid_h: f64
     has_explicit_h: bool
+    is_item: bool
     orphans: u64
     widows: u64
     draw_chrome: bool
@@ -3005,6 +3010,7 @@ priv struct PlaceFrame {
     prev_abs_y: f64
     prev_abs_orig_y: f64
     trailing_margin: f64
+    cut_margins_before: f64
     prev_child_end_y: f64
     child_start_ys: Vec<f64>
     child_end_ys: Vec<f64>
@@ -3213,8 +3219,16 @@ priv fn step_place_frame(
                 // PAG-02: If a sibling's margin-top exceeds remaining page space (and no forced
                 // break-before overrides it), break to the next page and truncate the margin.
                 if !p.page_is_empty && !is_forced_break(c_eff_bb) {
-                    if gap > p.remaining_h() + FIT_SLACK {
+                    let rem = p.remaining_h()
+                    if gap > rem + FIT_SLACK {
                         p.advance_page()
+                        // Of the space between flex items, the margins go on after the break. The gap does not.
+                        if frame.flex_row_gap is .Some(row_gap) && frame.child_slots[i] is .Some(child) {
+                            let start_margin = p.edge_pool.edges[child.edges_id.to_u64()].margin.top
+                            let margins = if i == 0u64 { gap } else { gap - row_gap }
+                            let kept = std.f64.max(margins - rem, std.f64.min(start_margin, gap - rem))
+                            p.cursor_y = p.cursor_y + std.f64.clamp(kept, 0.0, p.remaining_h())
+                        }
                     } else if gap > 0.0 {
                         p.cursor_y = p.cursor_y + gap
                     } else if gap < 0.0 {
@@ -3254,6 +3268,8 @@ priv fn step_place_frame(
             if has_prior_in_slice
                 && c_rect_h <= rem_now + FIT_SLACK
                 && (c_rect_h + frame.trailing_margin + frame.bot_inset) > rem_now + FIT_SLACK
+                // The end margin inside a flex item can go on after the break.
+                && (!frame.is_item || c_rect_h + frame.trailing_margin <= rem_now + FIT_SLACK)
             {
                 p.advance_page()
             }
@@ -3267,7 +3283,7 @@ priv fn step_place_frame(
             continue
         }
         if p.try_dispatch_or_push_frame(
-            mut child_slot, frame.x_offset, mut frames,
+            mut child_slot, frame.x_offset, frame.flex_row_gap.is_some(), mut frames,
             .Some((frame.h_inset, frame.content_x, frame.is_rtl)),
             fixed_boxes, mut fonts, images,
         ) {
@@ -3293,7 +3309,7 @@ priv fn Paginator.place_box_iterative(
     images: [DecodedImage],
 ) -> () {
     let frames: Vec<PlaceFrame> = []
-    if p.try_dispatch_or_push_frame(mut root_slot, root_x_offset, mut frames, .None, fixed_boxes, mut fonts, images) {
+    if p.try_dispatch_or_push_frame(mut root_slot, root_x_offset, p.parallel_flow, mut frames, .None, fixed_boxes, mut fonts, images) {
         while !frames.is_empty() {
             let pop_res: Option<PlaceFrame> = try {
                 .Some(frames.pop()?)
@@ -3321,17 +3337,25 @@ priv fn Paginator.place_box_iterative(
                     p.page_is_empty = false
                 }
             }
+            // Flexing has set the size of an item: what is left of it goes on after a break.
+            let keeps_height = frame.has_explicit_h || frame.is_item
             // The final child's margin has no following sibling to supply
             // its gap. Keep only the part inside the parent's content box.
             if !p.page_is_empty {
-                p.cursor_y += std.f64.min(frame.trailing_margin, p.remaining_h())
+                let kept = std.f64.min(frame.trailing_margin, p.remaining_h())
+                p.cursor_y += kept
+                if !keeps_height {
+                    p.cut_margins += std.f64.max(0.0, frame.trailing_margin - kept)
+                }
             }
             // PAG-03: If a fragmentable container with explicit height/min-height extends
             // past its children's consumed height (across 1 or more pages), consume the full
             // remaining explicit height across continuation pages. For auto-height containers
             // staying on one page, preserve normal-flow height (e.g. relative top:-N pull-up).
-            let target_before_bot = std.f64.max(0.0, frame.laid_h - frame.bot_inset)
-            if target_before_bot > 0.5 && (frame.has_explicit_h || p.cur_page == frame.slice_start_page) {
+            // A margin dropped at the page end is no longer part of the height.
+            let cut_margin = if keeps_height { 0.0 } else { p.cut_margins - frame.cut_margins_before }
+            let target_before_bot = std.f64.max(0.0, frame.laid_h - frame.bot_inset - cut_margin)
+            if target_before_bot > 0.5 && (keeps_height || p.cur_page == frame.slice_start_page) {
                 let consumed = 0.0
                 if p.cur_page == frame.slice_start_page {
                     consumed = std.f64.max(0.0, p.cursor_y - frame.slice_start_y)
@@ -3428,6 +3452,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
     mut p: Paginator,
     mut slot: Option<LayoutBox>,
     x_offset: f64,
+    // Whether the box is a flex or grid item.
+    is_item: bool,
     mut frames: Vec<PlaceFrame>,
     cur_frame_inset_opt: Option<(f64, f64, bool)>,
     fixed_boxes: [LayoutBox],
@@ -3442,6 +3468,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let flex_dir = FlexDirection.Row
     let box_h = 0.0
     let box_has_explicit_h = false
+    let row_gap = 0.0
     let empty_block_can_frag = false
     let own_mt = 0.0
     let clone_decoration = false
@@ -3475,6 +3502,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_after = effective_break_after(box, p.style_pool, 0u32)
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
+            row_gap = p.style_pool.styles[sid].row_gap
             clone_decoration = p.style_pool.styles[sid].clone_decoration
             box_orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
             box_widows = std.num.max(1u64, p.style_pool.styles[sid].widows.to_u64())
@@ -3803,6 +3831,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         bot_inset: info.bot_inset
         laid_h: box_h
         has_explicit_h: box_has_explicit_h
+        is_item
+        flex_row_gap: if kind == BoxKind.Flex { .Some(row_gap) } else { .None }
         orphans: box_orphans
         widows: box_widows
         draw_chrome: info.draw_chrome
@@ -3823,6 +3853,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         prev_abs_y
         prev_abs_orig_y
         trailing_margin: info.trailing_margin
+        cut_margins_before: p.cut_margins
         prev_child_end_y: info.content_rect_y
         child_start_ys: move child_start_ys
         child_end_ys: move child_end_ys
