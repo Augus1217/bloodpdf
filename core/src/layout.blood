@@ -1892,6 +1892,30 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
     IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
 }
 
+// Outer intrinsic widths of a ::before / ::after that is a flex item.
+priv fn measure_flex_pseudo(state: LayoutState, fonts: FontRegistry, node_id: u32, is_before: bool) -> Option<IntrinsicWidths> {
+    let ps_sid = if is_before { state.styled.before_style_id(node_id) } else { state.styled.after_style_id(node_id) }
+    let .Some(sid) = ps_sid else { return .None }
+    let ps = state.styled.pool.styles[sid.to_u64()]
+    if !ps.has_content || ps.display == Display.None || ps.position == Position.Absolute || ps.position == Position.Fixed {
+        return .None
+    }
+    .Some(measure_generated_item(fonts, ps, eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)))
+}
+
+priv fn measure_generated_item(fonts: FontRegistry, ps: ComputedStyle, txt: str) -> IntrinsicWidths {
+    let pad = resolve_padding(ps, 0.0)
+    let border = resolve_border(ps)
+    let margin = resolve_margin(ps, 0.0)
+    let around = pad.left + pad.right + border.left + border.right + std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
+    if ps.width.kind == LengthKind.Pt {
+        let w = to_content_w(ps, ps.width.value, pad, border) + around
+        return IntrinsicWidths { min_w: w, max_w: w }
+    }
+    let iw = measure_text_intrinsic(fonts, txt, ps)
+    IntrinsicWidths { min_w: iw.min_w + around, max_w: iw.max_w + around }
+}
+
 priv fn measure_node_intrinsic(
     state: LayoutState,
     fonts: FontRegistry,
@@ -1965,7 +1989,8 @@ priv fn measure_node_intrinsic_impl(
 
     // Explicit Pt width short-circuits intrinsic width (skipped for a table cell's own width,
     // which sets preferred/fixed column width rather than hard min-content width per CSS Tables 3).
-    if !ignore_self_width && s.width.kind == LengthKind.Pt {
+    if !ignore_self_width && s.width.kind == LengthKind.Pt
+        && !(length_has_pct(s.max_width) && (tag == "img" || is_svg_tag(tag, node.is_svg))) {
         let cw = to_content_w(s, blink_layout_unit_trunc_pt(s.width.value), pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
@@ -1984,9 +2009,9 @@ priv fn measure_node_intrinsic_impl(
         let nat_w = if sz.has_width && sz.width > 0.0 {
             sz.width
         } else if sz.has_height && sz.height > 0.0 {
-            if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { 225.0 }
+            if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { SVG_DEFAULT_WIDTH_PT }
         } else {
-            225.0
+            SVG_DEFAULT_WIDTH_PT
         }
         let nat_h = if sz.has_height && sz.height > 0.0 {
             sz.height
@@ -1995,11 +2020,8 @@ priv fn measure_node_intrinsic_impl(
         } else {
             112.5
         }
-        let attr_w: Option<f64> = if sz.has_width && sz.width > 0.0 { .Some(sz.width) } else { .None }
-        let attr_h: Option<f64> = if sz.has_height && sz.height > 0.0 { .Some(sz.height) } else { .None }
-        let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, attr_w, attr_h, pad, border)
-        let outer = cw + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, .None, .None, pad, border)
+        return replaced_intrinsic_widths(s, cw, pad, border, h_chrome + h_margin)
     }
 
     // Replaced HTML5 form controls intrinsic width
@@ -2046,8 +2068,7 @@ priv fn measure_node_intrinsic_impl(
         let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
         let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
         let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, attr_w, attr_h, pad, border)
-        let outer = cw + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        return replaced_intrinsic_widths(s, cw, pad, border, h_chrome + h_margin)
     }
 
     // Table row: sum cells horizontally so nested <table> intrinsic width sums columns
@@ -2083,6 +2104,13 @@ priv fn measure_node_intrinsic_impl(
         let sum_max = 0.0
         let max_child_min = 0.0
         let count: u64 = 0
+        for is_before in [true, false] {
+            let .Some(iw) = measure_flex_pseudo(state, fonts, node_id, is_before) else { continue }
+            sum_min = sum_min + iw.min_w
+            sum_max = sum_max + iw.max_w
+            max_child_min = std.f64.max(max_child_min, iw.min_w)
+            count = count + 1u64
+        }
         let cid = state.dom.first_child(node_id)
         while cid != DOM_NONE {
             let cn = state.dom.nodes[cid.to_u64()]
@@ -2394,6 +2422,24 @@ priv fn measure_node_intrinsic_impl(
         min_w: best_min + h_chrome + h_margin
         max_w: best_max + h_chrome + h_margin
     }
+}
+
+// CSS Sizing 3 §5.2.1: cyclic percentages in a replaced element's
+// preferred or maximum width resolve against zero for min-content only.
+priv fn replaced_intrinsic_widths(
+    s: ComputedStyle, cw: f64, pad: EdgeValues, border: EdgeValues, extras: f64,
+) -> IntrinsicWidths {
+    let minimum = cw
+    if length_has_pct(s.width) {
+        minimum = std.f64.min(minimum, to_content_w(s, s.width.resolve(0.0), pad, border))
+    }
+    if length_has_pct(s.max_width) {
+        minimum = std.f64.min(minimum, to_content_w(s, s.max_width.resolve(0.0), pad, border))
+    }
+    if s.min_width.resolve_opt(0.0) is .Some(w) {
+        minimum = std.f64.max(minimum, to_content_w(s, w, pad, border))
+    }
+    return IntrinsicWidths { min_w: minimum + extras, max_w: std.f64.max(cw, minimum) + extras }
 }
 
 // CSS Sizing 3 / CSS 2.1 §10.4: intrinsic content width of a replaced element
@@ -2742,6 +2788,9 @@ priv fn layout_math_element(
     (move b, baseline)
 }
 
+// CSS 2.1 §10.3.2: 300px when nothing else determines a replaced width.
+priv const SVG_DEFAULT_WIDTH_PT: f64 = 225.0
+
 priv fn layout_svg_element(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -2767,54 +2816,22 @@ priv fn layout_svg_element(
     }
     let css_w = s.width.resolve_opt(avail_w)
     let css_h = s.height.resolve_opt(avail_h)
-    let attr_w_pct: Option<f64> = if state.dom.node_get_attr(node_id, "width") is .Some(ws) {
-        let wt = ws.trim()
-        if wt.ends_with("%") {
-            if css_parse_f64(wt[0..wt.len() - 1].trim()) is .Some(pv) {
-                .Some(std.f64.max(0.0, (pv / 100.0) * avail_w))
-            } else { .None }
-        } else { .None }
-    } else { .None }
-    let attr_h_pct: Option<f64> = if avail_h >= 0.0 && avail_h < 1.0e8 {
-        if state.dom.node_get_attr(node_id, "height") is .Some(hs) {
-            let ht = hs.trim()
-            if ht.ends_with("%") {
-                if css_parse_f64(ht[0..ht.len() - 1].trim()) is .Some(pv) {
-                    .Some(std.f64.max(0.0, (pv / 100.0) * avail_h))
-                } else { .None }
-            } else { .None }
-        } else { .None }
-    } else { .None }
-    let eff_w: Option<f64> = if css_w is .Some(v) {
-        .Some(to_content_w(s, v, pad, border))
-    } else if attr_w_pct is .Some(v) {
-        .Some(v)
-    } else if sz.has_width && sz.width > 0.0 {
-        .Some(sz.width)
-    } else {
-        .None
-    }
-    let eff_h: Option<f64> = if css_h is .Some(v) {
-        .Some(to_content_h(s, v, pad, border))
-    } else if attr_h_pct is .Some(v) {
-        .Some(v)
-    } else if sz.has_height && sz.height > 0.0 {
-        .Some(sz.height)
-    } else {
-        .None
-    }
+    // Outermost <svg> width/height attributes participate in the CSS cascade via
+    // css_is_sized_outer_svg, so s.width / s.height already reflect them unless overridden.
+    let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { .None }
+    let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { .None }
     let nat_w = if sz.has_width && sz.width > 0.0 {
         sz.width
     } else if sz.has_height && sz.height > 0.0 {
-        if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { 225.0 }
+        if sz.has_viewbox && ar > 0.001 { sz.height * ar } else { SVG_DEFAULT_WIDTH_PT }
     } else if sz.has_viewbox {
         // Inline <svg viewBox="..."> without width/height: fill containing block width
         // (or 300px = 225pt fallback when containing block width is indefinite).
         let inner_avail = avail_w - pad.left - pad.right - border.left - border.right - margin.left - margin.right
-        if avail_w < 1.0e7 && inner_avail > 0.0 { inner_avail } else { 225.0 }
+        if avail_w < 1.0e7 && inner_avail > 0.0 { inner_avail } else { SVG_DEFAULT_WIDTH_PT }
     } else {
         // Default replaced object size: 300px x 150px (225pt x 112.5pt)
-        225.0
+        SVG_DEFAULT_WIDTH_PT
     }
     let nat_h = if sz.has_height && sz.height > 0.0 {
         sz.height
@@ -2901,14 +2918,17 @@ priv fn layout_img_element(
     } else {
         1.0
     }
+    // Replaced images are not sliced across pages, so percentage height constraints
+    // against an auto-height containing block resolve against the page height (gh77).
+    let img_avail_h = if avail_h < 0.0 { state.viewport_h } else { avail_h }
     let css_w = s.width.resolve_opt(avail_w)
-    let css_h = s.height.resolve_opt(avail_h)
+    let css_h = s.height.resolve_opt(img_avail_h)
     let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
     let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
 
     let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { attr_w }
     let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { attr_h }
-    let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, avail_h, pad, border)
+    let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, img_avail_h, pad, border)
 
     // Apply CSS object-fit & object-position to compute exact image draw rect inside content area
     let img_x = border.left + pad.left
@@ -10364,6 +10384,70 @@ priv fn layout_split_inline_node(
     state.layout_depth = state.layout_depth - 1u32
 }
 
+// CSS 2.1 §10.5 and §10.7: against a containing block without a definite height, a
+// percentage height is auto, min-height is 0 and max-height is none.
+priv fn drop_indefinite_pct_height(mut state: LayoutState, node_id: u32) -> () {
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    // Positioned boxes resolve against their own containing block, not the parent.
+    if s.position == Position.Absolute || s.position == Position.Fixed {
+        return
+    }
+    if !length_has_pct(s.height) && !length_has_pct(s.min_height) && !length_has_pct(s.max_height) {
+        return
+    }
+    // Replaced content is not sliced across pages, so its percentages keep fitting the page.
+    let node = state.dom.nodes[node_id.to_u64()]
+    if is_replaced_elem(state.dom.node_tag(node_id), node.is_svg) {
+        return
+    }
+    let ms = state.styled.pool.get(sid)
+    if length_has_pct(ms.height) {
+        ms.height = Length.auto()
+    }
+    if length_has_pct(ms.min_height) {
+        ms.min_height = Length.pt(0.0)
+    }
+    if length_has_pct(ms.max_height) {
+        ms.max_height = Length.none()
+    }
+    state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move ms)
+}
+
+// Flex and grid items, table cells and aspect-ratio boxes can get a definite height from
+// something other than their own `height`.
+priv fn has_pct_height_child(state: LayoutState, node_id: u32) -> bool {
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+            if cs.position != Position.Absolute && cs.position != Position.Fixed
+                && (length_has_pct(cs.height) || length_has_pct(cs.min_height) || length_has_pct(cs.max_height))
+            {
+                return true
+            }
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
+priv fn has_indefinite_height(state: LayoutState, node_id: u32, setup: BlockLayoutSetup) -> bool {
+    if setup.has_def_h {
+        return false
+    }
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    if s.aspect_ratio > 0.001 || s.display == Display.TableCell {
+        return false
+    }
+    let parent = state.dom.nodes[node_id.to_u64()].parent
+    if parent == DOM_NONE {
+        return true
+    }
+    let pd = state.styled.pool.styles[state.styled.node_style_id(parent).to_u64()].display
+    pd != Display.Flex && pd != Display.InlineFlex && pd != Display.Grid && pd != Display.InlineGrid
+}
+
 priv fn layout_block_step_children(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -10404,6 +10488,9 @@ priv fn layout_block_step_children(
             continue
         }
 
+        if has_indefinite_height(state, frame.node_id, frame.setup) {
+            drop_indefinite_pct_height(mut state, cid)
+        }
         let csid = state.styled.node_style_id(cid)
         let cs_st = state.styled.pool.styles[csid.to_u64()]
         let cs_disp = cs_st.display
@@ -10647,6 +10734,8 @@ priv fn layout_block_push_into(
 priv struct FlexItemInfo {
     node_id: u32
     is_anon_text: bool
+    // A ::before / ::after of the container. Its text is in anon_text.
+    is_pseudo: bool = false
     anon_text: str
     style_id: u32
     order: i32
@@ -10663,6 +10752,90 @@ priv struct FlexItemInfo {
     flex_grow: f64
     flex_shrink: f64
     frozen: bool
+}
+
+// Bare text in a flex or grid container becomes an anonymous item. It inherits
+// from the container without repeating its border, background, margins or offsets.
+priv fn anonymous_item_style(mut state: LayoutState, sid: u32) -> u32 {
+    let parent = state.styled.pool.get(sid)
+    let s = css_inherit_from(parent)
+    s.display = Display.Block
+    s.decoration_parent = css_decoration_parent(parent, sid, s)
+    state.styled.pool.intern(move s)
+}
+
+// An in-flow ::before / ::after of a flex container is a flex item of its own.
+// An absolute one is queued instead, like any absolute child.
+priv fn push_flex_pseudo_item(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut items: Vec<FlexItemInfo>,
+    node_id: u32,
+    is_before: bool,
+    is_row: bool,
+    cw: f64,
+    child_avail_h: f64,
+    href: str,
+) -> () {
+    let ps_sid = if is_before { get_before_style_id(state.styled, node_id) } else { get_after_style_id(state.styled, node_id) }
+    let .Some(sid) = ps_sid else { return }
+    if queue_abs_pseudo(mut state, sid, node_id, href) { return }
+    let ps = state.styled.pool.styles[sid.to_u64()]
+    if !ps.has_content || ps.display == Display.None || ps.position == Position.Fixed { return }
+    let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+    let pad = resolve_padding(ps, cw)
+    let border = resolve_border(ps)
+    let margin = resolve_margin(ps, cw)
+    let chrome = if is_row { pad.left + pad.right + border.left + border.right } else { pad.top + pad.bottom + border.top + border.bottom }
+    let outer = if ps.box_sizing == BoxSizing.BorderBox { 0.0 } else { chrome }
+    let main = if is_row { cw } else { child_avail_h }
+    let text_min = if is_row { measure_text_intrinsic(fonts, txt, ps).min_w } else { 0.0 }
+    let auto_min = is_row && ps.overflow == Overflow.Visible
+    let (size, min_len, max_len) = if is_row { (ps.width, ps.min_width, ps.max_width) } else { (ps.height, ps.min_height, ps.max_height) }
+    let (start_len, end_len) = if is_row { (ps.margin_left, ps.margin_right) } else { (ps.margin_top, ps.margin_bottom) }
+    let order = ps.order
+    let grow = ps.flex_grow
+    let shrink = ps.flex_shrink
+    let basis = ps.flex_basis.resolve_opt(main)
+
+    let mark = state.runs.mark()
+    let extras = state.extras.len()
+    let probe = build_text_pseudo_box(mut state, mut fonts, sid, 0u32, txt, cw, child_avail_h, href, .None, .None)
+    state.runs.rewind(mark)
+    state.extras.truncate(extras)
+
+    let natural = if is_row { probe.rect.w } else { probe.rect.h }
+    let base = if basis is .Some(v) { std.f64.max(v + outer, chrome) } else { natural }
+    let max_main = if max_len.resolve_opt(main) is .Some(v) { std.f64.max(v + outer, chrome) } else { 1.0e9 }
+    let min_main = if min_len.resolve_opt(main) is .Some(v) {
+        std.f64.max(v + outer, chrome)
+    } else if auto_min {
+        let content = text_min + chrome
+        std.f64.min(max_main, if size.is_auto() { content } else { std.f64.min(content, natural) })
+    } else {
+        chrome
+    }
+    items.push(FlexItemInfo {
+        node_id
+        is_anon_text: false
+        is_pseudo: true
+        anon_text: txt
+        style_id: sid
+        order
+        dom_index: items.len()
+        base_main: base
+        base_content_main: std.f64.max(0.0, base - chrome)
+        target_main: std.f64.clamp(base, min_main, std.f64.max(min_main, max_main))
+        min_main
+        max_main
+        margin_main_start: if start_len.is_auto() { 0.0 } else if is_row { margin.left } else { margin.top }
+        margin_main_end: if end_len.is_auto() { 0.0 } else if is_row { margin.right } else { margin.bottom }
+        margin_main_start_auto: start_len.is_auto()
+        margin_main_end_auto: end_len.is_auto()
+        flex_grow: grow
+        flex_shrink: shrink
+        frozen: false
+    })
 }
 
 priv fn layout_flex_box(
@@ -11061,7 +11234,8 @@ priv fn layout_flex_box_impl(
     let fixed_mark = state.pending_fixed.len()
     let flex_direct_abs: Vec<(u64, u32)> = []
     let flex_direct_fixed: Vec<(u64, u32)> = []
-    let dom_idx: u64 = 0
+    push_flex_pseudo_item(mut state, mut fonts, mut items, node_id, true, is_row, cw, child_avail_h, href)
+    let dom_idx: u64 = items.len()
 
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
@@ -11093,7 +11267,7 @@ priv fn layout_flex_box_impl(
                 node_id: cid
                 is_anon_text: true
                 anon_text: ctxt
-                style_id: sid
+                style_id: anonymous_item_style(mut state, sid)
                 order: 0
                 dom_index: dom_idx
                 base_main: base
@@ -11292,6 +11466,7 @@ priv fn layout_flex_box_impl(
         dom_idx = dom_idx + 1u64
         cid = state.dom.next_sibling(cid)
     }
+    push_flex_pseudo_item(mut state, mut fonts, mut items, node_id, false, is_row, cw, child_avail_h, href)
 
     // Stable sort items by CSS `order`
     let n_items = items.len()
@@ -11512,7 +11687,19 @@ priv fn layout_flex_box_impl(
                     std.f64.max(iw.min_w, std.f64.min(cw, iw.max_w))
                 }
                 let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, text_w), sid)
-                make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
+                make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, it.style_id, 0u32, 0u32, 0u16, move tlines)
+            } else if it.is_pseudo {
+                let its = state.styled.pool.styles[it.style_id.to_u64()]
+                let stretch = resolve_item_align(s_align_items, its.align_self) == AlignItems.Stretch && n_lines == 1u64
+                let im = resolve_margin(its, cw)
+                let (forced_w, forced_h): (Option<f64>, Option<f64>) = if is_row {
+                    (.Some(it.target_main), .None)
+                } else {
+                    let w: Option<f64> = if stretch && its.width.is_auto() { .Some(std.f64.max(0.0, cw - im.left - im.right)) } else { .None }
+                    (w, .Some(it.target_main))
+                }
+                let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
+                build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, forced_w, forced_h)
             } else if is_row {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let eff_align = resolve_item_align(s_align_items, its.align_self)
@@ -11789,7 +11976,7 @@ priv fn layout_flex_box_impl(
                     let raw_ch = std.f64.max(0.0, line_cross - bm.top - bm.bottom - ivc)
                     let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
                     let target_h = std.f64.max(b.rect.h, clamped_h)
-                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid) {
+                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && !it.is_pseudo && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || has_pct_height_child(state, it.node_id)) {
                         b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h))
                     } else if target_h > b.rect.h + 0.01 {
                         stretch_box_height(mut state, mut fonts, mut b, target_h)
@@ -11812,10 +11999,19 @@ priv fn layout_flex_box_impl(
                     let ibdr = resolve_border(its)
                     let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
                     let raw_cw = std.f64.max(0.0, line_cross - bm.left - bm.right - ihc)
-                    let target_w = clamp_content_width_node(state, fonts, it.node_id, its, raw_cw, cw, ipad, ibdr, bm) + ihc
+                    let target_w = if it.is_pseudo {
+                        clamp_content_width(its, raw_cw, cw, ipad, ibdr) + ihc
+                    } else {
+                        clamp_content_width_node(state, fonts, it.node_id, its, raw_cw, cw, ipad, ibdr, bm) + ihc
+                    }
                     if std.f64.abs(target_w - b.rect.w) > 0.01 {
                         let cur_h = b.rect.h
-                        b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
+                        if it.is_pseudo {
+                            let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
+                            b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
+                        } else {
+                            b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
+                        }
                     }
                 }
                 let cross_off = flex_cross_offset(
@@ -11938,11 +12134,14 @@ priv fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) ->
 // CSS Grid Layout Engine (Fixed / % / Auto / Fr / MinMax + Spans + Auto-Placement)
 // ============================================================================
 
+priv const GRID_ELEMENT: u32 = 0xFFFF_FFFFu32
+
 @derive(Copy)
 priv struct PlacedGridItem {
     node_id: u32
     style_id: u32
-    is_anon_text: bool
+    // Index into the container's generated texts (::before/::after/bare text), or GRID_ELEMENT
+    text_idx: u32
     col: u64
     col_span: u64
     row: u64
@@ -11954,7 +12153,26 @@ priv struct GridItemSource {
     node_id: u32
     style_id: u32
     order: i32
-    is_anon_text: bool
+    text_idx: u32
+}
+
+// An in-flow ::before / ::after of a grid container is a grid item of its own.
+priv fn push_grid_pseudo_item(
+    mut state: LayoutState, mut items: Vec<GridItemSource>, mut texts: Vec<str>, node_id: u32, is_before: bool, href: str,
+) -> () {
+    let ps_sid = if is_before { get_before_style_id(state.styled, node_id) } else { get_after_style_id(state.styled, node_id) }
+    let .Some(sid) = ps_sid else { return }
+    if queue_abs_pseudo(mut state, sid, node_id, href) { return }
+    let ps = state.styled.pool.styles[sid.to_u64()]
+    if !ps.has_content || ps.display == Display.None || ps.position == Position.Fixed { return }
+    let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+    items.push(GridItemSource { node_id, style_id: sid, order: ps.order, text_idx: texts.len().to_u32() })
+    texts.push(move txt)
+}
+
+priv fn measure_grid_item(state: LayoutState, fonts: FontRegistry, p: PlacedGridItem, texts: [str]) -> IntrinsicWidths {
+    if p.text_idx == GRID_ELEMENT { return measure_node_intrinsic(state, fonts, p.node_id, 0u32) }
+    measure_generated_item(fonts, state.styled.pool.styles[p.style_id.to_u64()], texts[p.text_idx.to_u64()])
 }
 
 priv fn grid_track_repeat_min_size(tr: GridTrackSize, cw: f64) -> f64 {
@@ -12072,15 +12290,10 @@ priv fn measure_grid_item_contrib(
     state: LayoutState,
     fonts: FontRegistry,
     p: PlacedGridItem,
-    container_sid: u32,
+    texts: [str],
     cw: f64,
 ) -> (f64, f64, f64) {
-    if p.is_anon_text {
-        let st = state.styled.pool.styles[container_sid.to_u64()]
-        let iw = measure_text_intrinsic(fonts, state.dom.node_text(p.node_id), st)
-        return (iw.min_w, iw.max_w, iw.min_w)
-    }
-    let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
+    let iw = measure_grid_item(state, fonts, p, texts)
     let ps = state.styled.pool.styles[p.style_id.to_u64()]
     let pad = resolve_padding(ps, cw)
     let bdr = resolve_border(ps)
@@ -12283,12 +12496,14 @@ priv fn layout_grid_box_impl(
     let grid_tpl_rows = s.grid_template_rows.clone()
     let grid_auto_rows = s.grid_auto_rows.clone()
 
-    // GRD-11: Collect direct non-whitespace text children as anonymous grid items and stably sort by `order`.
+    // GRD-11: Collect ::before/::after, direct non-whitespace text children, and element items; stably sort by `order`.
     let item_sources: Vec<GridItemSource> = []
+    let texts: Vec<str> = []
     let abs_mark = state.pending_abs.len()
     let fixed_mark = state.pending_fixed.len()
     let grid_direct_abs: Vec<(u64, u32)> = []
     let grid_direct_fixed: Vec<(u64, u32)> = []
+    push_grid_pseudo_item(mut state, mut item_sources, mut texts, node_id, true, href)
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
         let cn = state.dom.nodes[cid.to_u64()]
@@ -12298,7 +12513,9 @@ priv fn layout_grid_box_impl(
         }
         if cn.kind == NodeKind.Text {
             if !is_ascii_whitespace_only(state.dom.node_text(cid)) {
-                item_sources.push(GridItemSource { node_id: cid, style_id: sid, order: 0, is_anon_text: true })
+                texts.push(state.dom.node_text(cid))
+                let style_id = anonymous_item_style(mut state, sid)
+                item_sources.push(GridItemSource { node_id: cid, style_id, order: 0, text_idx: (texts.len() - 1u64).to_u32() })
             }
             cid = state.dom.next_sibling(cid)
             continue
@@ -12328,9 +12545,10 @@ priv fn layout_grid_box_impl(
             cid = state.dom.next_sibling(cid)
             continue
         }
-        item_sources.push(GridItemSource { node_id: cid, style_id: csid, order: cs.order, is_anon_text: false })
+        item_sources.push(GridItemSource { node_id: cid, style_id: csid, order: cs.order, text_idx: GRID_ELEMENT })
         cid = state.dom.next_sibling(cid)
     }
+    push_grid_pseudo_item(mut state, mut item_sources, mut texts, node_id, false, href)
 
     // Stable insertion sort by CSS `order`
     for i in 1..item_sources.len() {
@@ -12350,12 +12568,9 @@ priv fn layout_grid_box_impl(
 
     for i in 0..item_sources.len() {
         let src = item_sources[i]
-        if src.is_anon_text {
-            auto_items.push(src)
-            continue
-        }
         let item_cid = src.node_id
         let csid = src.style_id
+        let text_idx = src.text_idx
         let cs = state.styled.pool.styles[csid.to_u64()]
         if !cs.grid_area.is_empty() {
             let matched_area: Option<(u64, u64, u64, u64)> = .None
@@ -12372,7 +12587,7 @@ priv fn layout_grid_box_impl(
                 let c_cl = std.num.min(c0, num_cols - 1u64)
                 grid_mark_occ(mut occ, num_cols, r0, c_cl, r_sp, c_sp)
                 if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
-                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, col: c_cl, col_span: c_sp, row: r0, row_span: r_sp })
+                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, text_idx, col: c_cl, col_span: c_sp, row: r0, row_span: r_sp })
                 continue
             }
         }
@@ -12398,7 +12613,7 @@ priv fn layout_grid_box_impl(
             }
             grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
             if r + r_span > num_rows { num_rows = r + r_span }
-            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, col: c, col_span: c_span, row: r, row_span: r_span })
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, text_idx, col: c, col_span: c_span, row: r, row_span: r_span })
         } else {
             auto_items.push(src)
         }
@@ -12414,9 +12629,8 @@ priv fn layout_grid_box_impl(
         let src = auto_items[i]
         let item_cid = src.node_id
         let csid = src.style_id
-        let (has_col_exp, def_c, c_span, r_span) = if src.is_anon_text {
-            (false, 0u64, 1u64, 1u64)
-        } else {
+        let text_idx = src.text_idx
+        let (has_col_exp, def_c, c_span, r_span) = {
             let cs = state.styled.pool.styles[csid.to_u64()]
             let hce = cs.grid_column.start != 0 || cs.grid_column.end != 0
             let (dc, dsp) = if hce {
@@ -12475,7 +12689,7 @@ priv fn layout_grid_box_impl(
         if scan_r + r_span > num_rows {
             num_rows = scan_r + r_span
         }
-        placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: src.is_anon_text, col: scan_c, col_span: c_span, row: scan_r, row_span: r_span })
+        placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, text_idx, col: scan_c, col_span: c_span, row: scan_r, row_span: r_span })
         if !is_col_flow && !is_dense {
             scan_c = scan_c + c_span
             if scan_c >= num_cols {
@@ -12572,7 +12786,7 @@ priv fn layout_grid_box_impl(
             let needs_min = min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.MinContent || min_k == TrackBreadthKind.MaxContent
             let needs_max = col_is_fit[c] || max_k == TrackBreadthKind.Auto || max_k == TrackBreadthKind.MinContent || max_k == TrackBreadthKind.MaxContent
             if !needs_min && !needs_max { continue }
-            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw)
+            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, texts.view_of(), cw)
             if min_k == TrackBreadthKind.MinContent {
                 col_w[c] = std.f64.max(col_w[c], item_min_c)
             } else if min_k == TrackBreadthKind.Auto {
@@ -12630,7 +12844,7 @@ priv fn layout_grid_box_impl(
             }
             if intr_min_cnt == 0u64 && intr_max_cnt == 0u64 { continue }
             let sp_gaps = if active_in_span > 1u64 { s_col_gap * (active_in_span - 1u64).to_f64() } else { 0.0 }
-            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw)
+            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, texts.view_of(), cw)
             let min_need = std.f64.max(0.0, item_min_auto - (sum_base + sp_gaps))
             if intr_min_cnt > 0u64 && min_need > 0.001 {
                 let add = min_need / intr_min_cnt.to_f64()
@@ -12796,40 +13010,45 @@ priv fn layout_grid_box_impl(
             span_w = span_w + eff_col_gap * (active_span_cnt - 1u64).to_f64()
         }
         item_span_ws.push(span_w)
-        let b = if p.is_anon_text {
-            let st_now = state.styled.pool.styles[sid.to_u64()]
-            let p_atoms: Vec<InlineAtom> = []
-            let txt = state.dom.node_text(p.node_id)
-            push_block_text_atoms(mut p_atoms, mut fonts, txt, st_now, sid, state.dom.nodes[p.node_id.to_u64()].pdf_tag_id, href, false)
-            let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, span_w), sid)
-            make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: span_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
-        } else {
-            let ps = state.styled.pool.styles[p.style_id.to_u64()]
-            let cm = resolve_margin(ps, span_w)
-            let ml_auto = ps.margin_left.is_auto()
-            let mr_auto = ps.margin_right.is_auto()
-            let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
-            let forced_w: Option<f64> = if ps.width.is_auto() {
-                let ipad = resolve_padding(ps, span_w)
-                let ibdr = resolve_border(ps)
-                let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
-                if !ml_auto && !mr_auto && (eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto) {
-                    // GRD-06: clamp stretched grid item width against min-width / max-width
-                    let raw_cw = std.f64.max(0.0, span_w - cm.left - cm.right - ihc)
-                    .Some(clamp_content_width_node(state, fonts, p.node_id, ps, raw_cw, span_w, ipad, ibdr, cm) + ihc)
+        let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let cm = resolve_margin(ps, span_w)
+        let ml_auto = ps.margin_left.is_auto()
+        let mr_auto = ps.margin_right.is_auto()
+        let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+        let forced_w: Option<f64> = if ps.width.is_auto() {
+            let ipad = resolve_padding(ps, span_w)
+            let ibdr = resolve_border(ps)
+            let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
+            if !ml_auto && !mr_auto && (eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto) {
+                // GRD-06: clamp stretched grid item width against min-width / max-width
+                let raw_cw = std.f64.max(0.0, span_w - cm.left - cm.right - ihc)
+                let clamped_c = if p.text_idx == GRID_ELEMENT {
+                    clamp_content_width_node(state, fonts, p.node_id, ps, raw_cw, span_w, ipad, ibdr, cm)
                 } else {
-                    let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
-                    let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
-                    let min_box = std.f64.max(0.0, iw.min_w - hm)
-                    let max_box = std.f64.max(min_box, std.f64.max(0.0, iw.max_w - hm) + 0.5)
-                    let fit_box = std.f64.min(std.f64.max(min_box, std.f64.max(0.0, span_w - hm)), max_box)
-                    let clamped_c = clamp_content_width_node(state, fonts, p.node_id, ps, std.f64.max(0.0, fit_box - ihc), span_w, ipad, ibdr, cm)
-                    .Some(clamped_c + ihc)
+                    clamp_content_width(ps, raw_cw, span_w, ipad, ibdr)
                 }
+                .Some(clamped_c + ihc)
             } else {
-                .None
+                let iw = measure_grid_item(state, fonts, p, texts.view_of())
+                let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
+                let min_box = std.f64.max(0.0, iw.min_w - hm)
+                let max_box = std.f64.max(min_box, std.f64.max(0.0, iw.max_w - hm) + 0.5)
+                let fit_box = std.f64.min(std.f64.max(min_box, std.f64.max(0.0, span_w - hm)), max_box)
+                let clamped_c = if p.text_idx == GRID_ELEMENT {
+                    clamp_content_width_node(state, fonts, p.node_id, ps, std.f64.max(0.0, fit_box - ihc), span_w, ipad, ibdr, cm)
+                } else {
+                    clamp_content_width(ps, std.f64.max(0.0, fit_box - ihc), span_w, ipad, ibdr)
+                }
+                .Some(clamped_c + ihc)
             }
+        } else {
+            .None
+        }
+        let b = if p.text_idx == GRID_ELEMENT {
             layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, forced_w)
+        } else {
+            let tag_id = state.dom.nodes[p.node_id.to_u64()].pdf_tag_id
+            build_text_pseudo_box(mut state, mut fonts, p.style_id, tag_id, texts[p.text_idx.to_u64()], span_w, child_avail_h, href, forced_w, .None)
         }
         item_boxes.push(.Some(move b))
     }
@@ -12958,25 +13177,25 @@ priv fn layout_grid_box_impl(
         for dr in 0..p.row_span {
             span_h = span_h + row_h[p.row + dr]
         }
-        let eff_align = if p.is_anon_text { s_align_items } else { resolve_item_align(s_align_items, ps.align_self) }
-        let ps_h_auto = p.is_anon_text || ps.height.is_auto()
-        let mt_auto = !p.is_anon_text && ps.margin_top.is_auto()
-        let mb_auto = !p.is_anon_text && ps.margin_bottom.is_auto()
-        let ml_auto = !p.is_anon_text && ps.margin_left.is_auto()
-        let mr_auto = !p.is_anon_text && ps.margin_right.is_auto()
-        let ps_j_self = if p.is_anon_text { JustifyItems.Auto } else { ps.justify_self }
-        let ps_pos = if p.is_anon_text { Position.Static } else { ps.position }
-        let ps_z = if p.is_anon_text { Z_INDEX_AUTO } else { ps.z_index }
+        let eff_align = resolve_item_align(s_align_items, ps.align_self)
+        let ps_h_auto = ps.height.is_auto()
+        let mt_auto = ps.margin_top.is_auto()
+        let mb_auto = ps.margin_bottom.is_auto()
+        let ml_auto = ps.margin_left.is_auto()
+        let mr_auto = ps.margin_right.is_auto()
+        let ps_j_self = ps.justify_self
+        let ps_pos = ps.position
+        let ps_z = ps.z_index
 
         // GRD-06 + GRD-08: suppress stretch when auto margins present; clamp stretched height to min/max-height
-        if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && ps_h_auto && !p.is_anon_text {
+        if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && ps_h_auto {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
             let raw_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - ivc)
             let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
             let target_h = std.f64.max(b.rect.h, clamped_h)
-            if target_h > b.rect.h + 0.01 && b.kind == BoxKind.Flex {
+            if target_h > b.rect.h + 0.01 && p.text_idx == GRID_ELEMENT && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || has_pct_height_child(state, p.node_id)) {
                 b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, .Some(b.rect.w), .Some(target_h))
             } else if target_h > b.rect.h + 0.01 {
                 stretch_box_height(mut state, mut fonts, mut b, target_h)
@@ -13005,9 +13224,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        if !p.is_anon_text {
-            apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
-        }
+        apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
         children_boxes.push(move b)
     }
 

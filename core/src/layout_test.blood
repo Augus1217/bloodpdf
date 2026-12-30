@@ -1371,6 +1371,51 @@ test "layout replaced svg and data-uri img preserve aspect ratio sizing" {
     assert lo.images.len() == 1u64
 }
 
+test "layout outermost svg sizes from percentage, missing and overridden width attributes" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      svg { display: block; }
+      #css { width: 50pt; height: auto; }
+      #ratio { width: 50%; height: auto; }
+    </style></head><body>
+      <svg id="full" viewBox="0 0 400 100" width="100%"></svg>
+      <svg id="half" viewBox="0 0 400 100" width="50%"></svg>
+      <svg id="bare" viewBox="0 0 400 100"></svg>
+      <svg id="strip" width="100%" height="40"></svg>
+      <svg id="none"></svg>
+      <svg id="negative" viewBox="0 0 400 100" width="-5"></svg>
+      <svg id="css" viewBox="0 0 400 100" width="100%"></svg>
+      <svg id="ratio" width="400" height="100"></svg>
+      <div style="height: 60pt"><svg id="both" viewBox="0 0 100 100" width="100%" height="100%"></svg></div>
+      <div style="display: flex"><div style="flex: 1"><svg id="flex" viewBox="0 0 200 50" width="100%"></svg></div><div style="flex: 1">x</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let expected: [(str, f64, f64); 10] = [
+        ("full", 400.0, 100.0), ("half", 200.0, 50.0), ("bare", 400.0, 100.0),
+        ("strip", 400.0, 30.0), ("none", 225.0, 112.5), ("css", 50.0, 12.5),
+        ("ratio", 200.0, 50.0), ("both", 400.0, 60.0), ("flex", 200.0, 50.0),
+        ("negative", 400.0, 100.0),
+    ]
+    for (id, w, h) in expected {
+        let b = lt_must_id(lo, id)
+        assert lt_approx(b.rect.w, w, 0.1)
+        assert lt_approx(b.rect.h, h, 0.1)
+    }
+}
+
+test "layout nested svg width does not become a CSS width" {
+    let html = """
+    <body style="margin: 0"><svg id="outer" viewBox="0 0 100 50" width="200pt">
+      <svg width="50%" height="10"><rect width="100%" height="10"/></svg>
+    </svg></body>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "outer").rect.w, 200.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "outer").rect.h, 100.0, 0.1)
+}
+
 test "layout inline svg cascades CSS fonts and advances spaced text in user units" {
     let html = """
     <html><head><style>
@@ -1422,6 +1467,106 @@ test "layout inline svg without viewBox keeps CSS pixel coordinates" {
         }
     }
     assert found
+}
+
+priv fn lt_svg_paths(lo: LayoutOutput, id: str) -> Vec<VectorPath> {
+    let out: Vec<VectorPath> = []
+    for cmd in lo.extras[lt_must_id(lo, id).extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawPath { path } { out.push(path.clone()) }
+    }
+    out
+}
+
+test "layout inline svg shapes take fill and stroke from the document cascade" {
+    let html = """
+    <html><head><style>
+      :root { --brand: #0a7f5a; }
+      .chart .bar { fill: var(--brand); }
+      .chart .bar.plan { fill: #d9dde3; }
+      .chart .line { fill: none; stroke: #1d2b36; stroke-width: 2.5; stroke-dasharray: 3 4; }
+      .chart g.faded { fill: #7c3aed; fill-opacity: .5; }
+      .chart .mix { fill: color-mix(in srgb, var(--brand) 50%, white); }
+      .chart .gone { display: none; }
+      .chart .wins { fill: orange; }
+      .chart .forced { fill: navy !important; }
+    </style></head><body><div class="chart">
+      <svg id="c" viewBox="0 0 100 100" width="100" height="100">
+        <rect class="bar" width="5" height="5"/>
+        <rect class="bar plan" width="5" height="5"/>
+        <path class="line" d="M0 0L9 9"/>
+        <g class="faded"><rect width="5" height="5"/><rect fill="red" width="5" height="5"/></g>
+        <rect class="mix" width="5" height="5"/>
+        <rect class="gone" width="5" height="5"/>
+        <rect class="wins" fill="blue" width="5" height="5"/>
+        <rect class="wins" style="fill: teal" width="5" height="5"/>
+        <rect class="forced" style="fill: teal" width="5" height="5"/>
+      </svg></div></body></html>
+    """
+    let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "c")
+    assert p.len() == 9
+    assert p[0].fill_color == .Some(Color.rgb(10, 127, 90))
+    assert p[1].fill_color == .Some(Color.rgb(217, 221, 227))
+    assert p[2].fill_color is .None
+    assert p[2].stroke_color == .Some(Color.rgb(29, 43, 54))
+    assert lt_approx(p[2].stroke_width, 2.5 * 0.75, 0.001)
+    assert p[2].dash_array.len() == 2
+    assert p[3].fill_color == .Some(Color.rgb(124, 58, 237)) && p[3].fill_opacity == 0.5
+    assert p[4].fill_color == .Some(Color.rgb(255, 0, 0)) && p[4].fill_opacity == 0.5
+    assert p[5].fill_color == .Some(Color.rgb(133, 191, 173))
+    assert p[6].fill_color == .Some(Color.rgb(255, 165, 0))
+    assert p[7].fill_color == .Some(Color.rgb(0, 128, 128))
+    assert p[8].fill_color == .Some(Color.rgb(0, 0, 128))
+}
+
+test "layout inline svg resolves var in attributes, currentColor and use instances" {
+    let html = """
+    <html><head><style>
+      :root { --brand: #0a7f5a; }
+      .icon { color: #b42318; fill: none; stroke: currentColor; }
+      .tint { fill: #112233; }
+    </style></head><body>
+      <svg id="vars" viewBox="0 0 90 10" width="90" height="10">
+        <rect width="5" height="5" fill="var(--brand)"/>
+        <rect width="5" height="5" fill="var(--missing, #ff8800)"/>
+        <rect width="5" height="5" fill="var(--missing)"/>
+        <defs><rect id="shape" width="5" height="5"/></defs>
+        <use href="#shape" class="tint"/><use href="#shape" fill="red"/>
+      </svg>
+      <svg id="icon" class="icon" viewBox="0 0 10 10" width="10" height="10"><path d="M0 0L9 9"/></svg>
+      <svg id="faded" style="opacity: .5" viewBox="0 0 10 10" width="10" height="10"><path d="M0 0L9 9" style="opacity: .5" opacity=".1"/></svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let p = lt_svg_paths(lo, "vars")
+    assert p.len() == 5
+    assert p[0].fill_color == .Some(Color.rgb(10, 127, 90))
+    assert p[1].fill_color == .Some(Color.rgb(255, 136, 0))
+    assert p[2].fill_color == .Some(Color.black())
+    assert p[3].fill_color == .Some(Color.rgb(17, 34, 51))
+    assert p[4].fill_color == .Some(Color.rgb(255, 0, 0))
+    let icon = lt_svg_paths(lo, "icon")
+    assert icon[0].fill_color is .None
+    assert icon[0].stroke_color == .Some(Color.rgb(180, 35, 24))
+    // The box paints the root's opacity. The path's style beats its attribute.
+    assert lt_svg_paths(lo, "faded")[0].fill_opacity == 0.5
+}
+
+test "layout svg gradient stops take stop-color from the document cascade" {
+    let html = """
+    <html><head><style>
+      :root { --end: #0a7f5a; }
+      .from { stop-color: #f2c14e; }
+      .to { stop-color: var(--end); stop-opacity: .5; }
+      .area { fill: url(#fade); }
+    </style></head><body><svg id="g" viewBox="0 0 10 10" width="10" height="10">
+      <linearGradient id="fade"><stop class="from" offset="0"/><stop class="to" offset="1"/></linearGradient>
+      <rect class="area" width="10" height="10"/>
+    </svg></body></html>
+    """
+    let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "g")
+    let .Some(g) = p[0].fill_gradient else { assert false; return }
+    assert g.stops[0].color == Color.rgb(242, 193, 78)
+    assert g.stops[1].color == Color.rgba(10, 127, 90, 128)
 }
 
 test "layout inline svg images share raster resources and fit their viewport" {
@@ -1748,6 +1893,95 @@ test "layout wave2 float left right inline wrapping clear and flow-root bfc cont
     assert cleared.rect.y >= 59.9
     // display: flow-root encloses floated & cleared children
     assert bfc.rect.h >= 80.0
+}
+
+test "layout flex container ::before and ::after are flex items" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; }
+      .row { display: flex; width: 300pt; column-gap: 10pt; }
+      .row > div { width: 100pt; }
+      #rule::before, #rule::after { content: ""; flex: 1; height: 2pt; background: #888; }
+      #order::before { content: ""; width: 20pt; height: 5pt; order: 1; margin-left: auto; }
+      #order::after { content: "x"; display: none; }
+      #stretch::before { content: ""; width: 6pt; background: #36c; }
+      #stretch > div { height: 40pt; }
+      #col { display: flex; flex-direction: column; width: 80pt; }
+      #col::before { content: ""; height: 6pt; background: #36c; }
+      #col > div { height: 10pt; }
+      #abs { position: relative; height: 30pt; }
+      #abs::before { content: ""; position: absolute; left: 0; top: 0; width: 40pt; height: 30pt; background: gold; }
+      #fit { display: inline-flex; column-gap: 5pt; }
+      #fit::before { content: ""; width: 10pt; height: 10pt; }
+      #fit > div { width: 30pt; }
+    </style></head><body>
+      <div id="rule" class="row"><div></div></div>
+      <div id="order" class="row"><div></div></div>
+      <div id="stretch" class="row"><div></div></div>
+      <div id="col"><div></div></div>
+      <div id="abs" class="row"><div id="first"></div></div>
+      <div id="fit"><div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let rule = lt_must_id(lo, "rule")
+    assert rule.children.len() == 3
+    for i in [0u64, 2u64] {
+        assert lt_approx(rule.children[i].rect.w, 90.0, 0.1)
+        assert lt_approx(rule.children[i].rect.h, 2.0, 0.1)
+    }
+    assert lt_approx(rule.children[1].rect.x - rule.rect.x, 100.0, 0.1)
+    let order = lt_must_id(lo, "order")
+    assert order.children.len() == 2
+    assert lt_approx(order.children[1].rect.x + order.children[1].rect.w, 300.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "stretch").children[0].rect.h, 40.0, 0.1)
+    let col = lt_must_id(lo, "col")
+    assert lt_approx(col.rect.h, 16.0, 0.1) && lt_approx(col.children[0].rect.w, 80.0, 0.1)
+    let abs = lt_must_id(lo, "abs")
+    assert abs.children.len() == 2
+    assert lt_approx(lt_must_id(lo, "first").rect.x, abs.rect.x, 0.1)
+    assert lt_approx(lt_must_id(lo, "fit").rect.w, 45.0, 0.1)
+}
+
+test "layout grid places ::before, ::after and bare text as grid items" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; }
+      #g { display: grid; grid-template-columns: 20pt 100pt; column-gap: 5pt; }
+      #g::before { content: "#"; }
+      #g::after { content: ""; height: 8pt; grid-column: 1 / 3; background: gold; }
+      #t { display: grid; }
+      #abs { display: grid; position: relative; }
+      #abs::before { content: ""; position: absolute; left: 0; top: 0; width: 40pt; height: 10pt; background: gold; }
+    </style></head><body>
+      <div id="g"><div id="body">body</div></div>
+      <div id="t">bare text</div>
+      <div id="abs"><div>x</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let g = lt_must_id(lo, "g")
+    assert g.children.len() == 3
+    assert lt_approx(lt_must_id(lo, "body").rect.x, g.rect.x + 25.0, 0.1)
+    assert lt_approx(g.children[2].rect.w, 125.0, 0.1) && lt_approx(g.children[2].rect.h, 8.0, 0.1)
+    assert lt_must_id(lo, "t").children.len() == 1 && lt_must_id(lo, "t").rect.h > 9.0
+    assert lt_must_id(lo, "abs").children.len() == 2
+}
+
+test "layout anonymous flex and grid text does not repeat its container box style" {
+    let html = """
+    <html><head><style>
+      body { margin: 0 }
+      #f, #g { border: 2pt solid red; background: #eee; padding: 4pt; color: #123456; margin: auto; }
+      #f { display: flex } #g { display: grid }
+    </style></head><body><div id="f">flex</div><div id="g">grid</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    for id in ["f", "g"] {
+        let st = lo.style_pool.styles[lt_must_id(lo, id).children[0].style_id.to_u64()]
+        assert st.border_top.width == 0.0 && st.background_color.is_transparent()
+        assert st.color == Color.rgb(18, 52, 86)
+    }
 }
 
 test "layout wave2 flexbox sum-grow-lt-1 freeze-redistribution align-content wrap-reverse and cross-auto-margin" {
@@ -2886,6 +3120,64 @@ test "layout calc-size column flex shrinks a nested column down to content" {
     assert lt_approx(lt_must_id(lo, "space").rect.h, 60.0, 0.01)
     assert lt_approx(lt_must_id(lo, "cell").rect.h, 60.0, 0.01)
     assert lt_approx(lt_must_id(lo, "filled").rect.h, 90.0, 0.01)
+}
+
+test "gh77 percentage heights in an auto-height block behave as auto" {
+    let lo = lt_run_layout("""
+    <!DOCTYPE html>
+    <style>
+      body { margin: 0 }
+      .tall { height: 250pt }
+      .short { height: 10pt }
+    </style>
+    <div id="h" style="height: 100%"><div id="nested" style="height: 100%"><div class="tall"></div><div class="tall"></div></div></div>
+    <div id="max" style="max-height: 100%"><div class="tall"></div><div class="tall"></div></div>
+    <div id="min" style="min-height: 100%"><div class="short"></div></div>
+    <div style="height: 200pt"><div id="definite" style="height: 50%"></div></div>
+    <div style="width: 100pt; aspect-ratio: 1"><div id="ratio" style="height: 50%"></div></div>
+    <div style="position: relative; height: 200pt">
+      <div style="position: absolute; top: 0; bottom: 0"><div id="inset" style="height: 50%"></div></div>
+      <div style="position: absolute; top: 0"><div id="abs_auto" style="height: 100%"><div class="short"></div></div></div>
+    </div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "h").rect.h, 500.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "nested").rect.h, 500.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "max").rect.h, 500.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "min").rect.h, 10.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "definite").rect.h, 100.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "ratio").rect.h, 50.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "inset").rect.h, 100.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "abs_auto").rect.h, 10.0, 0.01)
+
+    // With heights on html and body the page is a definite height for their children.
+    let root = lt_run_layout("""
+    <!DOCTYPE html>
+    <style>html, body { margin: 0; height: 100% }</style>
+    <div id="half" style="height: 50%"></div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(root, "half").rect.h, 200.0, 0.01)
+}
+
+test "gh77 leaves absolute boxes and stretched flex or grid items alone" {
+    let png = lt_make_rgb_png_data_uri(200u32, 1200u32)
+    let lo = lt_run_layout("""
+    <!DOCTYPE html>
+    <style>
+      body { margin: 0 }
+      .tall { height: 150pt; width: 40pt }
+      .cell { width: 100pt }
+    </style>
+    <div style="position: relative"><div class="tall"></div><div id="abs" style="position: absolute; top: 0; height: 100%; width: 20pt"></div></div>
+    <div style="display: flex"><div class="tall"></div><div class="cell"><div id="flex" style="height: 100%"></div></div></div>
+    <div style="display: grid; grid-template-columns: 40pt 100pt"><div class="tall"></div><div class="cell"><div id="grid" style="height: 100%"></div></div></div>
+    <div><img id="img" src="$png" style="max-height: 100%"></div>
+    """, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "abs").rect.h, 150.0, 0.01)
+    // Images are not sliced across pages, so they keep fitting the page.
+    assert lt_must_id(lo, "img").rect.h <= 600.01
+    // A flex or grid item can still receive a definite height, so its children keep the old rules.
+    assert lt_must_id(lo, "flex").rect.h >= 150.0
+    assert lt_must_id(lo, "grid").rect.h >= 150.0
 }
 
 test "layout column min height and cross axis stretch allocate free space to children" {
@@ -4038,6 +4330,25 @@ test "background tiles follow the final height of a cell and its absolute inset 
     assert lt_approx(lo.extras[cell.extra_id.to_u64()].background_tiles[0].height, cell.rect.h, 0.01)
 }
 
+test "percentage images can shrink with the flex column that supplies their width" {
+    let png = lt_make_rgb_png_data_uri(240u32, 120u32)
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { display: flex; width: 160pt }
+      section { flex: 0 1 50% }
+      img { display: block; width: 100% }
+    </style>
+    <main><section><img id="photo" src="$png"></section><section id="next">Next</section></main>
+    <main><section><img id="limited" style="width:180pt;max-width:100%" src="$png"></section><section>Next</section></main>
+    """, 400.0, 300.0)
+    let image = lt_must_id(lo, "photo")
+    assert lt_approx(image.rect.w, 80.0, 0.01)
+    assert lt_approx(image.rect.h, 40.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "limited").rect.w, 80.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "next").rect.x, 80.0, 0.01)
+}
+
 test "gh62 shrink-to-fit flex item and inline-block match img width transferred from max-height or height" {
     // 3:4 aspect ratio PNG (30px x 40px -> natural 22.5pt x 30pt; or 300x400 -> 225pt x 300pt)
     let png = lt_make_rgb_png_data_uri(300u32, 400u32)
@@ -4827,4 +5138,31 @@ test "wave6b multicol split block column-span balance column-break and non-empty
     <div id="mc" class="mc"><div>ONLY_ONE</div></div>
     """, 300.0, 400.0)
     assert lt_col_rules(lt_must_id(lo_empty, "mc"), lo_empty).is_empty()
+}
+
+test "SVG text inherits disabled ligatures and keeps fractional glyph advances" {
+    let fonts = FontRegistry.new()
+    let id = try {
+        fonts.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let dom = parse_html("""
+    <body><svg id="chart" style="width:200pt;height:60pt" viewBox="0 0 200 60">
+      <text x="0" y="16">AAAAAAAAAA</text>
+      <text x="0" y="32" font-variant-ligatures="normal">AAAAAAAAAA</text>
+    </svg></body>
+    """)
+    let sheet = parse_stylesheet("body { font-family:Test; font-size:10px; font-variant-ligatures:none }")
+    let styled = compute_styles(dom, sheet, 300.0, 300.0)
+    let lo = layout_document(move dom, move styled, mut fonts, 300.0, 300.0, 300.0, 300.0)
+    let svg = lt_must_id(lo, "chart")
+    let widths: Vec<f64> = []
+    for cmd in lo.extras[svg.extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawText { run } { widths.push(run.width) }
+    }
+    assert widths.len() == 2
+    assert lt_approx(widths[0], fonts.measure_text(id, "AAAAAAAAAA", 10.0, 0.0, FontLigatures.None), 0.0001)
+    assert lt_approx(widths[1], fonts.measure_text(id, "AAAAAAAAAA", 10.0, 0.0, FontLigatures.Normal), 0.0001)
+    assert widths[0] != widths[1]
 }
