@@ -96,6 +96,17 @@ pub struct LazyTableContext {
     edge_mru_b_id: u32
 }
 
+pub struct RelayoutContext {
+    dom: DomTree
+    node_style: Vec<u32>
+    before_styles: Map<u32, u32>
+    after_styles: Map<u32, u32>
+    viewport_w: f64
+    viewport_h: f64
+    initial_cb: Rect
+    named_page_dims: Vec<(str, f64, f64)>
+}
+
 pub struct LayoutOutput {
     pub root: LayoutBox
     pub fixed_boxes: Vec<LayoutBox>
@@ -106,6 +117,7 @@ pub struct LayoutOutput {
     pub images: Vec<DecodedImage>
     pub warnings: Vec<str>
     pub lazy_ctx: Option<LazyTableContext>
+    pub relayout_ctx: Option<RelayoutContext> = .None
 }
 
 @derive(Copy)
@@ -184,6 +196,7 @@ priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
     print_reflow: bool = false
+    record_relayout_nodes: bool = false
     next_inline_span_id: u32 = 1u32
     dom: DomTree
     styled: StyledTree
@@ -9294,10 +9307,11 @@ priv fn mc_split_block_at(
         return (.Some(move item), .None)
     }
     let rem_after = n - fit
-    if rem_after > 0u64 && rem_after < widows {
+    if rem_after > 0u64 && rem_after < widows && fit > orphans {
         let needed = widows - rem_after
-        if fit > needed && (fit - needed) >= orphans {
-            fit = fit - needed
+        let target = if fit > needed { std.num.max(orphans, fit - needed) } else { orphans }
+        if target < fit {
+            fit = target
         }
     }
     let all_kids = std.mem.take(mut item.children)
@@ -9374,6 +9388,7 @@ priv fn layout_multicol_segment(
     }
     let raw_h = flow_h
     let s = state.styled.pool.styles[sid.to_u64()]
+    let is_rtl = s.direction == Direction.Rtl
     let explicit_h_opt: Option<f64> = if !has_spanners {
         if s.height.resolve_opt(avail_h) is .Some(hh) { .Some(to_content_h(s, hh, pad, border)) } else { .None }
     } else {
@@ -9421,10 +9436,11 @@ priv fn layout_multicol_segment(
                 }
             }
             let remaining_after = total - (idx + fit)
-            if c_i + 1u64 < mc_cols && remaining_after > 0u64 && remaining_after < widows {
+            if c_i + 1u64 < mc_cols && remaining_after > 0u64 && remaining_after < widows && fit > orphans {
                 let needed = widows - remaining_after
-                if fit > needed && (fit - needed) >= orphans {
-                    fit = fit - needed
+                let target = if fit > needed { std.num.max(orphans, fit - needed) } else { orphans }
+                if target < fit {
+                    fit = target
                 }
             }
             col_counts.push(fit)
@@ -9490,7 +9506,8 @@ priv fn layout_multicol_segment(
             let (head_opt, tail_opt) = mc_split_block_at(mut state, move item, col_rem, !col_has_item)
             if head_opt is .Some(head) {
                 col_y = col_y + gap_y
-                let target_x = content_x + col_idx.to_f64() * (mc_col_w + mc_gap) + im.left
+                let vis_col = if is_rtl { mc_cols - 1u64 - col_idx } else { col_idx }
+                let target_x = content_x + vis_col.to_f64() * (mc_col_w + mc_gap) + im.left
                 shift_box_tree(mut state, mut head, target_x - head.rect.x, col_y - head.rect.y)
                 col_y = col_y + head.rect.h
                 max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
@@ -9543,7 +9560,8 @@ priv fn layout_multicol_segment(
             gap_y = 0.0
         }
         col_y = col_y + gap_y
-        let target_x = content_x + col_idx.to_f64() * (mc_col_w + mc_gap) + im.left
+        let vis_col = if is_rtl { mc_cols - 1u64 - col_idx } else { col_idx }
+        let target_x = content_x + vis_col.to_f64() * (mc_col_w + mc_gap) + im.left
         shift_box_tree(mut state, mut item, target_x - item.rect.x, col_y - item.rect.y)
         col_y = col_y + ih
         max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
@@ -9557,9 +9575,11 @@ priv fn layout_multicol_segment(
     if col_has_item && col_prev_mb > 0.0 {
         max_col_h = std.f64.max(max_col_h, (col_y - seg_top_y) + col_prev_mb)
     }
-    // PAG-19: Only emit column rules between NON-EMPTY adjacent columns (0..max_used_col)!
+    // PAG-19 & R2-PAG-09: Only emit column rules between NON-EMPTY adjacent columns (LTR or RTL)!
     if max_used_col > 0u64 && max_col_h > 0.0 {
-        for c in 0..max_used_col {
+        let rule_start = if is_rtl { mc_cols - 1u64 - max_used_col } else { 0u64 }
+        let rule_end = if is_rtl { mc_cols - 1u64 } else { max_used_col }
+        for c in rule_start..rule_end {
             let rx = content_x + c.to_f64() * (mc_col_w + mc_gap) + mc_col_w + mc_gap * 0.5
             col_rule_spans.push((rx, seg_top_y, seg_top_y + max_col_h))
         }
@@ -10725,6 +10745,16 @@ priv fn finish_block_child(
         return
     }
     let last_idx = f.children_boxes.len() - 1u64
+    if state.record_relayout_nodes {
+        let eidx = box_extra_ensure(mut f.children_boxes[last_idx], mut state.extras)
+        state.extras[eidx].node_id = .Some(cid)
+        if named_page_raw_dims(state, cid) is .Some(npd) {
+            state.extras[eidx].laid_page_w = npd.0
+        }
+    } else if named_page_raw_dims(state, cid) is .Some(npd) {
+        let eidx = box_extra_ensure(mut f.children_boxes[last_idx], mut state.extras)
+        state.extras[eidx].laid_page_w = npd.0
+    }
     if cs_disp == Display.ListItem {
         layout_block_apply_list_marker(
             mut state, mut fonts, cid, mut f.children_boxes[last_idx],
@@ -20484,7 +20514,7 @@ priv fn layout_table_section(
 // Master Element Dispatcher
 // ============================================================================
 
-priv fn named_page_transition(state: LayoutState, node_id: u32) -> Option<(f64, f64)> {
+priv fn named_page_raw_dims(state: LayoutState, node_id: u32) -> Option<(f64, f64)> {
     if state.named_page_dims.is_empty() {
         return .None
     }
@@ -20508,6 +20538,44 @@ priv fn named_page_transition(state: LayoutState, node_id: u32) -> Option<(f64, 
         }
     }
     .None
+}
+
+priv fn named_page_transition(state: LayoutState, node_id: u32) -> Option<(f64, f64)> {
+    let .Some((raw_w, raw_h)) = named_page_raw_dims(state, node_id) else {
+        return .None
+    }
+    // R2-PAG-12: Subtract horizontal border+padding+margin of any width:auto
+    // ancestor blocks between node_id and the page root; if an ancestor has an
+    // explicit non-auto width, keep that ancestor's constraint.
+    let inset_w = 0.0
+    let cur = state.dom.node_parent(node_id)
+    let depth: u32 = 0u32
+    while cur is .Some(aid) && depth < 64u32 {
+        depth += 1u32
+        if state.dom.nodes[aid.to_u64()].kind != NodeKind.Element {
+            cur = state.dom.node_parent(aid)
+            continue
+        }
+        let tag = state.dom.node_tag(aid)
+        if tag == "html" {
+            break
+        }
+        let asid = state.styled.node_style_id(aid)
+        let ast = state.styled.pool.styles[asid.to_u64()]
+        if !ast.width.is_auto() {
+            return .None
+        }
+        let abdr = resolve_border(ast)
+        let apad = resolve_padding(ast, raw_w)
+        let aml = if ast.margin_left.is_auto() { 0.0 } else { ast.margin_left.resolve(raw_w) }
+        let amr = if ast.margin_right.is_auto() { 0.0 } else { ast.margin_right.resolve(raw_w) }
+        inset_w = inset_w + abdr.left + abdr.right + apad.left + apad.right + aml + amr
+        if tag == "body" {
+            break
+        }
+        cur = state.dom.node_parent(aid)
+    }
+    .Some((std.f64.max(1.0, raw_w - inset_w), raw_h))
 }
 
 priv fn layout_element_push_non_block(
@@ -20726,6 +20794,18 @@ priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32) -> f6
             right = std.f64.max(right, print_overflow_right(child, state, depth + 1u32))
         }
     }
+    if style.has_any_transform() && b.rect.w > 0.0 {
+        let m = compose_style_transforms(style, b.rect)
+        let x0 = b.rect.x
+        let y0 = b.rect.y
+        let x1 = std.f64.max(b.rect.x + b.rect.w, right)
+        let y1 = b.rect.y + b.rect.h
+        let tx0 = m.a * x0 + m.c * y0 + m.e
+        let tx1 = m.a * x1 + m.c * y0 + m.e
+        let tx2 = m.a * x0 + m.c * y1 + m.e
+        let tx3 = m.a * x1 + m.c * y1 + m.e
+        right = std.f64.max(std.f64.max(tx0, tx1), std.f64.max(tx2, tx3))
+    }
     right
 }
 priv fn layout_warn_once(mut state: LayoutState, move message: str) -> () {
@@ -20747,6 +20827,7 @@ priv fn layout_document_impl(
     page_area: Option<(f64, f64)>,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
+    enable_relayout: bool = false,
 ) -> LayoutOutput {
     let body_id = dom_find_body(dom)
     let runs = TextRunPool.new()
@@ -20782,6 +20863,7 @@ priv fn layout_document_impl(
     state.runs = move runs
     state.named_page_dims = move named_page_dims
     state.lazy_tables_enabled = enable_lazy_tables
+    state.record_relayout_nodes = enable_relayout && !enable_lazy_tables
 
     let root_box = layout_block_box_inner(
         mut state,
@@ -20802,6 +20884,7 @@ priv fn layout_document_impl(
             let next = new_layout_state(move state.dom, move state.styled, move state.ext_images, viewport_w, viewport_h)
             next.initial_cb = fixed_page_area(w / scale, h / scale)
             next.print_reflow = true
+            next.record_relayout_nodes = state.record_relayout_nodes
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
             next.lazy_tables_enabled = enable_lazy_tables
@@ -20917,8 +21000,10 @@ priv fn layout_document_impl(
     ext_images = move state.ext_images
 
     report_unresolved_images(state.unresolved, mut state.warnings)
-    let lazy_ctx: Option<LazyTableContext> = if !state.lazy_sections.is_empty() {
-        .Some(LazyTableContext {
+    let lazy_ctx: Option<LazyTableContext> = .None
+    let relayout_ctx: Option<RelayoutContext> = .None
+    if !state.lazy_sections.is_empty() {
+        lazy_ctx = .Some(LazyTableContext {
             dom: move state.dom
             warnings: []
             node_style: move state.styled.node_style
@@ -20937,8 +21022,17 @@ priv fn layout_document_impl(
             edge_mru_b: state.edge_mru_b
             edge_mru_b_id: state.edge_mru_b_id
         })
-    } else {
-        .None
+    } else if state.record_relayout_nodes {
+        relayout_ctx = .Some(RelayoutContext {
+            dom: move state.dom
+            node_style: move state.styled.node_style
+            before_styles: move state.styled.before_styles
+            after_styles: move state.styled.after_styles
+            viewport_w
+            viewport_h
+            initial_cb: state.initial_cb
+            named_page_dims: move state.named_page_dims
+        })
     }
 
     LayoutOutput {
@@ -20951,7 +21045,72 @@ priv fn layout_document_impl(
         images: move state.images
         warnings: move state.warnings
         lazy_ctx: move lazy_ctx
+        relayout_ctx: move relayout_ctx
     }
+}
+
+pub fn relayout_box_at_width(
+    mut ctx: RelayoutContext,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    parent_content_x: f64,
+    parent_is_rtl: bool,
+    target_page_w: f64,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut fonts: FontRegistry,
+    images: [DecodedImage],
+) -> LayoutBox {
+    let styled = StyledTree {
+        pool: std.mem.replace(mut style_pool, StylePool.empty())
+        node_style: std.mem.take(mut ctx.node_style)
+        before_styles: std.mem.replace(mut ctx.before_styles, Map.new<u32, u32>())
+        after_styles: std.mem.replace(mut ctx.after_styles, Map.new<u32, u32>())
+    }
+    let state = new_layout_state(
+        std.mem.replace(mut ctx.dom, empty_dom_tree()),
+        move styled,
+        ImageCache.new(),
+        ctx.viewport_w,
+        ctx.viewport_h,
+    )
+    state.edges = std.mem.replace(mut edge_pool, EdgePool.empty())
+    state.runs = std.mem.replace(mut run_pool, TextRunPool.new())
+    state.extras = std.mem.take(mut extras)
+    state.initial_cb = ctx.initial_cb
+    state.named_page_dims = std.mem.take(mut ctx.named_page_dims)
+    state.record_relayout_nodes = true
+    for i in 0..images.len() {
+        state.images.push(images[i].clone())
+    }
+    let box = layout_element(mut state, mut fonts, node_id, avail_w, avail_h, "", .None)
+    let box_e = state.edges.edges[box.edges_id.to_u64()]
+    let child_x = if parent_is_rtl {
+        parent_content_x + avail_w - box_e.margin.right - box.rect.w
+    } else {
+        parent_content_x + box_e.margin.left
+    }
+    let dx = child_x - box.rect.x
+    if std.f64.abs(dx) > 0.001 {
+        shift_box_tree(mut state, mut box, dx, 0.0)
+    }
+    let eidx = box_extra_ensure(mut box, mut state.extras)
+    state.extras[eidx].node_id = .Some(node_id)
+    state.extras[eidx].laid_page_w = target_page_w
+
+    ctx.dom = move state.dom
+    ctx.node_style = move state.styled.node_style
+    ctx.before_styles = move state.styled.before_styles
+    ctx.after_styles = move state.styled.after_styles
+    ctx.named_page_dims = move state.named_page_dims
+    style_pool = move state.styled.pool
+    edge_pool = move state.edges
+    run_pool = move state.runs
+    extras = move state.extras
+    box
 }
 
 pub fn layout_document(
@@ -20998,6 +21157,27 @@ priv fn build_named_page_dims(sheet: Stylesheet, options: RenderOptions) -> Vec<
     named_dims
 }
 
+priv fn sheet_has_varying_page_widths(sheet: Stylesheet, options: RenderOptions) -> bool {
+    if sheet.page_rules.is_empty() {
+        return false
+    }
+    let (w0, _) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    let (w1, _) = resolve_page_content_area(sheet, options, 1u32, "", false)
+    if std.f64.abs(w1 - w0) > 0.5 { return true }
+    let (w2, _) = resolve_page_content_area(sheet, options, 2u32, "", false)
+    if std.f64.abs(w2 - w0) > 0.5 { return true }
+    for i in 0..sheet.page_rules.len() {
+        let pname = sheet.page_rules[i].name
+        if !pname.is_empty() {
+            let (nw1, _) = resolve_page_content_area(sheet, options, 1u32, pname, false)
+            if std.f64.abs(nw1 - w0) > 0.5 { return true }
+            let (nw2, _) = resolve_page_content_area(sheet, options, 2u32, pname, false)
+            if std.f64.abs(nw2 - w0) > 0.5 { return true }
+        }
+    }
+    false
+}
+
 pub fn layout_document_with_pages_and_cache(
     move dom: DomTree,
     move styled: StyledTree,
@@ -21011,6 +21191,7 @@ pub fn layout_document_with_pages_and_cache(
     options: RenderOptions,
 ) -> LayoutOutput {
     let named_dims = build_named_page_dims(sheet, options)
+    let varying = sheet_has_varying_page_widths(sheet, options)
     layout_document_impl(
         move dom,
         move styled,
@@ -21023,6 +21204,7 @@ pub fn layout_document_with_pages_and_cache(
         .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         false,
+        varying,
     )
 }
 
