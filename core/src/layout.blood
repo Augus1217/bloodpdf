@@ -17611,11 +17611,59 @@ priv struct TableStructure {
     num_cols: u64
 }
 
+// A ::before / ::after of a table, row group or row is a box of the table like loose text
+// (CSS 2.1 §17.2.1): it goes into an anonymous cell. It has no DOM node, so the child lists
+// the table structure is built from carry it as a marker id: TABLE_PSEUDO_BIT plus the
+// host's node id, plus TABLE_PSEUDO_AFTER_BIT for ::after.
+priv const TABLE_PSEUDO_BIT: u32 = 0x8000_0000u32
+priv const TABLE_PSEUDO_AFTER_BIT: u32 = 0x4000_0000u32
+
+priv fn table_pseudo_is_marker(id: u32) -> bool {
+    id != DOM_NONE && (id & TABLE_PSEUDO_BIT) != 0u32
+}
+
+priv fn table_pseudo_host(id: u32) -> u32 {
+    id & 0x3FFF_FFFFu32
+}
+
+// Style id of the in-flow ::before / ::after of `host`, if it makes a box. Out-of-flow ones
+// are not boxes of the table grid.
+priv fn table_pseudo_style(state: LayoutState, host: u32, is_before: bool) -> Option<u32> {
+    if host >= TABLE_PSEUDO_AFTER_BIT {
+        return .None
+    }
+    let sid_opt = if is_before { state.styled.before_style_id(host) } else { state.styled.after_style_id(host) }
+    let .Some(sid) = sid_opt else { return .None }
+    let ps = state.styled.pool.styles[sid.to_u64()]
+    if !ps.has_content || ps.display == Display.None || ps.position == Position.Absolute || ps.position == Position.Fixed {
+        return .None
+    }
+    .Some(sid)
+}
+
+// The children of a table part, with its ::before / ::after as markers.
+priv fn collect_table_part_children(state: LayoutState, host: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if table_pseudo_style(state, host, true).is_some() {
+        out.push(TABLE_PSEUDO_BIT | host)
+    }
+    if host != DOM_NONE {
+        collect_flattened_children_into(state, host, mut out, 0u32)
+    }
+    if table_pseudo_style(state, host, false).is_some() {
+        out.push(TABLE_PSEUDO_BIT | TABLE_PSEUDO_AFTER_BIT | host)
+    }
+    out
+}
+
 priv fn trim_ws_node_run(state: LayoutState, nodes: [u32]) -> (u64, u64) {
     let lo: u64 = 0u64
     let hi: u64 = nodes.len()
     while lo < hi {
         let nid = nodes[lo]
+        if table_pseudo_is_marker(nid) {
+            break
+        }
         let nk = state.dom.nodes[nid.to_u64()].kind
         if nk == NodeKind.Comment || (nk == NodeKind.Text && is_ascii_whitespace_only(state.dom.node_text(nid))) {
             lo = lo + 1u64
@@ -17625,6 +17673,9 @@ priv fn trim_ws_node_run(state: LayoutState, nodes: [u32]) -> (u64, u64) {
     }
     while hi > lo {
         let nid = nodes[hi - 1u64]
+        if table_pseudo_is_marker(nid) {
+            break
+        }
         let nk = state.dom.nodes[nid.to_u64()].kind
         if nk == NodeKind.Comment || (nk == NodeKind.Text && is_ascii_whitespace_only(state.dom.node_text(nid))) {
             hi = hi - 1u64
@@ -17660,8 +17711,11 @@ priv fn flush_anon_cell_run(
     if cur_col + 1u64 > max_cols {
         max_cols = cur_col + 1u64
     }
+    // The cell's node is its first DOM node, or the host of a lone ::before / ::after
+    // (a text node stands for its parent's style too).
+    let first_node = if table_pseudo_is_marker(pending[lo]) { table_pseudo_host(pending[lo]) } else { pending[lo] }
     row_cells.push(TableCellInfo {
-        node_id: pending[lo]
+        node_id: first_node
         col: cur_col.to_u32()
         colspan: 1u16
         rowspan: 1u16
@@ -17689,6 +17743,10 @@ priv fn collect_table_row_cells_from_nodes(
 
     for ci_cell in 0..flat_cells.len() {
         let cid = flat_cells[ci_cell]
+        if table_pseudo_is_marker(cid) {
+            pending_non_cell.push(cid)
+            continue
+        }
         let cn = state.dom.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Comment {
             continue
@@ -17825,6 +17883,10 @@ priv fn collect_table_rows_from_children(
     let in_non_row = false
     for i in 0..flat_rows.len() {
         let rk = flat_rows[i]
+        if table_pseudo_is_marker(rk) {
+            in_non_row = true
+            continue
+        }
         let rn = state.dom.nodes[rk.to_u64()]
         if rn.kind == NodeKind.Comment { continue }
         if rn.kind == NodeKind.Text {
@@ -17860,6 +17922,10 @@ priv fn collect_table_rows_from_children(
 
     for ri in 0..flat_rows.len() {
         let rk = flat_rows[ri]
+        if table_pseudo_is_marker(rk) {
+            pending_non_row.push(rk)
+            continue
+        }
         let rn = state.dom.nodes[rk.to_u64()]
         if rn.kind == NodeKind.Comment {
             continue
@@ -17902,7 +17968,7 @@ priv fn collect_table_rows_from_children(
             }
             let r_idx = rows_out.len()
             let rem = if total_row_slots > r_idx { total_row_slots - r_idx } else { 1u64 }
-            let flat_cells = collect_flattened_children(state, rk)
+            let flat_cells = collect_table_part_children(state, rk)
             let row_cells = collect_table_row_cells_from_nodes(
                 state, flat_cells.view_of(), r_idx, rem,
                 mut occ_rem, mut max_cols, mut anon_pool,
@@ -17946,7 +18012,7 @@ priv fn collect_table_group_rows(
     mut num_cols: u64,
     mut anon_pool: Vec<u32>,
 ) -> Vec<TableRowInfo> {
-    let flat_rows = collect_flattened_children(state, cid)
+    let flat_rows = collect_table_part_children(state, cid)
     collect_table_rows_from_children(state, flat_rows.view_of(), sec_collapsed, mut num_cols, mut anon_pool)
 }
 
@@ -17960,7 +18026,7 @@ priv fn is_table_section(tag_matches: bool, display: Display, section: Display) 
             && display != Display.TableFooterGroup)
 }
 
-priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableStructure {
+priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: [u32]) -> TableStructure {
     let caption_ids: Vec<u32> = []
     let col_hints: Vec<Length> = []
     let col_min_hints: Vec<Length> = []
@@ -17977,8 +18043,22 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
     let anon_pool: Vec<u32> = []
     let num_cols: u64 = 0u64
 
+    let child_ids: Vec<u32> = []
+    if table_pseudo_style(state, host, true).is_some() {
+        child_ids.push(TABLE_PSEUDO_BIT | host)
+    }
+    for idx in 0..table_child_ids.len() {
+        child_ids.push(table_child_ids[idx])
+    }
+    if table_pseudo_style(state, host, false).is_some() {
+        child_ids.push(TABLE_PSEUDO_BIT | TABLE_PSEUDO_AFTER_BIT | host)
+    }
     for idx in 0..child_ids.len() {
         let cid = child_ids[idx]
+        if table_pseudo_is_marker(cid) {
+            pending_loose.push(cid)
+            continue
+        }
         let cn = state.dom.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Comment {
             continue
@@ -18340,6 +18420,22 @@ priv fn measure_anon_cell_intrinsic(
     let line_max = 0.0
     for i in s_u..e_u {
         let nid = anon_pool[i]
+        if table_pseudo_is_marker(nid) {
+            let host = table_pseudo_host(nid)
+            let is_before = (nid & TABLE_PSEUDO_AFTER_BIT) == 0u32
+            let .Some(ps_sid) = table_pseudo_style(state, host, is_before) else { continue }
+            let ps = state.styled.pool.styles[ps_sid.to_u64()]
+            let iw = measure_generated_item(fonts, ps, eval_pseudo_content_ro(state, ps, ps.content.view_of(), host))
+            min_w = std.f64.max(min_w, iw.min_w)
+            if is_inline_level_display(ps.display) {
+                line_max = line_max + iw.max_w
+                max_w = std.f64.max(max_w, line_max)
+            } else {
+                line_max = 0.0
+                max_w = std.f64.max(max_w, iw.max_w)
+            }
+            continue
+        }
         let nk = state.dom.nodes[nid.to_u64()].kind
         if nk == NodeKind.Text {
             let iw = measure_text_node_intrinsic(state, fonts, nid)
@@ -18385,7 +18481,7 @@ priv fn measure_table_intrinsic(
     let h_margin = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
 
     let flat_kids = collect_flattened_children(state, node_id)
-    let ts = collect_table_structure(state, flat_kids.view_of())
+    let ts = collect_table_structure(state, node_id, flat_kids.view_of())
 
     let caption_min_w = 0.0
     for ci in 0..ts.caption_ids.len() {
@@ -18920,7 +19016,16 @@ priv fn layout_table_box_from_children(
     let tbl_bl = table_clamp_border_side(s.border_left)
     let tbl_br = table_clamp_border_side(s.border_right)
 
-    let ts = collect_table_structure(state, child_ids)
+    // The table's ::before is a box of an anonymous cell. Table parts do not go through
+    // counters_enter_node, which runs a ::before's counter operations for other boxes: run
+    // them here, before the cells are measured.
+    if table_pseudo_style(state, node_id, true) is .Some(bsid) {
+        let bps = state.styled.pool.styles[bsid.to_u64()].clone()
+        if !bps.counter_reset.is_empty() || !bps.counter_increment.is_empty() || !bps.counter_set.is_empty() {
+            counters_apply_ops(mut state, bps.counter_reset.view_of(), bps.counter_increment.view_of(), bps.counter_set.view_of(), state.counter_depth)
+        }
+    }
+    let ts = collect_table_structure(state, node_id, child_ids)
     let caption_ids = move ts.caption_ids
     let col_hints = move ts.col_hints
     let col_min_hints = move ts.col_min_hints
@@ -20602,6 +20707,65 @@ priv fn layout_anon_table_cell(
 
     for k in s_u..e_u {
         let nid = if use_single { cell.node_id } else { anon_pool[k] }
+        if table_pseudo_is_marker(nid) {
+            let host = table_pseudo_host(nid)
+            let is_before = (nid & TABLE_PSEUDO_AFTER_BIT) == 0u32
+            let .Some(ps_sid) = table_pseudo_style(state, host, is_before) else { continue }
+            let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
+            let host_disp = state.styled.pool.styles[state.styled.node_style_id(host).to_u64()].display
+            let host_is_table = host_disp == Display.Table || host_disp == Display.InlineTable
+            if is_before && !host_is_table
+                && (!ps.counter_reset.is_empty() || !ps.counter_increment.is_empty() || !ps.counter_set.is_empty())
+            {
+                // A row or row group's ::before: its counter operations run here (the
+                // table's own run in layout_table_box_from_children).
+                counters_apply_ops(mut state, ps.counter_reset.view_of(), ps.counter_increment.view_of(), ps.counter_set.view_of(), state.counter_depth)
+            }
+            if is_inline_level_display(ps.display) {
+                push_inline_pseudo_atoms(
+                    mut state, mut fonts, mut pending_inline, host, text_parent_sid, is_before,
+                    inner_avail, avail_h, -1.0, is_rtl, inherited_href, mut cap_word_start,
+                )
+                continue
+            }
+            if !is_before {
+                counters_apply_after_node(mut state, host)
+            }
+            if has_meaningful_inline_atoms(pending_inline.view_of()) {
+                if has_prev_block {
+                    cur_y = cur_y + prev_margin_strut.sum()
+                    has_prev_block = false
+                    prev_margin_strut = MarginStrut.zero()
+                }
+                let flush_atoms = std.mem.take(mut pending_inline)
+                let (lines, lh) = layout_inline_atoms(
+                    mut state, mut fonts, move flush_atoms, content_x, cur_y, inner_avail, text_parent_sid,
+                )
+                for lb in move lines { kids_out.push(move lb) }
+                cur_y = cur_y + lh
+                cap_word_start = true
+            } else {
+                pending_inline.truncate(0u64)
+            }
+            // A block-level one is a block of the anonymous cell, as wide as the cell.
+            let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), host)
+            let pm = resolve_margin(ps, inner_avail)
+            let fill_w: Option<f64> = if ps.width.is_auto() { .Some(std.f64.max(0.0, inner_avail - pm.left - pm.right)) } else { .None }
+            let inner = layout_pseudo_item_box(mut state, mut fonts, ps_sid, host, txt, inner_avail, avail_h, inherited_href, fill_w, .None)
+            let im = box_margin(inner, state.edges)
+            let y_adv = if has_prev_block {
+                MarginStrut.merge(prev_margin_strut, MarginStrut.from(im.top)).sum()
+            } else {
+                im.top
+            }
+            cur_y = cur_y + y_adv
+            shift_box_tree(mut state, mut inner, content_x + im.left - inner.rect.x, cur_y - inner.rect.y)
+            cur_y = cur_y + inner.rect.h
+            has_prev_block = true
+            prev_margin_strut = MarginStrut.from(im.bottom)
+            kids_out.push(move inner)
+            continue
+        }
         let nk = state.dom.nodes[nid.to_u64()].kind
         if nk == NodeKind.Comment {
             continue
