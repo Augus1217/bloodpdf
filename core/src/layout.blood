@@ -896,11 +896,14 @@ priv fn is_table_cell_node(dom: DomTree, node_id: u32, s: ComputedStyle) -> bool
         || dom.node_tag_is(node_id, "th")
 }
 
+// Where a table cell's extra height goes: above the content of bottom cells, around that of
+// middle ones, below that of the others. Chrome prints baseline cells (and the values that act
+// like baseline on cells) like top ones; see apply_row_baseline_alignment.
 priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     match va {
-        VerticalAlign.Top | VerticalAlign.Baseline => 0.0
+        VerticalAlign.Middle => extra_h * 0.5
         VerticalAlign.Bottom => extra_h
-        _ => extra_h * 0.5
+        _ => 0.0
     }
 }
 
@@ -958,85 +961,45 @@ priv fn cell_natural_content_h(b: LayoutBox, runs: TextRunPool, edges: EdgePool,
     top_in + bot_in
 }
 
-priv fn shift_cell_inflow_contents_y(mut state: LayoutState, mut cell_box: LayoutBox, dy: f64) -> () {
-    if dy <= 0.001 {
-        return
-    }
-    let rs = cell_box.run_start.to_u64()
-    for ri in 0..cell_box.run_len.to_u64() {
-        state.runs.shift_run(rs + ri, 0.0, dy)
-    }
-    for ch in mut cell_box.children {
-        let csid = ch.style_id.to_u64()
-        let is_abs = csid < state.styled.pool.styles.len()
-            && (state.styled.pool.styles[csid].position == Position.Absolute
-                || state.styled.pool.styles[csid].position == Position.Fixed)
-        if !is_abs {
-            shift_box_tree(mut state, mut ch, 0.0, dy)
-        }
-    }
+// Values that act like vertical-align: baseline on a table cell (CSS 2.1 §17.5.3: sub, super,
+// text-top, text-bottom and lengths do).
+priv fn cell_valign_is_baseline(va: VerticalAlign) -> bool {
+    va != VerticalAlign.Top && va != VerticalAlign.Middle && va != VerticalAlign.Bottom
 }
 
+// CSS 2.1 §17.5.3 puts the first line of each baseline-aligned cell of a row on the row baseline
+// (a cell without lines: the bottom of its content box), and the row is as tall as that needs.
+// Chrome's printed (fragmented) table layout sizes the row that way but leaves the cells' content
+// at their tops, like vertical-align: top, so only the row height changes here.
 priv fn apply_row_baseline_alignment(
     mut state: LayoutState,
     fonts: FontRegistry,
     tr: TableRowInfo,
-    mut cells: Vec<LayoutBox>,
+    cells: [LayoutBox],
     cur_rh: f64,
 ) -> f64 {
-    let nc = cells.len()
-    let has_base = for ci in 0..nc {
-        if ci < tr.cells.len() && tr.cells[ci].vertical_align == VerticalAlign.Baseline {
-            break true
-        }
-    } else {
-        false
-    }
-    if !has_base {
-        return cur_rh
-    }
-    let cell_asc: Vec<Option<f64>> = Vec.filled<Option<f64>>(nc, .None)
-    let cell_nat_h: Vec<f64> = Vec.filled<f64>(nc, 0.0)
-    let max_ascent = -1.0
-    let max_descent = 0.0
+    let nc = std.num.min(cells.len(), tr.cells.len())
+    let row_bl = -1.0
+    let below = 0.0
     for ci in 0..nc {
-        if ci >= tr.cells.len() || tr.cells[ci].vertical_align != VerticalAlign.Baseline {
+        if !cell_valign_is_baseline(tr.cells[ci].vertical_align) || tr.cells[ci].rowspan > 1u16 {
             continue
         }
         let cb = cells[ci]
         let nat_h = cell_natural_content_h(cb, state.runs, state.edges, state.styled.pool, fonts)
-        cell_nat_h[ci] = nat_h
-        if find_box_first_baseline(cb, state.runs, state.styled.pool, 0u32) is .Some(by) {
-            let asc = by - cb.rect.y
-            cell_asc[ci] = .Some(asc)
-            if asc > max_ascent {
-                max_ascent = asc
-            }
-            if tr.cells[ci].rowspan <= 1u16 {
-                let desc = std.f64.max(0.0, nat_h - asc)
-                if desc > max_descent {
-                    max_descent = desc
-                }
-            }
+        let ce = state.edges.edges[cb.edges_id.to_u64()]
+        let bl = if find_box_first_baseline(cb, state.runs, state.styled.pool, 0u32) is .Some(by) {
+            by - cb.rect.y
+        } else {
+            nat_h - ce.padding.bottom - ce.border.bottom
         }
+        row_bl = std.f64.max(row_bl, bl)
+        below = std.f64.max(below, std.f64.max(cb.rect.h, nat_h) - bl)
     }
-    if max_ascent < 0.0 {
+    if row_bl < 0.0 {
         return cur_rh
     }
-    let out_rh = std.f64.max(cur_rh, max_ascent + max_descent)
-    for ci in 0..nc {
-        if cell_asc[ci] is .Some(asc) {
-            let dy = max_ascent - asc
-            if dy > 0.01 {
-                shift_cell_inflow_contents_y(mut state, mut cells[ci], dy)
-                let needed_h = cell_nat_h[ci] + dy
-                if needed_h > cells[ci].rect.h {
-                    cells[ci].rect.h = needed_h
-                }
-            }
-        }
-    }
-    out_rh
+    std.f64.max(cur_rh, row_bl + below)
 }
 
 priv fn expand_cell_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
@@ -21909,7 +21872,7 @@ priv fn layout_table_row_cells(
         cells_out.push(move cb)
     }
     // TBL-07: true vertical-align: baseline alignment across cells in the row
-    cur_rh = apply_row_baseline_alignment(mut state, fonts, tr, mut cells_out, cur_rh)
+    cur_rh = apply_row_baseline_alignment(mut state, fonts, tr, cells_out.view_of(), cur_rh)
     if tr.node_id != DOM_NONE {
         let tr_sid = state.styled.node_style_id(tr.node_id)
         let tr_st = state.styled.pool.styles[tr_sid.to_u64()]
