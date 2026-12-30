@@ -2519,6 +2519,21 @@ priv fn break_after_punctuation(text: str, i: u64) -> bool {
         && !text_is_kinsoku_no_start(next) && !text_is_combining_mark(next)
 }
 
+// A line may break after the "-" at byte `i` of `text`, in a piece that starts at byte `start`:
+// not at the piece's start, and not before a space, another "-" or U+2060 WORD JOINER. As in
+// Chrome, "TEA-EG-250" may break after either hyphen, also before a digit. The inline splitter
+// and the min-content measure share this rule, so a cell's min-content width is its widest piece.
+priv fn layout_hyphen_breaks_after(text: str, start: u64, i: u64) -> bool {
+    if i <= start || i + 1u64 >= text.len() || text.byte(i) != 45u8 {
+        return false
+    }
+    let nxt = text.byte(i + 1u64)
+    if nxt == 32u8 || nxt == 9u8 || nxt == 10u8 || nxt == 45u8 {
+        return false
+    }
+    !(nxt >= 0x80u8 && layout_utf8_next(text, i + 1u64).0 == 0x2060u32)
+}
+
 // End of the piece that starts at `start` and stops at `sep` or the end of the text.
 priv fn ascii_byte_end(s: str, start: u64, sep: u8) -> u64 {
     let bytes: [u8] = s
@@ -2531,7 +2546,8 @@ priv fn ascii_byte_end(s: str, start: u64, sep: u8) -> u64 {
 // Whether the text has no other place to break a line: ASCII without a question mark.
 priv fn text_only_breaks_at_spaces(text: [u8]) -> bool {
     for i in 0..text.len() {
-        if text[i] >= 0x80u8 || text[i] == '?' { return false }
+        // "?" and "-" can end a piece too (break_after_punctuation, layout_hyphen_breaks_after)
+        if text[i] >= 0x80u8 || text[i] == '?' || text[i] == '-' { return false }
     }
     true
 }
@@ -2629,6 +2645,7 @@ priv fn measure_text_intrinsic(
                     }
                     if (cp == 63u32 || cp == 0x2013u32 || cp == 0x2014u32)
                         && break_after_punctuation(word, seg_e) { break }
+                    if cp == 45u32 && layout_hyphen_breaks_after(word, seg_s, seg_e - 1u64) { break }
                 }
                 if seg_e > seg_s {
                     let add_h = if shy {
@@ -4996,15 +5013,9 @@ priv fn push_text_atoms_impl(
             if cb == 32u8 || cb == 9u8 || (cb == 10u8 && preserve_nl) {
                 break
             }
-            if cb == 45u8 && i > start && i + 1u64 < n {
-                let nxt = text.byte(i + 1u64)
-                if nxt != 32u8 && nxt != 9u8 && nxt != 10u8 && nxt != 45u8 {
-                    let next_is_wj = nxt >= 0x80u8 && layout_utf8_next(text, i + 1u64).0 == 0x2060u32
-                    if !next_is_wj {
-                        i = i + 1u64
-                        break
-                    }
-                }
+            if layout_hyphen_breaks_after(text, start, i) {
+                i = i + 1u64
+                break
             }
             if cb == 63u8 && break_after_punctuation(text, i + 1u64) {
                 i += 1u64
