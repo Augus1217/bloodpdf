@@ -6284,3 +6284,66 @@ test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     assert lt_approx(lt_must_id(lo, "block").rect.h, 12.0, 0.1)
     assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }
+
+
+priv fn lt_clamp_glyphs_per_line(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>, mut counts: Vec<u64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let r = lo.run_pool.materialize(rs + ri)
+        let n: u64 = 0u64
+        for g in r.gids { if g == 1u16 { n = n + 1u64 } }
+        let found = false
+        for k in 0..ys.len() {
+            if lt_approx(ys[k], r.y, 0.5) {
+                counts[k] = counts[k] + n
+                found = true
+            }
+        }
+        if !found {
+            ys.push(r.y)
+            counts.push(n)
+        }
+    }
+    for i in 0..b.children.len() {
+        lt_clamp_glyphs_per_line(b.children[i], lo, mut ys, mut counts)
+    }
+}
+
+test "line-clamp keeps the words of its last line before the ellipsis with an embedded font" {
+    // Runs of embedded (non-standard-14) fonts keep no text by default; the last clamped
+    // line is cut for its ellipsis by that text, so it lost all its words.
+    let html = """
+    <style>body{margin:0;font-family:TestSans;font-size:10pt;line-height:14pt}
+      .c{width:120pt;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    </style>
+    <div id="cl" class="c">AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV</div>
+    """
+    let dom = parse_html(html)
+    let sheets: Vec<Stylesheet> = []
+    let next_order: u32 = 1000u32
+    for i in 0..dom.styles.len() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, 400.0, 300.0)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    let _ = next_order
+    let sheet = merge_stylesheets(sheets)
+    let styled = compute_styles(dom, sheet, 400.0, 300.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf(FontInput {
+            family: "TestSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 300.0, 400.0, 300.0)
+    let cl = lt_must_id(lo, "cl")
+    assert lt_approx(cl.rect.h, 28.0, 1.0)
+    let ys: Vec<f64> = []
+    let counts: Vec<u64> = []
+    lt_clamp_glyphs_per_line(cl, lo, mut ys, mut counts)
+    assert ys.len() >= 2u64
+    // every line drawn, the clamped (last) one included, still has its 'A' glyphs
+    for k in 0..counts.len() {
+        assert counts[k] > 0u64
+    }
+}
