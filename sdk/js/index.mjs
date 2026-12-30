@@ -1478,6 +1478,10 @@ export class BloodPdfEngine {
     let dateSlice = { ptr: 0, len: 0, allocLen: 0 };
     let langSlice = { ptr: 0, len: 0, allocLen: 0 };
     let addedPerCallAttachments = false;
+    let setPageTemplates = false;
+    let setDocOptions = false;
+    let setScale = false;
+    let renderInvoked = false;
     let trapped = false;
 
     try {
@@ -1499,10 +1503,10 @@ export class BloodPdfEngine {
       }
 
       if (perCallAttachments.length > 0) {
+        addedPerCallAttachments = true;
         for (const att of perCallAttachments) {
           this._registerAttachmentOnHandle(handle, att);
         }
-        addedPerCallAttachments = true;
       }
 
       htmlSlice = this._writeString(preparedHtml);
@@ -1511,6 +1515,7 @@ export class BloodPdfEngine {
       if (headerTemplate || footerTemplate) {
         headerSlice = this._writeString(headerTemplate);
         footerSlice = this._writeString(footerTemplate);
+        setPageTemplates = true;
         const set = Number(
           this._e.bloodpdf_set_page_templates(
             handle,
@@ -1528,6 +1533,7 @@ export class BloodPdfEngine {
       if ((creationDate || lang) && typeof this._e.bloodpdf_set_document_options === 'function') {
         dateSlice = this._writeString(creationDate);
         langSlice = this._writeString(lang);
+        setDocOptions = true;
         const setDoc = Number(
           this._e.bloodpdf_set_document_options(
             handle,
@@ -1548,15 +1554,17 @@ export class BloodPdfEngine {
         if (typeof this._e.bloodpdf_set_scale !== 'function') {
           throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_scale');
         }
-        const setScale = Number(this._e.bloodpdf_set_scale(handle, scale));
-        if (setScale < 0) {
+        setScale = true;
+        const setScaleRc = Number(this._e.bloodpdf_set_scale(handle, scale));
+        if (setScaleRc < 0) {
           const errMsg = this._readError(handle);
-          throw new BloodPdfError(errMsg || `bloodpdf_set_scale failed (${setScale})`, {
-            code: setScale,
+          throw new BloodPdfError(errMsg || `bloodpdf_set_scale failed (${setScaleRc})`, {
+            code: setScaleRc,
           });
         }
       }
 
+      renderInvoked = true;
       const rc = Number(
         this._e.bloodpdf_render(
           handle,
@@ -1646,10 +1654,23 @@ export class BloodPdfEngine {
         this._freeSlice(htmlSlice);
         if (perCallFonts && handle !== 0n) {
           this._e.bloodpdf_destroy(handle);
-        } else if (addedPerCallAttachments && handle !== 0n) {
-          this._e.bloodpdf_clear_attachments(handle);
-          for (const att of this._registeredAttachments) {
-            this._registerAttachmentOnHandle(handle, att);
+        } else if (handle !== 0n) {
+          if (addedPerCallAttachments) {
+            this._e.bloodpdf_clear_attachments(handle);
+            for (const att of this._registeredAttachments) {
+              this._registerAttachmentOnHandle(handle, att);
+            }
+          }
+          if (!renderInvoked) {
+            if (setPageTemplates) {
+              this._e.bloodpdf_set_page_templates(handle, 0, 0, 0, 0);
+            }
+            if (setDocOptions && typeof this._e.bloodpdf_set_document_options === 'function') {
+              this._e.bloodpdf_set_document_options(handle, 0, 0, 0, 0);
+            }
+            if (setScale && typeof this._e.bloodpdf_set_scale === 'function') {
+              this._e.bloodpdf_set_scale(handle, 1.0);
+            }
           }
         }
       }

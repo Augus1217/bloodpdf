@@ -333,7 +333,7 @@ def _infer_attachment_mime(name: str) -> str:
     return "application/octet-stream"
 
 
-def _normalize_attachment(item: PdfAttachment | Mapping[str, Any]) -> tuple[str, str, str, int, bytes]:
+def _normalize_attachment(item: PdfAttachment | Mapping[str, Any]) -> tuple[bytes, bytes, bytes, int, bytes]:
     if isinstance(item, PdfAttachment):
         name = item.name.strip()
         raw_data: Any = item.data
@@ -356,7 +356,8 @@ def _normalize_attachment(item: PdfAttachment | Mapping[str, Any]) -> tuple[str,
         data_bytes = bytes(raw_data)
     if not mime:
         mime = _infer_attachment_mime(name)
-    return (name, mime, desc, rel, data_bytes)
+    # Encode all UTF-8 metadata up front so invalid surrogates fail before any Wasm handle mutation.
+    return (name.encode("utf-8"), mime.encode("utf-8"), desc.encode("utf-8"), rel, data_bytes)
 
 
 def _load_default_wasm_bytes() -> bytes:
@@ -650,14 +651,15 @@ class Engine:
                 raise BloodPdfError(f"bloodpdf_clear_images failed ({rc})", code=rc)
 
     def _register_attachment_on_handle(
-        self, handle: int, att: tuple[str, str, str, int, bytes]
+        self, handle: int, att: tuple[bytes, bytes, bytes, int, bytes]
     ) -> int:
-        name, mime, desc, rel, data_bytes = att
-        name_ptr, name_len = self._write_bytes(name.encode("utf-8"))
-        mime_ptr, mime_len = self._write_bytes(mime.encode("utf-8"))
-        desc_ptr, desc_len = self._write_bytes(desc.encode("utf-8"))
-        data_ptr, data_len = self._write_bytes(data_bytes)
+        name_bytes, mime_bytes, desc_bytes, rel, data_bytes = att
+        name_ptr = name_len = mime_ptr = mime_len = desc_ptr = desc_len = data_ptr = data_len = 0
         try:
+            name_ptr, name_len = self._write_bytes(name_bytes)
+            mime_ptr, mime_len = self._write_bytes(mime_bytes)
+            desc_ptr, desc_len = self._write_bytes(desc_bytes)
+            data_ptr, data_len = self._write_bytes(data_bytes)
             rc = int(
                 self._funcs["bloodpdf_register_attachment"](
                     self._store,
@@ -778,6 +780,12 @@ class Engine:
 
         html_bytes = html.encode("utf-8")
         css_bytes = extra_css.encode("utf-8")
+        has_page_templates = bool(header_template or footer_template)
+        header_bytes = (header_template or "").encode("utf-8") if has_page_templates else b""
+        footer_bytes = (footer_template or "").encode("utf-8") if has_page_templates else b""
+        has_doc_options = bool(eff_date or eff_lang)
+        date_bytes = eff_date.encode("utf-8") if has_doc_options else b""
+        lang_bytes = eff_lang.encode("utf-8") if has_doc_options else b""
         per_call_fonts = bool(fonts)
 
         with self._lock:
@@ -790,6 +798,10 @@ class Engine:
             header_ptr = header_len = footer_ptr = footer_len = 0
             date_ptr = date_len = lang_ptr = lang_len = 0
             added_per_call_atts = False
+            set_page_templates = False
+            set_doc_options = False
+            set_scale = False
+            render_invoked = False
             try:
                 if per_call_fonts and fonts is not None:
                     for f in fonts:
@@ -804,16 +816,17 @@ class Engine:
                         self._register_attachment_on_handle(handle, att)
 
                 if per_call_atts:
+                    added_per_call_atts = True
                     for att in per_call_atts:
                         self._register_attachment_on_handle(handle, att)
-                    added_per_call_atts = True
 
                 html_ptr, html_len = self._write_bytes(html_bytes)
                 css_ptr, css_len = self._write_bytes(css_bytes)
 
-                if header_template or footer_template:
-                    header_ptr, header_len = self._write_bytes((header_template or "").encode("utf-8"))
-                    footer_ptr, footer_len = self._write_bytes((footer_template or "").encode("utf-8"))
+                if has_page_templates:
+                    header_ptr, header_len = self._write_bytes(header_bytes)
+                    footer_ptr, footer_len = self._write_bytes(footer_bytes)
+                    set_page_templates = True
                     rc = int(
                         self._funcs["bloodpdf_set_page_templates"](
                             self._store, handle, header_ptr, header_len, footer_ptr, footer_len
@@ -822,9 +835,10 @@ class Engine:
                     if rc < 0:
                         raise BloodPdfError(f"bloodpdf_set_page_templates failed ({rc})", code=rc)
 
-                if eff_date or eff_lang:
-                    date_ptr, date_len = self._write_bytes(eff_date.encode("utf-8"))
-                    lang_ptr, lang_len = self._write_bytes(eff_lang.encode("utf-8"))
+                if has_doc_options:
+                    date_ptr, date_len = self._write_bytes(date_bytes)
+                    lang_ptr, lang_len = self._write_bytes(lang_bytes)
+                    set_doc_options = True
                     rc = int(
                         self._funcs["bloodpdf_set_document_options"](
                             self._store, handle, date_ptr, date_len, lang_ptr, lang_len
@@ -836,11 +850,13 @@ class Engine:
                 if eff_scale != 1.0:
                     if "bloodpdf_set_scale" not in self._funcs:
                         raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_set_scale")
+                    set_scale = True
                     rc = int(self._funcs["bloodpdf_set_scale"](self._store, handle, eff_scale))
                     if rc < 0:
                         err_msg = self._read_error(handle)
                         raise BloodPdfError(err_msg or f"bloodpdf_set_scale failed ({rc})", code=rc)
 
+                render_invoked = True
                 rc = int(
                     self._funcs["bloodpdf_render"](
                         self._store,
@@ -902,10 +918,18 @@ class Engine:
                 self._free_slice(html_ptr, html_len)
                 if per_call_fonts and handle != 0:
                     self._funcs["bloodpdf_destroy"](self._store, handle)
-                elif added_per_call_atts and handle != 0:
-                    self._funcs["bloodpdf_clear_attachments"](self._store, handle)
-                    for att in self._registered_attachments:
-                        self._register_attachment_on_handle(handle, att)
+                elif handle != 0:
+                    if added_per_call_atts:
+                        self._funcs["bloodpdf_clear_attachments"](self._store, handle)
+                        for att in self._registered_attachments:
+                            self._register_attachment_on_handle(handle, att)
+                    if not render_invoked:
+                        if set_page_templates:
+                            self._funcs["bloodpdf_set_page_templates"](self._store, handle, 0, 0, 0, 0)
+                        if set_doc_options:
+                            self._funcs["bloodpdf_set_document_options"](self._store, handle, 0, 0, 0, 0)
+                        if set_scale and "bloodpdf_set_scale" in self._funcs:
+                            self._funcs["bloodpdf_set_scale"](self._store, handle, 1.0)
 
     def render(
         self,

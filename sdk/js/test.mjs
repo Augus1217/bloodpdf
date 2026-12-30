@@ -3496,6 +3496,57 @@ async function main() {
     }
   });
 
+  await test('Failed render cleans up per-call attachments and one-shot templates on shared handle', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = '<p>Clean JS tenant</p>';
+      const baseline = engine.render(html);
+
+      // 1. Mid-loop attachment registration error must not leak first attachment
+      const origReg = engine._registerAttachmentOnHandle.bind(engine);
+      let callCount = 0;
+      engine._registerAttachmentOnHandle = (handle, att) => {
+        callCount += 1;
+        if (callCount === 2) {
+          throw new BloodPdfError('simulated mid-loop failure', { code: -99 });
+        }
+        return origReg(handle, att);
+      };
+      try {
+        assert.throws(() => {
+          engine.render(html, {
+            attachments: [
+              { name: 'secret.txt', data: new TextEncoder().encode('TOP-SECRET') },
+              { name: 'second.txt', data: new TextEncoder().encode('FAIL') },
+            ],
+          });
+        }, BloodPdfError);
+      } finally {
+        engine._registerAttachmentOnHandle = origReg;
+      }
+      const afterAtt = engine.render(html);
+      assert.deepEqual(afterAtt, baseline);
+      assert.ok(!latin1.decode(afterAtt).includes('secret.txt'));
+
+      // 2. Failure after setPageTemplates must reset page templates before next call
+      const origExports = engine._e;
+      engine._e = { ...origExports, bloodpdf_set_document_options: () => -7 };
+      try {
+        assert.throws(() => {
+          engine.render(html, {
+            headerTemplate: '<div style="font-size:9pt">LEAKED-JS-HDR</div>',
+            lang: 'en-US',
+          });
+        }, BloodPdfError);
+      } finally {
+        engine._e = origExports;
+      }
+      assert.deepEqual(engine.render(html), baseline);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Bundler hygiene: sdk/js/index.mjs has no static repo-only ../../dist/bloodpdf.wasm URL literal (Turbopack/Vite)', async () => {
     const sdkSrc = readFileSync(join(repoRoot, 'sdk', 'js', 'index.mjs'), 'utf8');
     assert.ok(
