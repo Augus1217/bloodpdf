@@ -15,7 +15,7 @@
 
 **A fast, deterministic, SSRF-impossible HTML5 & CSS3 Paged Media to PDF 1.7 engine** — written in pure [Blood](https://blood-lang.org) (`caps: []`, zero `unsafe`, zero C dependencies, **0 WebAssembly host imports**).
 
-Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmltopdf` containers with a single sub-megabyte `.wasm` / native CLI binary featuring **Chrome 159 visual parity (`0.9983 SSIM`)**, **`O(1)` streaming memory**, and built-in **veraPDF-verified PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD / XRechnung), and PDF/UA-1** support across **Node.js, Browsers, Cloudflare Workers, Deno, Bun, Python, .NET, and CLI**.
+Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmltopdf` containers with a single **`1.6 MiB` (`598 KiB` Brotli)** `.wasm` / native CLI binary featuring **Chrome 159 visual parity (`0.9976 SSIM`, 30/30 cases)**, **`O(1)` streaming memory**, and built-in **veraPDF-verified PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD / XRechnung), and PDF/UA-1** support across **Node.js, Browsers, Cloudflare Workers, Deno, Bun, Python, .NET, and CLI**.
 
 > **Try it live in your browser (zero server calls):** **[ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/)** · [Mirror](https://ilyasakin.github.io/bloodpdf/) · [BloodPkg](https://bloodpkg.org/pkg/ilyasakin/bloodpdf/bloodpdf/)
 
@@ -25,11 +25,11 @@ Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmlto
 
 | Capability | `bloodpdf` (`caps: []`) | Headless Chrome / Puppeteer | WeasyPrint / `wkhtmltopdf` |
 |---|---|---|---|
-| **Artifact Footprint** | **< 1 MiB Wasm** (`1.5 MiB` Native CLI) | 400–1,500 MiB browser + OS deps | 80–250 MiB native C/Python stack |
-| **Cold Start** | **8–15 ms** | ~600 ms | 150–500 ms |
-| **100-Page Table Render** | **25–34 ms** (`51.5×` faster than warm Chrome) | 1,740 ms warm / 2,740 ms cold | 1,000–4,000 ms |
-| **Peak Memory** | **3.7–6.4 MiB** (`O(1)` streaming @ 1,001p) | 150–1,100+ MiB | 100–500+ MiB |
-| **Chrome 159 Visual Parity** | **`0.9983 SSIM`**, 100% page-count match | Native Blink | Divergent / legacy engine |
+| **Artifact Footprint** | **`1.6 MiB` Wasm (`598 KiB` Brotli)** (`2.7 MiB` Native CLI) | 400–1,500 MiB browser + OS deps | 80–250 MiB native C/Python stack |
+| **Cold Start** | **28–34 ms** | ~1,450 ms | 150–500 ms |
+| **100-Page Table Render** | **112 ms** (`24.5×` faster than warm Chrome) | 2,745 ms warm / 4,603 ms cold | 1,000–4,000 ms |
+| **Peak Memory** | **6.3–8.1 MiB** (`O(1)` streaming) | 150–1,166+ MiB | 100–500+ MiB |
+| **Chrome 159 Visual Parity** | **`0.9976 SSIM`** (`30/30` cases, 100% page-count match) | Native Blink | Divergent / legacy engine |
 | **SSRF & Local File Read** | **Mathematically impossible** (`caps: []`, 0 Wasm imports) | Full network & FS stack (SSRF risk) | Network/FS enabled by default |
 | **Memory Safety** | **0 `unsafe` blocks** (pure Blood) | Millions of LoC of C/C++ | C/C++ (Cairo, Pango, QtWebKit) |
 | **ISO PDF Standards** | **Built-in PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD), PDF/UA-1** | None natively | Partial / external post-processing |
@@ -167,7 +167,7 @@ bloodpdf invoice.html -o invoice-zugferd.pdf \
 
 | Area | Highlights | Docs |
 |---|---|---|
-| **HTML5 & CSS3 Layout** | Flexbox, CSS Grid, repeating `<thead>`/`<tfoot>` tables (`border-collapse`), multicol, floats, Color 4 (`oklch`/`oklab`/`color-mix()`), `:has()`, `@layer`, `var()`, `calc()`, `linear-gradient()`, `conic-gradient()`, `box-shadow`, `transform`, `opacity`, native form controls | [Feature Guide](docs/guide.md) |
+| **HTML5 & CSS3 Layout** | Flexbox, CSS Grid (`subgrid`), repeating `<thead>`/`<tfoot>` tables (`border-collapse`), multicol, floats, Color 4/5 (`oklch`/`oklab`/`color-mix()`/`light-dark()`), `:has()`, `@layer`, `@container`, `@property`, CSS Nesting, `var()`, `calc()`, `linear-gradient()`, `conic-gradient()`, `filter`, `mix-blend-mode`, `box-shadow`, `transform`, `opacity`, native form controls | [Feature Guide](docs/guide.md) |
 | **Paged Media & Print** | `@page` (`:first`/`:left`/`:right`), margin boxes (`counter(page)`/`counter(pages)`), Puppeteer-compatible `headerTemplate`/`footerTemplate`, `--scale` (`0.1`–`2.0`), `break-before`/`after`/`inside`, `orphans`/`widows`, `/Outlines` bookmarks, clickable links | [Feature Guide](docs/guide.md) |
 | **Typography & Scripts** | Pure-Blood `.ttf` & WOFF 1.0 subsetter (`Type0 / Identity-H` + `/ToUnicode`), OpenType GDEF/GSUB/GPOS shaping, Unicode 18.0 UAX #9 BiDi (Arabic/Persian RTL `0.9971 SSIM` & 14 world scripts), `COLR` v0/`CPAL` colour emoji, Presentation MathML (`<math>`) | [Feature Guide](docs/guide.md) |
 | **Media & Vector SVG** | Pure-Blood PNG (`176/176` PngSuite, alpha `/SMask`), zero-reencode JPEG/CMYK, BMP/GIF, persistent `registerImage` cache, native inline `<svg>` vectorizer | [Feature Guide](docs/guide.md) |
@@ -183,25 +183,25 @@ Reproducible benchmark comparing `bloodpdf` (Wasm & Native CLI) against Headless
 <!-- BENCHMARKS_START -->
 | Workload | Pages | `bloodpdf` Wasm (warm) | `bloodpdf` Native CLI (cold) | Headless Chrome (warm CDP) | Headless Chrome (cold CLI) | Speedup (Warm) |
 |---|---:|---:|---:|---:|---:|---:|
-| Enterprise SaaS Invoice (1p, USD/EUR + SVG QR) | 1 | **7.22 ms** | 8.60 ms | 60.8 ms | 597 ms | **8.4×** |
-| Executive Financial Report (multi-page + SVG charts) | 4 | **3.58 ms** | 7.94 ms | 74.9 ms | 586 ms | **20.9×** |
-| 50-Page Table Stress Test (2,150 rows) | 51 | **17.5 ms** | 15.7 ms | 775 ms | 1463 ms | **44.2×** |
-| 100-Page Table Stress Test (4,300 rows) | 101 | **33.8 ms** | 24.9 ms | 1740 ms | 2740 ms | **51.5×** |
+| Enterprise SaaS Invoice (1p, USD/EUR + SVG QR) | 1 | **20.0 ms** | 27.9 ms | 138 ms | 1447 ms | **6.9×** |
+| Executive Financial Report (multi-page + SVG charts) | 4 | **14.7 ms** | 25.0 ms | 167 ms | 1717 ms | **11.4×** |
+| 50-Page Table Stress Test (2,150 rows) | 51 | **56.3 ms** | 45.3 ms | 1551 ms | 3254 ms | **27.5×** |
+| 100-Page Table Stress Test (4,300 rows) | 101 | **112 ms** | 176 ms | 2745 ms | 4603 ms | **24.5×** |
 
 | Engine | Artifact Footprint | Cold Start | Peak RSS Memory | Wasm Imports / Attack Surface |
 |---|---:|---:|---:|---|
-| **`bloodpdf.wasm`** | **973.8 KiB** (431.0 KiB gz) | **14.7 ms** | **3.7–6.1 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
-| **`bloodpdf` Native CLI** | **1.5 MiB** | **8.60 ms** | **5.8 MiB** (6.3 MiB @ 1,001p / 170 ms) | Pure Blood core (`caps: []`) |
-| Headless Chrome | 1504.4 MiB | 597 ms | 1134.3 MiB | Full browser + network/FS stack (SSRF risk) |
+| **`bloodpdf.wasm`** | **1.6 MiB** (`597.5 KiB` br / `729.9 KiB` gz) | **34.1 ms** | **6.3 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
+| **`bloodpdf` Native CLI** | **2.7 MiB** | **27.9 ms** | **8.1 MiB** | Pure Blood core (`caps: []`) |
+| Headless Chrome | 1504.4 MiB | 1447 ms | 1166.6 MiB | Full browser + network/FS stack (SSRF risk) |
 
-> Measured on darwin arm64 (Apple M3 Pro), Node v24.24.0 (median of 5 warm Wasm / 3 CLI runs; all 5 IBM Plex UTF-8 TTF fonts loaded; full Flate compression enabled — optional `--no-compress` / `{ compress: false }` renders 51p in **14.4 ms** Wasm / **8.3 ms** CLI and 101p in **27.8 ms** Wasm / **14.6 ms** CLI).
+> Measured on darwin arm64 (Apple M3 Pro), Node v24.24.0 (median of 5 warm Wasm / 3 CLI runs; all 5 IBM Plex UTF-8 TTF fonts loaded; full Flate compression enabled).
 <!-- BENCHMARKS_END -->
 
 <!-- RELEASE_SIZES_START -->
 | Artifact | Raw | `gzip -9` | `brotli -Z` | Notes |
 |---|---:|---:|---:|---|
-| `dist/bloodpdf` | 1,574,085 B (1,537.2 KiB) | 821,214 B (802.0 KiB) | 631,942 B (617.1 KiB) | Native CLI binary (`arm64`) |
-| `dist/bloodpdf.wasm` | 997,190 B (973.8 KiB) | 441,346 B (431.0 KiB) | 359,765 B (351.3 KiB) | **0 host imports**, `caps: []`, zero `unsafe` |
+| `dist/bloodpdf` | 2,780,581 B (2,715.4 KiB) | 1,456,778 B (1,422.6 KiB) | 1,106,087 B (1,080.2 KiB) | Native CLI binary (`arm64`) |
+| `dist/bloodpdf.wasm` | 1,639,318 B (1,600.9 KiB) | 747,382 B (729.9 KiB) | 611,827 B (597.5 KiB) | **0 host imports**, `caps: []`, zero `unsafe` |
 <!-- RELEASE_SIZES_END -->
 
 ---
