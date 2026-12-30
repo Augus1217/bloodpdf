@@ -12528,6 +12528,7 @@ priv struct FlexItemInfo {
     flex_grow: f64
     flex_shrink: f64
     frozen: bool
+    unmeasured: bool = false
 }
 
 // Bare text in a flex or grid container becomes an anonymous item. It inherits
@@ -13106,6 +13107,10 @@ priv fn layout_flex_box_impl(
     let cross_gap = blink_layout_unit_trunc_pt(if is_row { eff_row_gap } else { eff_col_gap })
     let main_avail = if is_row { cw } else { definite_ch ?? 0.0 }
     let constrained_column = definite_ch.is_some() || s.calc_height.is_some() || s.max_height.resolve_opt(avail_h).is_some()
+    // Without a height to distribute, a column's items keep the size their own
+    // layout gives them. Measuring first would lay out every subtree twice,
+    // doubling again at each nested column.
+    let natural_column = !is_row && !constrained_column && s.min_height.resolve_opt(avail_h).is_none()
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -13216,6 +13221,7 @@ priv fn layout_flex_box_impl(
         let base_main = 0.0
         let min_main = 0.0
         let max_main = 1.0e9
+        let unmeasured = false
 
         if is_row {
             // Replaced <img> and inline <svg> with auto width transfer min/max-height through
@@ -13314,7 +13320,11 @@ priv fn layout_flex_box_impl(
             let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
-            let natural = if need_min || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none()) {
+            let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
+            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content
+                && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
+                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
+            let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
             } else {
                 v_ch
@@ -13366,11 +13376,30 @@ priv fn layout_flex_box_impl(
             flex_grow: cs_grow
             flex_shrink: cs_shrink
             frozen: false
+            unmeasured
         })
         dom_idx = dom_idx + 1u64
     }
 
     flex_try_push_pseudo_item(mut state, mut fonts, node_id, false, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
+
+    // Unmeasured items count as their padding and borders here. If negative
+    // margins pull the sum below zero, the column clamps to an empty height
+    // and shrinks its items after all, so their real heights are needed.
+    if natural_column {
+        let least = if items.len() > 1 { main_gap * (items.len() - 1).to_f64() } else { 0.0 }
+        for item in items { least += item.target_main + item.margin_main_start + item.margin_main_end }
+        if least < 0.0 {
+            for i in 0..items.len() {
+                if !items[i].unmeasured { continue }
+                let chrome = items[i].base_main
+                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href)
+                items[i].base_main = natural
+                items[i].base_content_main = std.f64.max(0.0, natural - chrome)
+                items[i].target_main = std.f64.max(chrome, natural)
+            }
+        }
+    }
 
     // Stable sort items by CSS `order`
     let n_items = items.len()
