@@ -18,7 +18,7 @@
 
 A **pure-Blood (`caps: []`) HTML5 + CSS3 Paged Media to PDF 1.7 rendering engine** with **zero `unsafe` blocks**, **zero C dependencies**, and **zero WebAssembly host imports** — achieving **`0.9983 SSIM` (Mean MAE `0.11`) Chrome 159 1:1 visual parity across 29 verification cases (including Arabic/Persian RTL `0.9971` and 14 world scripts `0.9920`)** and **`O(1)` streaming memory (`6.4 MiB` peak RSS at 1,001 pages / `4.3 MiB` in Wasm)** while replacing 400 MB+ Headless Chrome / Puppeteer containers with a single deterministic, **SSRF-impossible** sub-megabyte binary:
 
-- **Native CLI (`bloodpdf`)** — single static binary (`bloodpdf input.html -o out.pdf`, `--stdin`, `--css`, `--font`, `--page-size`, `--landscape`, `--no-compress`, `--tagged`, `--margin`, `--header-template`, `--footer-template`, `--json`)
+- **Native CLI (`bloodpdf`)** — single static binary (`bloodpdf input.html -o out.pdf`, `--stdin`, `--css`, `--font`, `--page-size`, `--scale`, `--landscape`, `--no-compress`, `--tagged`, `--pdf-standard`, `--pdfa`, `--attach`, `--lang`, `--creation-date`, `--margin`, `--header-template`, `--footer-template`, `--json`)
 - **Zero-Import WebAssembly (`bloodpdf.wasm`)** — runs identically in **Cloudflare Workers**, **Browsers**, **Node.js 20+**, **Deno**, and **Bun** with `WebAssembly.Module.imports(mod).length === 0`
 - **Multi-Language SDKs** — official **npm** (`bloodpdf`), **PyPI** (`bloodpdf`), **NuGet** (`BloodPdf`), and **Homebrew** (`ilyasakin/tap/bloodpdf`) packages producing **bit-for-bit identical SHA-256 PDFs**
 - **Live Browser Studio (`web/`)** — instant HTML/CSS-to-PDF editor with **13 global presets** and bundled SIL OFL 1.1 IBM Plex + lazy-loaded Noto Sans script UTF-8 fonts
@@ -193,11 +193,46 @@ const pdf = engine.render(html, {
 - The same options are `--header-template` / `--footer-template` in the CLI (paths to `.html` files), `header_template` / `footer_template` in Python and `HeaderTemplate` / `FooterTemplate` in .NET.
 - For text alone, `@page` margin boxes with `counter(page)` and `counter(pages)` work too.
 
+### ISO PDF Standards (PDF/A-2, PDF/A-3 / Factur-X / ZUGFeRD, PDF/UA-1)
+
+`bloodpdf` natively produces **veraPDF 1.30.0-verified** archival and accessible PDFs with **zero external dependencies** and **100% byte-for-byte determinism**:
+
+- **PDF/A-2 (`pdfa-2b`, `pdfa-2u`, `pdfa-2a`):** ISO 19005-2 long-term archiving with embedded sRGB IEC61966-2.1 ICC OutputIntent, lossless CMYK JPEG `/ICCBased` ICC profile, synchronized `/Info` ↔ uncompressed XMP metadata, mandatory embedded TrueType fonts (`forbid_std14`, zero `.notdef`), and complete `/ToUnicode` mappings.
+- **PDF/A-3 (`pdfa-3b`, `pdfa-3u`, `pdfa-3a`):** ISO 19005-3 with arbitrary embedded file attachments (`/EmbeddedFiles` + `/AF` + `/AFRelationship` + deterministic MD5 `/CheckSum`) and **automatic Factur-X 1.0 / ZUGFeRD 2.x / XRechnung** `pdfaExtension:schemas` + `fx:` XMP conformance detection (`MINIMUM`, `BASIC WL`, `BASIC`, `EN 16931`, `EXTENDED`, `XRECHNUNG`).
+- **PDF/UA-1 (`pdfua-1`):** ISO 14289-1 universal accessibility following a strict **"Accessible HTML = Accessible PDF/UA-1"** model — zero silent fabrication or mutation of headings, titles, languages, or alt text, full Chromium Blink-aligned WAI-ARIA 1.2 & AccName 1.2 precedence (`aria-labelledby` > `aria-label` > `alt`/`<svg><title>`/`alttext` > `title`, space-separated `role` fallback, `aria-level`, Presentation Role Conflict Resolution, `<table role="presentation">`), and actionable compliance warnings.
+
+```sh
+# Hybrid Factur-X / ZUGFeRD PDF/A-3a e-invoice
+bloodpdf invoice.html -o invoice-zugferd.pdf \
+  --pdf-standard pdfa-3a \
+  --lang de-DE \
+  --creation-date 2026-06-15T10:30:00+02:00 \
+  --font web/fonts/IBMPlexSans-Regular.ttf \
+  --font web/fonts/IBMPlexSans-Bold.ttf \
+  --attach factur-x.xml:factur-x.xml:text/xml:alternative
+
+# PDF/UA-1 accessible report
+bloodpdf report.html -o report-ua.pdf \
+  --pdf-standard pdfua-1 \
+  --font web/fonts/IBMPlexSans-Regular.ttf
+```
+
+> **Full Reference & Cookbook:** See **[`docs/pdf-standards.md`](docs/pdf-standards.md)** for CLI / JS / Python / .NET examples, Factur-X/ZUGFeRD XMP details, complete WAI-ARIA 1.2 & Blink precedence tables, veraPDF verification commands, and diagnostic warnings.
+
+### Print Scale (`--scale`)
+
+Scale document layout and rendering uniformly between **`0.1` and `2.0`** (default `1.0`), matching Chrome's `Page.printToPDF({ scale })` pixel-for-pixel:
+
+- CLI: `--scale 0.85`
+- JS/TS: `engine.render(html, { scale: 0.85 })`
+- Python: `engine.render(html, scale=0.85)`
+- .NET: `engine.Render(html, new RenderOptions { Scale = 0.85 })`
+
 ### Tagged PDFs
 
-Enable `--tagged` in the CLI, `{ tagged: true }` in JavaScript, `tagged=True` in Python or `new RenderOptions { Tagged = true }` in .NET. Tagging is off by default. It adds structure objects to the PDF and retains structure and content references until the end of the document, including when streaming large tables.
+Enable `--tagged` in the CLI, `{ tagged: true }` in JavaScript, `tagged=True` in Python or `new RenderOptions { Tagged = true }` in .NET (automatically enabled for `pdfa-2a`, `pdfa-3a`, and `pdfua-1`). Tagging is off by default for plain PDF 1.7. It adds `/StructTreeRoot` objects to the PDF and retains structure and content references until the end of the document, including when streaming large tables.
 
-Use semantic HTML, `<html lang="…">`, a document title, header cells with `scope`, and meaningful image `alt` text. Use `alt=""` for decorative images. The structure follows HTML order, which can differ from CSS paint order. Page margins, fixed header and footer landmarks, repeated table groups and decorative drawing operations are artifacts. Other fixed content appears once in the reading order. Authors should check the resulting reading order and descriptions. Tagging alone does not establish PDF/UA conformance.
+Use semantic HTML, `<html lang="…">`, a `<title>`, header cells with `scope`, meaningful image `alt` text (`alt=""` for decorative images), and standard WAI-ARIA attributes where needed. Page margins, fixed header and footer landmarks, repeated table groups, and decorative drawing operations are tagged as `/Artifact`. For full ISO 14289-1 conformance, pass `--pdf-standard pdfua-1` (see [`docs/pdf-standards.md`](docs/pdf-standards.md)).
 
 ---
 
@@ -211,7 +246,8 @@ Use semantic HTML, `<html lang="…">`, a document title, header cells with `sco
 | **Pagination & Navigation** | Smart page fragmentation, `break-before`/`break-after`/`break-inside: avoid`, `orphans`/`widows`, automatic PDF `/Outlines` bookmarks from `<h1>`–`<h6>`, clickable `/Annots` external `/URI` links and internal `#anchor` jumps |
 | **UTF-8 Typography** | Standard 14 PDF fonts **plus** pure-Blood TrueType (`.ttf`) SFNT parser, GSUB ligatures & minimal glyph subsetter emitting `Type0 / CIDFontType2 (Identity-H)` with `/W` widths and lossless `/ToUnicode` CMap — full Latin/Turkish (`ğüşiöçĞÜŞİÖÇ`, `₺`), EUR (`€`), GBP (`£`), JPY (`¥`), symbols (`—`, `•`, `✓`) render and copy-paste cleanly |
 | **Media & Vector Graphics** | Pure-Blood PNG decoder (all 5 scanline unfilters, color types 0/2/3/4/6, alpha `/SMask`, `gAMA` sRGB), zero-reencode JPEG `/DCTDecode` passthrough, crisp native **inline `<svg>` vectorizer** (`path` incl. arcs/Beziers, `rect`, `circle`, `ellipse`, `line`, `polygon`, `polyline`, `text`, `linearGradient`, `viewBox`, nested `transform`) |
-| **PDF 1.7 Writer** | Pure-Blood RFC 1951 DEFLATE (`FlateDecode`), exact byte-offset `xref` table, deterministic object IDs, `/ExtGState`, clipping paths, `/ShadingType 2` linear gradients |
+| **PDF 1.7 Writer** | Pure-Blood RFC 1951 DEFLATE (`FlateDecode`), exact byte-offset `xref` table, deterministic object IDs, `/ExtGState`, clipping paths, `/ShadingType 2` linear gradients, Type 6 Coons Patch `conic-gradient()` |
+| **ISO Standards & Accessibility** | **veraPDF 1.30.0-verified** **PDF/A-2b/2u/2a**, **PDF/A-3b/3u/3a** (with `/EmbeddedFiles`, `/AF`, `/AFRelationship` & automatic **Factur-X 1.0 / ZUGFeRD 2.x / XRechnung** XMP extension), **PDF/UA-1**, sRGB & CMYK ICC v2.1 profiles, synchronized `/Info` ↔ XMP metadata, Blink-precedence WAI-ARIA 1.2 & AccName 1.2 ([`docs/pdf-standards.md`](docs/pdf-standards.md)) |
 
 ---
 
