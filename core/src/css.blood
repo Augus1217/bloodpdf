@@ -6316,7 +6316,7 @@ priv fn css_build_dom_index_selective_offset(
         if s == "valign" || s == "cellpadding" || s == "border" || s == "rules" {
             has_table_pres_attr = true
         }
-        is_pres_attr.push(packed_str_has(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;", s))
+        is_pres_attr.push(packed_str_has(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;hspace;vspace;", s))
         if by_tag.lookup(s) is .Some(bi) {
             tag_bucket.push(bi)
         } else {
@@ -11746,6 +11746,16 @@ priv fn css_apply_matched_list(
     defined_custom_props
 }
 
+// A non-negative pixel count from an HTML attribute ("5", "5px", "5.5"); None for anything else.
+priv fn css_html_pixel_count(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    let num = if t.ends_with("px") { css_slice(t, 0, t.len() - 2) } else { t.clone() }
+    if css_parse_f64(num) is .Some(v) {
+        if v >= 0.0 { return .Some(v) }
+    }
+    .None
+}
+
 priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, idx: u32) {
     matched.push(CssMatchedDecl {
         priority_tier: 1
@@ -11882,6 +11892,9 @@ priv fn css_collect_presentational_decls(
     let hr_noshade = false
     let hr_color = ""
     let hr_align = ""
+    // Elements whose align attribute floats them or sets vertical-align (HTML Rendering §15.4.3)
+    let is_img_like = packed_str_has(";img;object;embed;iframe;", tag)
+        || (tag == "input" && std.text.ascii_lower_str((tree.node_get_attr(node_id, "type") ?? "").trim()) == "image")
     if node.data_len > 0 {
         let start = node.data_start.to_u64()
         let end = start + node.data_len.to_u64()
@@ -11889,7 +11902,7 @@ priv fn css_collect_presentational_decls(
         while ai < end && ai < tree.attrs.len() {
             let a = tree.attrs[ai]
             let aname: view str = tree.tag_pool[a.name_id.to_u64()]
-            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;", aname)
+            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;hspace;vspace;", aname)
             if pid >= 0 {
                 let aval = tree.attr_value(ai)
                 match pid {
@@ -11921,6 +11934,32 @@ priv fn css_collect_presentational_decls(
                             }
                         } else if tag == "hr" {
                             hr_align = al
+                        } else if is_img_like {
+                            // Chrome's HTMLElement::ApplyAlignmentAttributeToStyle
+                            let (fl, va) = match packed_str_idx(";left;right;top;middle;center;absmiddle;abscenter;bottom;baseline;texttop;absbottom;", al) {
+                                0 => ("left", "top")
+                                1 => ("right", "top")
+                                2 => ("", "top")
+                                3 => ("", "-webkit-baseline-middle")
+                                4 | 5 | 6 => ("", "middle")
+                                7 | 8 => ("", "baseline")
+                                9 => ("", "text-top")
+                                10 => ("", "bottom")
+                                _ => ("", "")
+                            }
+                            if !fl.is_empty() { css_push_pres_decl(mut matched, "float", fl, di); di += 1 }
+                            if va == "-webkit-baseline-middle" {
+                                // The box's middle sits on the baseline: with a pixel height
+                                // attribute that is a shift of half the height down.
+                                if css_html_pixel_count(tree.node_get_attr(node_id, "height") ?? "") is .Some(hpx) {
+                                    let off = 0.0 - hpx * 0.5
+                                    css_push_pres_decl(mut matched, "vertical-align", "${std.text.show(off)}px", di); di += 1
+                                } else {
+                                    css_push_pres_decl(mut matched, "vertical-align", "middle", di); di += 1
+                                }
+                            } else if !va.is_empty() {
+                                css_push_pres_decl(mut matched, "vertical-align", va, di); di += 1
+                            }
                         } else if al == "center" {
                             css_push_pres_decl(mut matched, "text-align", "-webkit-center", di); di += 1
                         } else if packed_str_has(";left;right;justify;", al) {
@@ -11985,6 +12024,19 @@ priv fn css_collect_presentational_decls(
                             }
                             if !has_table_border {
                                 css_push_pres_decl(mut matched, "border-style", "hidden", di); di += 1
+                            }
+                        }
+                    }
+                    14 | 15 => if is_img_like {
+                        // hspace / vspace: margins on both sides
+                        if css_html_pixel_count(aval) is .Some(sp) {
+                            let v = "${std.text.show(sp)}px"
+                            if pid == 14 {
+                                css_push_pres_decl(mut matched, "margin-left", v, di); di += 1
+                                css_push_pres_decl(mut matched, "margin-right", v, di); di += 1
+                            } else {
+                                css_push_pres_decl(mut matched, "margin-top", v, di); di += 1
+                                css_push_pres_decl(mut matched, "margin-bottom", v, di); di += 1
                             }
                         }
                     }
