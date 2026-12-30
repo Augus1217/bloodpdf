@@ -6240,12 +6240,17 @@ priv fn layout_inline_atoms_with_mut_floats(
     if src_atoms.is_empty() {
         return ([], 0.0)
     }
-    let fln_src_atoms: Vec<InlineAtom> = if first_line_sid is .Some(fln_sid) {
-        build_first_line_styled_atoms(state, mut fonts, src_atoms.view_of(), fln_sid)
+    // Lines hold indices into src_atoms. The ::first-line variants follow the
+    // originals there, and then the pieces of split words, hyphens and tabs.
+    let n = src_atoms.len()
+    let first_line_base: Option<u64> = if first_line_sid is .Some(fln_sid) {
+        let styled = build_first_line_styled_atoms(state, mut fonts, src_atoms.view_of(), fln_sid)
+        for sa in move styled { src_atoms.push(move sa) }
+        .Some(n)
     } else {
-        []
+        .None
     }
-    let atoms: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(src_atoms.len())
+    let placed: Vec<u64> = Vec.with_capacity<u64>(n)
 
     let resolved_indent = block_style.text_indent + (block_style.text_indent_pct / 100.0) * max_width
     let block_font_id = fonts.resolve(block_style.font_family, block_style.font_weight, block_style.font_style)
@@ -6269,9 +6274,8 @@ priv fn layout_inline_atoms_with_mut_floats(
     let line_ranges: Vec<(u64, u64, bool, f64, f64, f64, f64)> = []
     let line_open_at_start: Vec<Vec<OpenInlineRec>> = []
     let line_open_at_end: Vec<Vec<OpenInlineRec>> = []
-    let n = src_atoms.len()
     let src_pos: u64 = 0
-    let pending_rem: Option<InlineAtom> = .None
+    let pending_rem: Option<u64> = .None
     let line_idx: u64 = 0
     let probe_y = start_y
     let lb_open: Vec<OpenInlineRec> = []
@@ -6303,12 +6307,12 @@ priv fn layout_inline_atoms_with_mut_floats(
             break
         }
 
-        let use_fln = line_idx == 0u64 && !fln_src_atoms.is_empty()
+        let variant = if line_idx == 0u64 { first_line_base ?? 0u64 } else { 0u64 }
         let saved_src_pos = src_pos
-        let saved_pending_rem: Option<InlineAtom> = if pending_rem is .Some(sr) { .Some(sr.clone()) } else { .None }
+        let saved_pending_rem = pending_rem
         let saved_lb_open = lb_open.clone()
 
-        let line_start = atoms.len()
+        let line_start = placed.len()
         let line_start_open = lb_open.clone()
         let indent = if line_idx == 0u64 { resolved_indent } else { 0.0 }
         let (band_l, band_r) = float_band_edges(active_floats.view_of(), container_x, max_width, probe_y, probe_y + cur_probe_h)
@@ -6317,12 +6321,12 @@ priv fn layout_inline_atoms_with_mut_floats(
             let first_w = 0.0
             let can_split = false
             if pending_rem is .Some(rem) {
-                first_w = rem.width
+                first_w = src_atoms[rem].width
                 can_split = true
             } else {
                 let fp = src_pos
                 while fp < n {
-                    let fa_chk = if use_fln { fln_src_atoms[fp] } else { src_atoms[fp] }
+                    let fa_chk = src_atoms[variant + fp]
                     match fa_chk.kind {
                         InlineAtomKind.OpenInline { rec } => {
                             first_w = first_w + (if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l })
@@ -6379,10 +6383,8 @@ priv fn layout_inline_atoms_with_mut_floats(
 
         while pending_rem.is_some() || src_pos < n {
             let from_rem = pending_rem.is_some()
-            let a = match pending_rem {
-                .Some(rem) => rem.clone()
-                .None => if use_fln { fln_src_atoms[src_pos].clone() } else { src_atoms[src_pos].clone() }
-            }
+            let a_idx = pending_rem ?? (variant + src_pos)
+            let a = src_atoms[a_idx]
             if !from_rem {
                 if a.kind is InlineAtomKind.Float { node_id: fl_cid, float_kind: fl_k, clear_kind: fl_cl, href: fl_href } {
                     if src_pos >= placed_float_until {
@@ -6390,8 +6392,8 @@ priv fn layout_inline_atoms_with_mut_floats(
                         let (fl_box, flm, fl_outer_w, fl_outer_h) = build_float_box(
                             mut state, mut fonts, fl_cid, max_width, child_avail_h, fl_href,
                         )
-                        let has_line_content = for ci in line_start..atoms.len() {
-                            match atoms[ci].kind {
+                        let has_line_content = for ci in line_start..placed.len() {
+                            match src_atoms[placed[ci]].kind {
                                 InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak => {}
                                 _ => { break true }
                             }
@@ -6479,8 +6481,8 @@ priv fn layout_inline_atoms_with_mut_floats(
                             suppress_last_word_hyph = true
                         }
                     }
-                    if atom_wrap && !suppress_last_word_hyph && atoms.len() > line_start && (a.width == 0.0 || cur_w + a.width + clone_end_w <= line_limit + 0.01 || last_break_pos == line_start) {
-                        last_break_pos = atoms.len()
+                    if atom_wrap && !suppress_last_word_hyph && placed.len() > line_start && (a.width == 0.0 || cur_w + a.width + clone_end_w <= line_limit + 0.01 || last_break_pos == line_start) {
+                        last_break_pos = placed.len()
                         last_break_src_pos = src_pos + 1u64
                         last_break_hyphen_idx = if a.width > 0.0 { src_pos } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
                         last_break_open = lb_open.clone()
@@ -6490,16 +6492,16 @@ priv fn layout_inline_atoms_with_mut_floats(
                 }
                 if a.kind is InlineAtomKind.OpenInline { rec } {
                     // Record break opportunity BEFORE OpenInline if previous content ended with a break-after (e.g. Space before <span>)
-                    let cur_len = atoms.len()
+                    let cur_len = placed.len()
                     if cur_len > line_start {
                         let prev_idx = cur_len
                         let prev_allows = false
                         while prev_idx > line_start {
                             prev_idx = prev_idx - 1u64
-                            match atoms[prev_idx].kind {
+                            match src_atoms[placed[prev_idx]].kind {
                                 InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
                                 InlineAtomKind.Space { .. } | InlineAtomKind.SoftBreak => {
-                                    prev_allows = atoms[prev_idx].props.white_space != WhiteSpace.Nowrap && atoms[prev_idx].props.white_space != WhiteSpace.Pre
+                                    prev_allows = src_atoms[placed[prev_idx]].props.white_space != WhiteSpace.Nowrap && src_atoms[placed[prev_idx]].props.white_space != WhiteSpace.Pre
                                     break
                                 }
                                 _ => break
@@ -6515,16 +6517,14 @@ priv fn layout_inline_atoms_with_mut_floats(
                     let sw = if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l }
                     let ew = if rec.clone_dec { (if rec.is_rtl { rec.mar_l + rec.pad_l } else { rec.pad_r + rec.mar_r }) } else { 0.0 }
                     if cur_w + sw + clone_end_w + ew > line_limit + 0.01 && last_break_pos > line_start {
-                        while atoms.len() > last_break_pos {
-                            let _ = try { atoms.pop()? } catch { std.NotFound { .. } => break }
-                        }
+                        placed.truncate(last_break_pos)
                         src_pos = last_break_src_pos
                         lb_open = last_break_open.clone()
                         pending_rem = .None
                         break
                     }
                     let rec_copy = rec.clone()
-                    atoms.push(move a)
+                    placed.push(a_idx)
                     lb_open.push(move rec_copy)
                     cur_w = cur_w + sw
                     clone_end_w = clone_end_w + ew
@@ -6534,15 +6534,13 @@ priv fn layout_inline_atoms_with_mut_floats(
                 if a.kind is InlineAtomKind.CloseInline { span_id, pad_r, mar_r, pad_l, mar_l, clone_dec, is_rtl } {
                     let ew = if is_rtl { mar_l + pad_l } else { pad_r + mar_r }
                     if !clone_dec && cur_w + ew + clone_end_w > line_limit + 0.01 && last_break_pos > line_start {
-                        while atoms.len() > last_break_pos {
-                            let _ = try { atoms.pop()? } catch { std.NotFound { .. } => break }
-                        }
+                        placed.truncate(last_break_pos)
                         src_pos = last_break_src_pos
                         lb_open = last_break_open.clone()
                         pending_rem = .None
                         break
                     }
-                    atoms.push(move a)
+                    placed.push(a_idx)
                     if !lb_open.is_empty() && lb_open[lb_open.len() - 1u64].span_id == span_id {
                         let _ = try { lb_open.pop()? } catch { std.NotFound { .. } => break }
                     }
@@ -6563,22 +6561,26 @@ priv fn layout_inline_atoms_with_mut_floats(
                     let sp_adv = fonts.measure_text(a.font_id, " ", a.props.font_size, a.props.letter_spacing, a.props.ligatures) + a.props.word_spacing
                     tab_size * sp_adv
                 }
+                let tab = a.clone()
                 if tab_w <= 0.001 {
-                    a.width = 0.0
+                    tab.width = 0.0
                 } else {
                     let line_x_from_start = indent + cur_w
                     let next_stop = (std.f64.floor((line_x_from_start + 0.001) / tab_w) + 1.0) * tab_w
-                    a.width = std.f64.max(0.0, next_stop - line_x_from_start)
+                    tab.width = std.f64.max(0.0, next_stop - line_x_from_start)
                 }
+                a_idx = src_atoms.len()
+                src_atoms.push(move tab)
             }
+            let a = src_atoms[a_idx]
 
-            let cur_len = atoms.len()
+            let cur_len = placed.len()
             // Find the last content atom on this line (looking past intervening OpenInline/CloseInline)
             let prev_content_idx = cur_len
             let has_prev_content = false
             while prev_content_idx > line_start {
                 prev_content_idx = prev_content_idx - 1u64
-                match atoms[prev_content_idx].kind {
+                match src_atoms[placed[prev_content_idx]].kind {
                     InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
                     _ => { has_prev_content = true; break }
                 }
@@ -6587,7 +6589,7 @@ priv fn layout_inline_atoms_with_mut_floats(
             // TXT-06: Per-atom white-space wrapping (NOT gated by block_style alone!)
             let atom_allows_wrap = a.props.white_space != WhiteSpace.Nowrap && a.props.white_space != WhiteSpace.Pre
             let prev_allows_wrap = if has_prev_content {
-                let pws = atoms[prev_content_idx].props.white_space
+                let pws = src_atoms[placed[prev_content_idx]].props.white_space
                 pws != WhiteSpace.Nowrap && pws != WhiteSpace.Pre
             } else {
                 false
@@ -6597,7 +6599,7 @@ priv fn layout_inline_atoms_with_mut_floats(
             let break_allowed_before = if !has_prev_content {
                 false
             } else {
-                let prev = atoms[prev_content_idx]
+                let prev = src_atoms[placed[prev_content_idx]]
                 let prev_is_break_after = match prev.kind {
                     InlineAtomKind.Space { .. } | InlineAtomKind.SoftBreak => true
                     InlineAtomKind.Tab { .. } => true
@@ -6638,7 +6640,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                     prev_is_break_after && atom_allows_wrap && prev_allows_wrap
                 }
                 // Do not break between an OpenInline and its very first content atom (break belongs BEFORE OpenInline!)
-                let after_open = cur_len > line_start && (atoms[cur_len - 1u64].kind is InlineAtomKind.OpenInline { .. })
+                let after_open = cur_len > line_start && (src_atoms[placed[cur_len - 1u64]].kind is InlineAtomKind.OpenInline { .. })
                 ws_permits && !after_open
             }
 
@@ -6652,7 +6654,7 @@ priv fn layout_inline_atoms_with_mut_floats(
             // Account for boundary kerning when two adjacent Word atoms share a font (e.g. hyphen split)
             let boundary_kern = 0.0
             if cur_len > line_start {
-                let prev = atoms[cur_len - 1u64]
+                let prev = src_atoms[placed[cur_len - 1u64]]
                 if prev.font_id == a.font_id && prev.props.font_size == a.props.font_size {
                     match prev.kind {
                         InlineAtomKind.Word { text: pt } => {
@@ -6710,11 +6712,13 @@ priv fn layout_inline_atoms_with_mut_floats(
                     let rem_w = line_limit - cur_w - clone_end_w - boundary_kern
                     if split_word_atom_at_width(mut fonts, a, rem_w, cur_len == line_start) is .Some(pair) {
                         let (left_atom, right_atom) = move pair
-                        atoms.push(move left_atom)
+                        placed.push(src_atoms.len())
+                        src_atoms.push(move left_atom)
                         if !from_rem {
                             src_pos = src_pos + 1u64
                         }
-                        pending_rem = .Some(move right_atom)
+                        pending_rem = .Some(src_atoms.len())
+                        src_atoms.push(move right_atom)
                         break
                     }
                     if cur_len > line_start {
@@ -6725,21 +6729,25 @@ priv fn layout_inline_atoms_with_mut_floats(
                     break
                 }
                 if last_break_pos > line_start {
-                    while atoms.len() > last_break_pos {
-                        let _ = try { atoms.pop()? } catch { std.NotFound { .. } => break }
-                    }
+                    placed.truncate(last_break_pos)
                     src_pos = last_break_src_pos
                     lb_open = last_break_open.clone()
                     pending_rem = .None
                     if last_break_hyphen_idx != 0xFFFF_FFFF_FFFF_FFFFu64 {
                         let ha = src_atoms[last_break_hyphen_idx].clone()
                         ha.kind = InlineAtomKind.Word { text: "-" }
-                        let prev_i = atoms.len() - 1u64
-                        if atoms[prev_i].has_span_chrome && atoms[prev_i].span_style_id == ha.span_style_id {
-                            ha.span_pad_right = atoms[prev_i].span_pad_right
-                            atoms[prev_i].span_pad_right = 0.0
+                        let prev_i = placed.len() - 1u64
+                        let prev_atom = src_atoms[placed[prev_i]]
+                        if prev_atom.has_span_chrome && prev_atom.span_style_id == ha.span_style_id {
+                            // A copy, as retrying this line beside floats starts from the originals.
+                            let open_ended = prev_atom.clone()
+                            ha.span_pad_right = open_ended.span_pad_right
+                            open_ended.span_pad_right = 0.0
+                            placed[prev_i] = src_atoms.len()
+                            src_atoms.push(move open_ended)
                         }
-                        atoms.push(move ha)
+                        placed.push(src_atoms.len())
+                        src_atoms.push(move ha)
                     }
                     break
                 }
@@ -6748,11 +6756,13 @@ priv fn layout_inline_atoms_with_mut_floats(
                         let rem_w = line_limit - cur_w - clone_end_w - boundary_kern
                         if split_word_atom_at_width(mut fonts, a, rem_w, cur_len == line_start) is .Some(pair) {
                             let (left_atom, right_atom) = move pair
-                            atoms.push(move left_atom)
+                            placed.push(src_atoms.len())
+                            src_atoms.push(move left_atom)
                             if !from_rem {
                                 src_pos = src_pos + 1u64
                             }
-                            pending_rem = .Some(move right_atom)
+                            pending_rem = .Some(src_atoms.len())
+                            src_atoms.push(move right_atom)
                             break
                         }
                     }
@@ -6761,7 +6771,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                     }
                 }
             }
-            atoms.push(move a)
+            placed.push(a_idx)
             if from_rem {
                 pending_rem = .None
             } else {
@@ -6772,16 +6782,16 @@ priv fn layout_inline_atoms_with_mut_floats(
 
         // Trim trailing collapsible spaces, hanging pre-wrap spaces, & soft breaks from [line_start, line_end)
         // Preserve any trailing CloseInline atoms while trimming collapsible space immediately inside them!
-        let line_end = atoms.len()
-        let saved_closes: Vec<InlineAtom> = []
+        let line_end = placed.len()
+        let saved_closes: Vec<u64> = []
         while line_end > line_start {
-            match atoms[line_end - 1u64].kind {
+            match src_atoms[placed[line_end - 1u64]].kind {
                 InlineAtomKind.CloseInline { .. } => {
-                    saved_closes.push(atoms[line_end - 1u64].clone())
+                    saved_closes.push(placed[line_end - 1u64])
                     line_end = line_end - 1u64
                 }
                 InlineAtomKind.Space { collapsible, .. } => {
-                    if collapsible || (!hard_brk && atoms[line_end - 1u64].props.white_space == WhiteSpace.PreWrap) {
+                    if collapsible || (!hard_brk && src_atoms[placed[line_end - 1u64]].props.white_space == WhiteSpace.PreWrap) {
                         line_end = line_end - 1u64
                     } else {
                         break
@@ -6794,19 +6804,19 @@ priv fn layout_inline_atoms_with_mut_floats(
             }
         }
         if !saved_closes.is_empty() {
-            atoms.truncate(line_end)
+            placed.truncate(line_end)
             let sci = saved_closes.len()
             while sci > 0u64 {
                 sci = sci - 1u64
-                atoms.push(saved_closes[sci].clone())
+                placed.push(saved_closes[sci])
             }
-            line_end = atoms.len()
+            line_end = placed.len()
         }
 
         if line_end > line_start || hard_brk {
             let max_lh_est = std.f64.max(est_lh, hard_brk_lh)
             for k in line_start..line_end {
-                max_lh_est = std.f64.max(max_lh_est, atoms[k].line_height)
+                max_lh_est = std.f64.max(max_lh_est, src_atoms[placed[k]].line_height)
             }
             // R2-TXT-03: Re-probe float exclusions over the actual line box height (staircase float niche)
             if !active_floats.is_empty() && max_lh_est > cur_probe_h + 0.01 && staircase_retries < 8u32 && deferred_floats.is_empty() {
@@ -6814,9 +6824,9 @@ priv fn layout_inline_atoms_with_mut_floats(
                     active_floats.view_of(), container_x, max_width, probe_y, probe_y + max_lh_est,
                 )
                 if actual_bl > band_l + 0.01 || actual_br < band_l + band_w - 0.01 {
-                    atoms.truncate(line_start)
+                    placed.truncate(line_start)
                     src_pos = saved_src_pos
-                    pending_rem = move saved_pending_rem
+                    pending_rem = saved_pending_rem
                     lb_open = move saved_lb_open
                     cur_probe_h = max_lh_est
                     staircase_retries = staircase_retries + 1u32
@@ -6845,8 +6855,6 @@ priv fn layout_inline_atoms_with_mut_floats(
     if line_ranges.is_empty() {
         return ([], 0.0)
     }
-    src_atoms = []
-    fln_src_atoms = []
 
     // Build TextLine LayoutBoxes for each line
     let total_lines_all = line_ranges.len()
@@ -6873,8 +6881,8 @@ priv fn layout_inline_atoms_with_mut_floats(
     let bs_plaintext = block_style.unicode_bidi == UnicodeBidi.Plaintext
     let block_base_rtl = if block_style.dir_auto && !bs_plaintext {
         let auto_cps: Vec<u32> = []
-        for ai in 0..atoms.len() {
-            if atoms[ai].kind is InlineAtomKind.Word { text } {
+        for ai in 0..placed.len() {
+            if src_atoms[placed[ai]].kind is InlineAtomKind.Word { text } {
                 push_str_cps(mut auto_cps, text)
             }
         }
@@ -6895,7 +6903,7 @@ priv fn layout_inline_atoms_with_mut_floats(
     // and `unicode-bidi: plaintext` computes each paragraph's base direction independently.
     let line_is_rtl: Vec<bool> = Vec.filled<bool>(total_lines, block_base_rtl)
     let para_levels: Vec<u8> = []
-    let atom_cp_starts: Vec<u64> = Vec.filled<u64>(atoms.len(), 0xFFFF_FFFF_FFFF_FFFFu64)
+    let atom_cp_starts: Vec<u64> = Vec.filled<u64>(placed.len(), 0xFFFF_FFFF_FFFF_FFFFu64)
     let any_para_bidi = false
     let p_line_s: u64 = 0u64
     while p_line_s < total_lines {
@@ -6909,7 +6917,7 @@ priv fn layout_inline_atoms_with_mut_floats(
         for lp in p_line_s..(p_line_e + 1u64) {
             let (pls, ple, _, _, _, _, _) = line_ranges[lp]
             for ak in pls..ple {
-                if atoms[ak].kind is InlineAtomKind.Word { text } {
+                if src_atoms[placed[ak]].kind is InlineAtomKind.Word { text } {
                     if !para_has_rtl_or_ctrl && (text_has_rtl_chars(text) || text_has_bidi_controls(text)) {
                         para_has_rtl_or_ctrl = true
                     }
@@ -6941,7 +6949,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                 let (pls, ple, _, _, _, _, _) = line_ranges[lp]
                 for ak in pls..ple {
                     atom_cp_starts[ak] = base_off + p_cps.len()
-                    match atoms[ak].kind {
+                    match src_atoms[placed[ak]].kind {
                         InlineAtomKind.Word { text } | InlineAtomKind.Space { text, .. } => {
                             push_str_cps(mut p_cps, text)
                         }
@@ -6996,7 +7004,7 @@ priv fn layout_inline_atoms_with_mut_floats(
         let any_sub_sup = false
 
         for k in ls..le {
-            let a = atoms[k]
+            let a = src_atoms[placed[k]]
             if a.kind is InlineAtomKind.SoftBreak { continue }
             if a.kind is InlineAtomKind.OpenInline { rec } {
                 line_w = line_w + (if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l })
@@ -7037,7 +7045,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                 prev_word_idx = 0xFFFF_FFFF_FFFF_FFFFu64
             } else if a.kind is InlineAtomKind.Word { .. } {
                 if prev_word_idx != 0xFFFF_FFFF_FFFF_FFFFu64
-                    && (word_ends_cjk_expand(atoms[prev_word_idx]) || word_starts_cjk_expand(a))
+                    && (word_ends_cjk_expand(src_atoms[placed[prev_word_idx]]) || word_starts_cjk_expand(a))
                 {
                     cjk_opps = cjk_opps + 1u64
                 }
@@ -7081,10 +7089,10 @@ priv fn layout_inline_atoms_with_mut_floats(
             if space_count > 0u64 {
                 let ka = ls
                 while ka + 1u64 < le {
-                    if atoms[ka].kind is InlineAtomKind.Word { text: wt }
-                        && atoms[ka + 1u64].kind is InlineAtomKind.Space { .. }
-                        && atoms[ka].font_id == atoms[ka + 1u64].font_id
-                        && atoms[ka].props.font_size == atoms[ka + 1u64].props.font_size
+                    if src_atoms[placed[ka]].kind is InlineAtomKind.Word { text: wt }
+                        && src_atoms[placed[ka + 1u64]].kind is InlineAtomKind.Space { .. }
+                        && src_atoms[placed[ka]].font_id == src_atoms[placed[ka + 1u64]].font_id
+                        && src_atoms[placed[ka]].props.font_size == src_atoms[placed[ka + 1u64]].props.font_size
                         && !wt.is_empty()
                     {
                         let lb = wt.byte(wt.len() - 1u64)
@@ -7092,10 +7100,10 @@ priv fn layout_inline_atoms_with_mut_floats(
                             let ch_s = wt[(wt.len() - 1u64)..wt.len()].clone()
                             let pair_s = ch_s.clone()
                             pair_s.push(" ")
-                            let fid_k = atoms[ka].font_id
-                            let fs_k = atoms[ka].props.font_size
-                            let ls_k = atoms[ka].props.letter_spacing
-                            let lig_k = atoms[ka].props.ligatures
+                            let fid_k = src_atoms[placed[ka]].font_id
+                            let fs_k = src_atoms[placed[ka]].props.font_size
+                            let ls_k = src_atoms[placed[ka]].props.letter_spacing
+                            let lig_k = src_atoms[placed[ka]].props.ligatures
                             let pw_k = fonts.measure_text(fid_k, pair_s, fs_k, ls_k, lig_k)
                             let cw_k = fonts.measure_text(fid_k, ch_s, fs_k, ls_k, lig_k)
                             let sw_k = fonts.measure_text(fid_k, " ", fs_k, ls_k, lig_k)
@@ -7144,7 +7152,7 @@ priv fn layout_inline_atoms_with_mut_floats(
         let need_bidi = cur_is_rtl || bs_bidi_override
         if !need_bidi && any_para_bidi {
             for bk in ls..le {
-                if atoms[bk].kind is InlineAtomKind.Word { text }
+                if src_atoms[placed[bk]].kind is InlineAtomKind.Word { text }
                     && (text_has_rtl_chars(text) || text_has_bidi_controls(text))
                 {
                     need_bidi = true
@@ -7160,7 +7168,7 @@ priv fn layout_inline_atoms_with_mut_floats(
 
         if need_bidi {
             emit_bidi_line_atoms(
-                mut state, mut fonts, atoms.view_of(), ls, le, cur_is_rtl,
+                mut state, mut fonts, src_atoms.view_of(), placed.view_of(), ls, le, cur_is_rtl,
                 para_levels.view_of(), atom_cp_starts.view_of(),
                 start_opens, end_opens,
                 start_x, extra_space_w, emit_ctx, mut line_children, mut line_run_indices,
@@ -7184,7 +7192,7 @@ priv fn layout_inline_atoms_with_mut_floats(
             }
 
             while k < le {
-                let a = atoms[k]
+                let a = src_atoms[placed[k]]
                 match a.kind {
                     InlineAtomKind.OpenInline { rec } => {
                         pen_x = pen_x + rec.mar_l
@@ -7225,7 +7233,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                     InlineAtomKind.Word { .. } | InlineAtomKind.Space { .. } => {
                         if extra_cjk_w > 0.0 && (a.kind is InlineAtomKind.Word { .. })
                             && prev_emit_word_k != 0xFFFF_FFFF_FFFF_FFFFu64
-                            && (word_ends_cjk_expand(atoms[prev_emit_word_k]) || word_starts_cjk_expand(a))
+                            && (word_ends_cjk_expand(src_atoms[placed[prev_emit_word_k]]) || word_starts_cjk_expand(a))
                         {
                             pen_x = pen_x + extra_cjk_w
                         }
@@ -7255,7 +7263,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                         let seg_pen_x = run_start_x + (if run_chrome { run_pad_l } else { 0.0 })
 
                         while k < le {
-                            let cur = atoms[k]
+                            let cur = src_atoms[placed[k]]
                             if cur.kind is InlineAtomKind.SoftBreak {
                                 k = k + 1u64
                                 continue
@@ -7270,7 +7278,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                                 InlineAtomKind.Word { text } => {
                                     if extra_cjk_w > 0.0 && (!txt.is_empty() || !justified_chrome_segs.is_empty())
                                         && prev_emit_word_k != 0xFFFF_FFFF_FFFF_FFFFu64
-                                        && (word_ends_cjk_expand(atoms[prev_emit_word_k]) || word_starts_cjk_expand(cur))
+                                        && (word_ends_cjk_expand(src_atoms[placed[prev_emit_word_k]]) || word_starts_cjk_expand(cur))
                                     {
                                         if run_chrome && run_props.emoji_gid == 0 {
                                             seg_pen_x = seg_pen_x + extra_cjk_w
@@ -7412,9 +7420,9 @@ priv fn layout_inline_atoms_with_mut_floats(
                                 )
                             }
                         } else if k < le {
-                            match atoms[k].kind {
+                            match src_atoms[placed[k]].kind {
                                 InlineAtomKind.Space { .. } => {
-                                    pen_x = pen_x + atoms[k].width + extra_space_w
+                                    pen_x = pen_x + src_atoms[placed[k]].width + extra_space_w
                                     prev_emit_word_k = 0xFFFF_FFFF_FFFF_FFFFu64
                                     k = k + 1u64
                                 }
@@ -7905,6 +7913,7 @@ priv fn emit_bidi_line_atoms(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     atoms: [InlineAtom],
+    placed: [u64],
     ls: u64,
     le: u64,
     is_rtl: bool,
@@ -7924,7 +7933,7 @@ priv fn emit_bidi_line_atoms(
     let lk = le
     while lk > ls {
         lk = lk - 1u64
-        match atoms[lk].kind {
+        match atoms[placed[lk]].kind {
             InlineAtomKind.SoftBreak | InlineAtomKind.HardBreak | InlineAtomKind.Float { .. }
             | InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
             InlineAtomKind.Space { .. } | InlineAtomKind.Tab { .. } => {
@@ -7973,7 +7982,7 @@ priv fn emit_bidi_line_atoms(
 
     for k in ls..le {
         let cp0 = atom_cp_starts[k]
-        match atoms[k].kind {
+        match atoms[placed[k]].kind {
             InlineAtomKind.OpenInline { rec } => {
                 opened_on_line.push(rec.span_id)
                 cur_spans.push(rec.clone())
@@ -8018,7 +8027,7 @@ priv fn emit_bidi_line_atoms(
                     ci = ci + 1u64
                     while p < tn && ci < para_levels.len() {
                         let cur_lv = if ci >= l1_tail_start { base_lv } else { para_levels[ci] }
-                        if cur_lv != seg_lv && atoms[k].props.emoji_gid == 0 { break }
+                        if cur_lv != seg_lv && atoms[placed[k]].props.emoji_gid == 0 { break }
                         let (_, st) = layout_utf8_next(text, p)
                         p = p + st
                         ci = ci + 1u64
@@ -8036,7 +8045,7 @@ priv fn emit_bidi_line_atoms(
     let sn = segs.len()
     while si < sn {
         let sg = segs[si]
-        let a = atoms[sg.atom_idx]
+        let a = atoms[placed[sg.atom_idx]]
         let sg_spans = span_stacks[sg.span_stack_idx].clone()
         if a.kind is InlineAtomKind.AtomicBox { .. } {
             vis_items.push(BidiVisItem { level: sg.level, anc_spans: move sg_spans, kind: BidiVisItemKind.Atomic { atom_idx: sg.atom_idx } })
@@ -8083,7 +8092,7 @@ priv fn emit_bidi_line_atoms(
             let cs = segs[si]
             if cs.level != run_lv { break }
             if !span_stack_ids_eq(span_stacks[cs.span_stack_idx].view_of(), sg_spans.view_of()) { break }
-            let cur = atoms[cs.atom_idx]
+            let cur = atoms[placed[cs.atom_idx]]
             if cur.kind is InlineAtomKind.AtomicBox { .. } || cur.kind is InlineAtomKind.Tab { .. } { break }
             if (run_props.emoji_gid != 0 && !txt.is_empty()) || !same_inline_atom_group(cur, run_font, a.props, run_href, run_chrome, run_span_sid, run_dec_sid, run_pfs, run_rel_dx, run_rel_dy, a.tag_id) {
                 break
@@ -8244,9 +8253,9 @@ priv fn emit_bidi_line_atoms(
             BidiVisItemKind.Atomic { atom_idx } => {
                 if !chrome_stack.is_empty() {
                     let top = chrome_stack.len() - 1u64
-                    pen_x = emit_atomic_inline_atom(mut state, atoms[atom_idx], pen_x, ctx, mut chrome_stack[top].children)
+                    pen_x = emit_atomic_inline_atom(mut state, atoms[placed[atom_idx]], pen_x, ctx, mut chrome_stack[top].children)
                 } else {
-                    pen_x = emit_atomic_inline_atom(mut state, atoms[atom_idx], pen_x, ctx, mut line_children)
+                    pen_x = emit_atomic_inline_atom(mut state, atoms[placed[atom_idx]], pen_x, ctx, mut line_children)
                 }
             }
             BidiVisItemKind.Gap { width } => {
