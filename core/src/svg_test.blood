@@ -1586,7 +1586,11 @@ test "an SVG image without a viewBox is stretched from its own size" {
 }
 
 test "var() in a presentation attribute falls back without a stylesheet" {
-    assert svg_test_fills("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='var(--a, #121746)'/></svg>") == [Color.rgb(18, 23, 70)]
+    for call in ["var(--a, #121746)", "VAR(--a,#121746)"] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='${call}'/></svg>") == [Color.rgb(18, 23, 70)]
+    }
+    // The opacity of the root still counts.
+    assert svg_test_fills("<svg viewBox='0 0 9 9' opacity='0'><rect width='9' height='9' fill='var(--a, red)'/></svg>").is_empty()
 }
 
 test "switch paints the first element whose conditions hold" {
@@ -1598,5 +1602,29 @@ test "switch paints the first element whose conditions hold" {
     ] {
         assert svg_test_fills("<svg viewBox='0 0 9 9'><switch> ${skipped}<g>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
     }
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><g requiredExtensions='http://www.w3.org/1999/xhtml'>${red}</g></svg>") == [rgb]
     assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
+}
+
+priv fn svg_test_clip_ops(markup: str) -> u64 {
+    let reg = FontRegistry.new()
+    let n: u64 = 0
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.ClipPath { ops, .. } { n += ops.len() }
+    }
+    n
+}
+
+test "conditions also hold for clip shapes and a switch can be clipped by its bounding box" {
+    let shape = "<rect width='9' height='9' fill='red' clip-path='url(#c)'/>"
+    let one = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/></clipPath>$shape</svg>")
+    let skipped = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/><rect x='5' width='4' height='4' systemLanguage='sv'/></clipPath>$shape</svg>")
+    assert one > 0u64 && one == skipped
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><switch>${shape.replace("url(#c)", "none")}</switch></g></svg>") == [Color.rgb(255, 0, 0)]
+}
+
+test "the size of an SVG image follows its units and font size" {
+    let (dom, root) = svg_parse_mini_dom("<svg font-size='20' width='6em' height='5pc'></svg>")
+    assert svg_intrinsic_size(dom, root ?? 0u32).width == 90.0
+    assert svg_intrinsic_size(dom, root ?? 0u32).height == 60.0
 }
