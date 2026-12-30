@@ -3935,6 +3935,18 @@ priv fn ot_collect_script_feat_lookups(
     out
 }
 
+priv const OT_GSUB_MAX_NESTED_RECS: u64 = 64
+priv const OT_GSUB_MAX_MULT_GLYPHS: u64 = 32
+priv const OT_GSUB_MAX_ITEMS: u64 = 32768
+
+priv fn ot_gsub_initial_budget(item_len: u64) -> u32 {
+    if item_len > 16384 {
+        return 1_048_576u32
+    }
+    let scaled = item_len.to_u32() * 64u32
+    if scaled < 2048u32 { 2048u32 } else { scaled }
+}
+
 priv fn ot_gsub_apply_nested(
     ttf: ParsedTrueType,
     b: [u8],
@@ -3947,11 +3959,14 @@ priv fn ot_gsub_apply_nested(
     mut in_buf: [u64; 8],
     in_len: u64,
     depth: u8,
+    mut ops_budget: u32,
     mut items: Vec<ShapedGlyphItem>,
 ) -> u64 {
     let orig_first = in_buf[0]
     let orig_len = items.len()
-    for ri in 0..rec_cnt {
+    let lim_rc = if rec_cnt > OT_GSUB_MAX_NESTED_RECS { OT_GSUB_MAX_NESTED_RECS } else { rec_cnt }
+    for ri in 0..lim_rc {
+        if ops_budget == 0u32 { break }
         let ro = rec_off + ri * 4
         if ro + 4 > gsub_end { break }
         let seq_idx = font_u16_be(b, ro).to_u64()
@@ -3960,7 +3975,7 @@ priv fn ot_gsub_apply_nested(
         let p = in_buf[seq_idx]
         if p >= items.len() { continue }
         let before_n = items.len()
-        if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, nested_lidx, p, 0u8, depth + 1u8, mut items).is_some() {
+        if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, nested_lidx, p, 0u8, depth + 1u8, mut ops_budget, mut items).is_some() {
             let after_n = items.len()
             if after_n != before_n {
                 for m in (seq_idx + 1)..in_len {
@@ -4062,9 +4077,11 @@ priv fn ot_gsub_apply_lookup_at(
     pos: u64,
     req_mask: u8,
     depth: u8,
+    mut ops_budget: u32,
     mut items: Vec<ShapedGlyphItem>,
 ) -> Option<u64> {
-    if depth > 8u8 || pos >= items.len() { return .None }
+    if depth > 8u8 || pos >= items.len() || ops_budget == 0u32 { return .None }
+    ops_budget -= 1u32
     if req_mask != 0u8 && items[pos].feat_mask != req_mask { return .None }
     let lidx = lookup_idx.to_u64()
     if lidx >= ttf.gsub_lspan.len() { return .None }
@@ -4109,7 +4126,7 @@ priv fn ot_gsub_apply_lookup_at(
             let seqo = so + font_u16_be(b, so + 6 + ci.to_u64() * 2).to_u64()
             if seqo + 2 > gsub_end { continue }
             let gcnt = font_u16_be(b, seqo).to_u64()
-            if gcnt == 0 || seqo + 2 + gcnt * 2 > gsub_end { continue }
+            if gcnt == 0 || gcnt > OT_GSUB_MAX_MULT_GLYPHS || items.len() + gcnt > OT_GSUB_MAX_ITEMS || seqo + 2 + gcnt * 2 > gsub_end { continue }
             let orig = items[pos]
             let next_it: Vec<ShapedGlyphItem> = Vec.with_capacity<ShapedGlyphItem>(items.len() + gcnt - 1)
             for k in 0..pos { next_it.push(items[k]) }
@@ -4234,7 +4251,7 @@ priv fn ot_gsub_apply_lookup_at(
                 if rec_off + scnt * 4 > gsub_end { continue }
                 if ot_match_ctx_seq(ttf, b, gsub_end, gdef_off, gdef_end, lflag, mfs, items.view_of(), pos, 3u8, so, 0, 0, 0, bt_arr, bt_cnt, in_arr, in_cnt, la_arr, la_cnt) is .Some((in_p, in_n)) {
                     let in_pm = in_p
-                    return .Some(ot_gsub_apply_nested(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, rec_off, scnt, mut in_pm, in_n, depth, mut items))
+                    return .Some(ot_gsub_apply_nested(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, rec_off, scnt, mut in_pm, in_n, depth, mut ops_budget, mut items))
                 }
             } else if fmt == 1u8 || fmt == 2u8 {
                 let .Some(ci) = gpos_raw_coverage_index(b, cov, gsub_end, cur_gid) else { continue }
@@ -4280,7 +4297,7 @@ priv fn ot_gsub_apply_lookup_at(
                     if rec_off + scnt * 4 > gsub_end { continue }
                     if ot_match_ctx_seq(ttf, b, gsub_end, gdef_off, gdef_end, lflag, mfs, items.view_of(), pos, fmt, so, bt_co, in_co, la_co, bt_arr, bt_cnt, in_arr, in_cnt - 1, la_arr, la_cnt) is .Some((in_p, in_n)) {
                         let in_pm = in_p
-                        return .Some(ot_gsub_apply_nested(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, rec_off, scnt, mut in_pm, in_n, depth, mut items))
+                        return .Some(ot_gsub_apply_nested(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, rec_off, scnt, mut in_pm, in_n, depth, mut ops_budget, mut items))
                     }
                 }
             }
@@ -4306,7 +4323,9 @@ priv fn ot_run_arab_stage(
     let mlen = ttf.gsub_gid_mask.len()
     let word_mask: u64 = 0u64
     let dirty_mask = mlen > 0
+    let ops_budget: u32 = ot_gsub_initial_budget(items.len())
     for k in k0..k1 {
+        if ops_budget == 0u32 { break }
         let bit = 1u64 << (k & 63u64)
         if mlen > 0 {
             if dirty_mask {
@@ -4333,7 +4352,7 @@ priv fn ot_run_arab_stage(
         let sb0 = s0 * 5
         let f_eff = (ttf.gsub_subs[sb0] >> 24).to_u8()
         let pos: u64 = 0
-        while pos < items.len() {
+        while pos < items.len() && ops_budget > 0u32 {
             if req_mask != 0u8 && items[pos].feat_mask != req_mask {
                 pos += 1
                 continue
@@ -4345,7 +4364,7 @@ priv fn ot_run_arab_stage(
                     continue
                 }
             }
-            if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, lidx, pos, req_mask, 0u8, mut items) is .Some(np) {
+            if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, lidx, pos, req_mask, 0u8, mut ops_budget, mut items) is .Some(np) {
                 if mlen > 0 {
                     if f_eff >= 5u8 || s1 - s0 > 1 {
                         dirty_mask = true
@@ -4380,15 +4399,17 @@ priv fn ot_run_feats(
 ) -> bool {
     let lookups = ot_collect_script_feat_lookups(b, gsub_off, gsub_end, script_tag, feat_tags)
     if lookups.is_empty() { return false }
+    let ops_budget: u32 = ot_gsub_initial_budget(items.len())
     for li in 0..lookups.len() {
+        if ops_budget == 0u32 { break }
         let lidx = lookups[li]
         let pos: u64 = 0
-        while pos < items.len() {
+        while pos < items.len() && ops_budget > 0u32 {
             if req_mask != 0u8 && items[pos].feat_mask != req_mask {
                 pos += 1
                 continue
             }
-            if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, lidx, pos, req_mask, 0u8, mut items) is .Some(np) {
+            if ot_gsub_apply_lookup_at(ttf, b, gsub_off, gsub_end, gdef_off, gdef_end, lidx, pos, req_mask, 0u8, mut ops_budget, mut items) is .Some(np) {
                 pos = if np > pos { np } else { pos + 1 }
             } else {
                 pos += 1
