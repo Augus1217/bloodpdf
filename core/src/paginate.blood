@@ -7531,6 +7531,21 @@ priv fn run_paint_stack(
                     }
                 }
 
+                // R2-TXT-13: <fieldset> with <legend> insets the border/background top edge
+                // down to the legend vertical midpoint and cuts a transparent gap in the top border.
+                let has_fs_gap = has_extra && extras[b.extra_id.to_u64()].fieldset_legend_gap_x1 > extras[b.extra_id.to_u64()].fieldset_legend_gap_x0
+                let fs_gap_x0 = if has_fs_gap { extras[b.extra_id.to_u64()].fieldset_legend_gap_x0 } else { 0.0 }
+                let fs_gap_x1 = if has_fs_gap { extras[b.extra_id.to_u64()].fieldset_legend_gap_x1 } else { 0.0 }
+                if has_fs_gap {
+                    let fs_ins = extras[b.extra_id.to_u64()].fieldset_border_top_inset
+                    if fs_ins > 0.0 {
+                        paint_r.y = paint_r.y + fs_ins
+                        paint_r.h = std.f64.max(0.0, paint_r.h - fs_ins)
+                        box_paint_raw.y = box_paint_raw.y + fs_ins
+                        box_paint_raw.h = std.f64.max(0.0, box_paint_raw.h - fs_ins)
+                    }
+                }
+
                 if visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         let sh_cut = if has_extra { extras[b.extra_id.to_u64()].slice_cut_edges } else { 0u8 }
@@ -7629,7 +7644,47 @@ priv fn run_paint_stack(
                 // separate or collapse mode) or on a collapsed <table> box itself!
                 if visible && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     let st = style_pool.styles[sid]
-                    paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
+                    if has_fs_gap {
+                        // Paint left, right, bottom borders normally, then split top border around <legend> gap!
+                        paint_borders_sides(mut cmds, paint_r, radii, BorderSide.none(), st.border_right, st.border_bottom, st.border_left)
+                        let bt_side = clamp_border_side(st.border_top)
+                        if bt_side.width > 0.0 && bt_side.style != BorderStyle.None && bt_side.style != BorderStyle.Hidden {
+                            let gx0 = std.f64.clamp(fs_gap_x0, 0.0, paint_r.w)
+                            let gx1 = std.f64.clamp(fs_gap_x1, gx0, paint_r.w)
+                            let bw = bt_side.width
+                            let y_mid = paint_r.y + bw * 0.5
+                            if gx0 > 0.01 {
+                                if bt_side.style == BorderStyle.Solid {
+                                    cmds.push(DrawCommand.FillRect {
+                                        rect: Rect { x: paint_r.x, y: paint_r.y, w: gx0, h: bw }
+                                        radii: CornerRadii.zero()
+                                        color: bt_side.color
+                                    })
+                                } else {
+                                    cmds.push(DrawCommand.DrawLine {
+                                        x1: paint_r.x, y1: y_mid, x2: paint_r.x + gx0, y2: y_mid,
+                                        width: bw, color: bt_side.color, style: bt_side.style,
+                                    })
+                                }
+                            }
+                            if paint_r.w - gx1 > 0.01 {
+                                if bt_side.style == BorderStyle.Solid {
+                                    cmds.push(DrawCommand.FillRect {
+                                        rect: Rect { x: paint_r.x + gx1, y: paint_r.y, w: paint_r.w - gx1, h: bw }
+                                        radii: CornerRadii.zero()
+                                        color: bt_side.color
+                                    })
+                                } else {
+                                    cmds.push(DrawCommand.DrawLine {
+                                        x1: paint_r.x + gx1, y1: y_mid, x2: paint_r.x + paint_r.w, y2: y_mid,
+                                        width: bw, color: bt_side.color, style: bt_side.style,
+                                    })
+                                }
+                            }
+                        }
+                    } else {
+                        paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
+                    }
                 }
                 let ov_clip_opt = compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
                 let clip_overflow = ov_clip_opt.is_some()
@@ -8494,7 +8549,7 @@ priv fn paginate_into_builders_impl(
                     let first_top = if root_can_collapse_top && gap >= 0.0 {
                         std.f64.max(root_mt, gap)
                     } else {
-                        std.f64.max(0.0, root_mt + gap)
+                        std.f64.max(0.0, root_mt + root_e.padding.top + root_e.border.top + gap)
                     }
                     if first_top > 0.0 && first_top <= p.remaining_h() {
                         p.cursor_y = p.cursor_y + first_top

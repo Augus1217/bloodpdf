@@ -2297,10 +2297,32 @@ priv fn emit_text_run(
     tt_end_id: u32,
 ) -> () {
     let has_fill = !run.color.is_transparent()
-    let has_stroke = match run.stroke_color {
-        .Some(sc) => !sc.is_transparent() && run.stroke_width > 0.0
+    let eff_stroke_col: Option<Color> = if run.stroke_color.is_some() {
+        run.stroke_color
+    } else if run.synthetic_bold && has_fill {
+        .Some(run.color)
+    } else {
+        .None
+    }
+    let eff_stroke_w = if run.stroke_color.is_some() {
+        run.stroke_width
+    } else if run.synthetic_bold && has_fill {
+        run.font_size * 0.045
+    } else {
+        0.0
+    }
+    let eff_stroke_join = if run.stroke_color.is_some() {
+        run.stroke_line_join
+    } else if run.synthetic_bold {
+        LineJoin.Round
+    } else {
+        run.stroke_line_join
+    }
+    let has_stroke = match eff_stroke_col {
+        .Some(sc) => !sc.is_transparent() && eff_stroke_w > 0.0
         .None => false
     }
+    let has_oblique = std.f64.abs(run.synthetic_oblique_tan) > 0.0001
     if !has_fill && !has_stroke {
         return
     }
@@ -2320,14 +2342,14 @@ priv fn emit_text_run(
         return
     }
     let fill_a = if has_fill { run.color.alpha_f64() } else { 1.0 }
-    let stroke_a = match run.stroke_color {
+    let stroke_a = match eff_stroke_col {
         .Some(sc) => if has_stroke { sc.alpha_f64() } else { 1.0 }
         .None => 1.0
     }
     let has_alpha = (has_fill && run.color.a < 255) || (has_stroke && stroke_a < 0.999)
     let has_actual_text = run.actual_text && !run.text.is_empty()
-    let isolated = has_alpha || has_actual_text || has_stroke
-    let need_q = has_alpha || has_stroke
+    let isolated = has_alpha || has_actual_text || has_stroke || has_oblique
+    let need_q = has_alpha || has_stroke || has_oblique
     if isolated {
         end_text_if_open(mut st, mut s)
         if need_q {
@@ -2347,13 +2369,13 @@ priv fn emit_text_run(
             s.push_str(" rg\n")
         }
         if has_stroke {
-            if run.stroke_color is .Some(sc) {
+            if eff_stroke_col is .Some(sc) {
                 push_rgb_triplet(mut s, sc)
                 s.push_str(" RG\n")
             }
-            push_num(mut s, run.stroke_width)
+            push_num(mut s, eff_stroke_w)
             s.push_str(" w\n")
-            match run.stroke_line_join {
+            match eff_stroke_join {
                 LineJoin.Miter => s.push_str("0 j\n")
                 LineJoin.Round => s.push_str("1 j\n")
                 LineJoin.Bevel => s.push_str("2 j\n")
@@ -2391,7 +2413,13 @@ priv fn emit_text_run(
     }
 
     if isolated {
-        s.push_str("1 0 0 1 ")
+        if has_oblique {
+            s.push_str("1 0 ")
+            push_num(mut s, run.synthetic_oblique_tan)
+            s.push_str(" 1 ")
+        } else {
+            s.push_str("1 0 0 1 ")
+        }
         push_point(mut s, run.x, page_h - run.y)
         s.push_str(" Tm\n")
     } else {
@@ -3437,6 +3465,8 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
         || fid < 14u32
         || fid >= enc.tt_end_id
         || (rs.flags & COMPACT_RUN_FLAG_ACTUAL_TEXT) != 0u16
+        || (rs.flags & COMPACT_RUN_FLAG_SYNTH_BOLD) != 0u16
+        || rs.oblique_tan != 0.0f32
         || has_legacy_y
         || rs.spacing_idx != 0u16
     {

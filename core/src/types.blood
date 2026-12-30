@@ -868,6 +868,7 @@ pub enum TextOverflow {
 pub enum FontVariant {
     Normal
     SmallCaps
+    AllSmallCaps
 }
 
 @derive(Copy, Eq, Show)
@@ -885,8 +886,10 @@ pub fn FontLigatures.enabled(ligatures: FontLigatures, letter_spacing: f64) -> b
 pub enum TextAlignLast {
     Auto
     Left
+    Start
     Center
     Right
+    End
     Justify
 }
 
@@ -1524,7 +1527,9 @@ pub struct FontFaceRule {
     pub family: str
     pub weight: u16
     pub style: FontStyle
+    pub stretch: f64 = 100.0
     pub src_data_uri: str
+    pub src_url: str = ""
     pub src_bytes: Vec<u8>
 }
 
@@ -1641,6 +1646,8 @@ pub struct ComputedStyle {
     pub list_style_type: ListStyleType
     pub list_style_inside: bool
     pub list_style_custom: str = ""
+    pub list_style_image_url: str = ""
+    pub accent_color: Option<Color> = .None
 
     pub flex_direction: FlexDirection
     pub flex_wrap: FlexWrap
@@ -1714,6 +1721,8 @@ pub struct ComputedStyle {
     pub text_decoration_thickness_pct: f64 = 0.0
     pub text_underline_offset: Length = Length.auto()
     pub font_variant: FontVariant
+    pub font_oblique_deg: f64 = 0.0
+    pub font_stretch: f64 = 100.0
     pub ligatures: FontLigatures = FontLigatures.Normal
     // Explicit SVG text declarations, in CSS_SVG_TEXT_ATTRS order.
     pub svg_text_props: u8 = 0u8
@@ -1742,6 +1751,10 @@ pub struct ComputedStyle {
     pub isolation_isolate: bool = false
     pub vertical_align_offset: Length
     pub text_indent_pct: f64
+    pub line_clamp: u32 = 0u32
+    pub line_clamp_standard: bool = false
+    pub webkit_box: bool = false
+    pub webkit_box_vertical: bool = false
 }
 
 pub const Z_INDEX_AUTO: i32 = -2_000_000_000i32
@@ -2278,6 +2291,8 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.overflow_wrap_break != b.overflow_wrap_break
         || a.overflow_wrap_anywhere != b.overflow_wrap_anywhere
         || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
+        || a.list_style_image_url != b.list_style_image_url
+        || a.accent_color != b.accent_color
         || a.list_style_custom != b.list_style_custom
     {
         return false
@@ -2321,6 +2336,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.text_underline_offset, b.text_underline_offset)
         || a.svg_text_props != b.svg_text_props
         || a.font_variant != b.font_variant || a.ligatures != b.ligatures || a.direction != b.direction
+        || a.font_oblique_deg != b.font_oblique_deg || a.font_stretch != b.font_stretch
         || a.dir_auto != b.dir_auto || a.unicode_bidi != b.unicode_bidi
         || a.background_size.kind != b.background_size.kind
         || !len_eq(a.background_size.width, b.background_size.width)
@@ -2379,6 +2395,10 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && str_vec_eq(a.quotes.view_of(), b.quotes.view_of())
         && a.container_type == b.container_type
         && a.container_name == b.container_name
+        && a.line_clamp == b.line_clamp
+        && a.line_clamp_standard == b.line_clamp_standard
+        && a.webkit_box == b.webkit_box
+        && a.webkit_box_vertical == b.webkit_box_vertical
 }
 
 priv fn computed_style_hash(s: ComputedStyle) -> u64 {
@@ -2432,6 +2452,14 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     let ct_u: u64 = match s.container_type { ContainerType.Normal => 0, ContainerType.InlineSize => 1, ContainerType.Size => 2 }
     h = fnv_mix_u64(h, ct_u)
     if !s.container_name.is_empty() { h = fnv_mix_str(h, s.container_name) }
+    if !s.list_style_image_url.is_empty() { h = fnv_mix_str(h, s.list_style_image_url) }
+    if s.accent_color is .Some(ac) { h = fnv_mix_color(h, ac) }
+    if s.line_clamp > 0u32 || s.webkit_box || s.webkit_box_vertical {
+        h = fnv_mix_u64(h, s.line_clamp.to_u64() * 17u64 + (if s.line_clamp_standard { 1u64 } else { 0u64 }) + (if s.webkit_box { 2u64 } else { 0u64 }) + (if s.webkit_box_vertical { 4u64 } else { 0u64 }))
+    }
+    if s.font_oblique_deg != 0.0 { h = fnv_mix_f64(h, s.font_oblique_deg) }
+    if s.font_stretch != 100.0 { h = fnv_mix_f64(h, s.font_stretch) }
+    if s.font_variant != FontVariant.Normal { h = fnv_mix_u64(h, if s.font_variant == FontVariant.AllSmallCaps { 2u64 } else { 1u64 }) }
     h
 }
 
@@ -2603,6 +2631,7 @@ pub struct FontInput {
     pub family: str
     pub weight: u16
     pub style: FontStyle
+    pub stretch: f64 = 100.0
     pub data: Vec<u8>
 }
 
@@ -2661,6 +2690,8 @@ pub struct TextRun {
     pub stroke_width: f64 = 0.0
     pub stroke_line_join: LineJoin = LineJoin.Miter
     pub paint_order_stroke_first: bool = false
+    pub synthetic_bold: bool = false
+    pub synthetic_oblique_tan: f64 = 0.0
 }
 
 // ============================================================================
@@ -2842,6 +2873,7 @@ pub const COMPACT_RUN_FLAG_SNAP_Y: u16 = 1u16
 pub const COMPACT_RUN_FLAG_ACTUAL_TEXT: u16 = 2u16
 pub const COMPACT_RUN_FLAG_HAS_Y_OFF: u16 = 4u16
 pub const COMPACT_RUN_FLAG_POS_MARKS: u16 = 8u16
+pub const COMPACT_RUN_FLAG_SYNTH_BOLD: u16 = 16u16
 pub const TEXT_KERN_NONE: u32 = 0xFFFF_FFFFu32
 
 const TEXT_RUN_CHUNK_SHIFT: u64 = 9u64
@@ -2963,6 +2995,7 @@ pub struct RunStyle {
     pub font_id: u16
     pub spacing_idx: u16
     pub flags: u16
+    pub oblique_tan: f32 = 0.0f32
 }
 
 // Keep the structure owner on each run, separate from the shared visual style.
@@ -3022,13 +3055,14 @@ pub fn TextRunPool.intern_run_style(
     font_id: u16,
     spacing_idx: u16,
     flags: u16,
+    oblique_tan: f32 = 0.0f32,
 ) -> u16 {
     let n = pool.run_styles.len()
     let mru = pool.last_rs_idx.to_u64()
     if mru < n {
         let s = pool.run_styles[mru]
         if s.font_id == font_id && s.font_size == font_size && s.color == color
-            && s.spacing_idx == spacing_idx && s.flags == flags
+            && s.spacing_idx == spacing_idx && s.flags == flags && s.oblique_tan == oblique_tan
         {
             return pool.last_rs_idx
         }
@@ -3040,6 +3074,7 @@ pub fn TextRunPool.intern_run_style(
             && s.color == color
             && s.spacing_idx == spacing_idx
             && s.flags == flags
+            && s.oblique_tan == oblique_tan
         {
             pool.last_rs_idx = i.to_u16()
             return pool.last_rs_idx
@@ -3048,9 +3083,24 @@ pub fn TextRunPool.intern_run_style(
     if n >= 65535 {
         return 0u16
     }
-    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags })
+    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags, oblique_tan })
     pool.last_rs_idx = n.to_u16()
     pool.last_rs_idx
+}
+
+pub fn TextRunPool.set_synthesis(mut pool: TextRunPool, run_idx: u32, synth_bold: bool, oblique_tan: f64) -> () {
+    if !synth_bold && oblique_tan == 0.0 {
+        return
+    }
+    let ri = run_idx.to_u64()
+    if ri >= pool.run_count {
+        return
+    }
+    let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
+    let rs = pool.get_run_style(r.run_style_idx)
+    let new_flags = if synth_bold { rs.flags | COMPACT_RUN_FLAG_SYNTH_BOLD } else { rs.flags }
+    let new_rs = pool.intern_run_style(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, new_flags, oblique_tan.to_f32())
+    pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = new_rs
 }
 
 pub fn TextRunPool.get_run_style(pool: TextRunPool, idx: u16) -> RunStyle {
@@ -3380,8 +3430,9 @@ pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
         | (if run.actual_text { COMPACT_RUN_FLAG_ACTUAL_TEXT } else { 0u16 })
         | (if !run.y_offsets.is_empty() { COMPACT_RUN_FLAG_HAS_Y_OFF } else { 0u16 })
         | (if run.pos_marks { COMPACT_RUN_FLAG_POS_MARKS } else { 0u16 })
+        | (if run.synthetic_bold { COMPACT_RUN_FLAG_SYNTH_BOLD } else { 0u16 })
     let run_style_idx = pool.intern_run_style(
-        run.font_size.to_f32(), run.color, run.font_id.to_u16(), spacing_idx, flags
+        run.font_size.to_f32(), run.color, run.font_id.to_u16(), spacing_idx, flags, run.synthetic_oblique_tan.to_f32()
     )
     let idx = pool.push_compact(CompactTextRun {
         tag_id: run.tag_id
@@ -3453,6 +3504,8 @@ pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
         actual_text: (rs.flags & COMPACT_RUN_FLAG_ACTUAL_TEXT) != 0u16
         y_offsets
         pos_marks: (rs.flags & COMPACT_RUN_FLAG_POS_MARKS) != 0u16
+        synthetic_bold: (rs.flags & COMPACT_RUN_FLAG_SYNTH_BOLD) != 0u16
+        synthetic_oblique_tan: rs.oblique_tan.to_f64()
     }
 }
 
@@ -3524,6 +3577,9 @@ pub struct LayoutExtra {
     pub cell_col_end: u32 = 0u32
     pub canvas_bg_style_id: u32 = STYLE_NONE
     pub canvas_bg_extra_id: u32 = BOX_EXTRA_NONE
+    pub fieldset_border_top_inset: f64 = 0.0
+    pub fieldset_legend_gap_x0: f64 = 0.0
+    pub fieldset_legend_gap_x1: f64 = 0.0
 }
 
 pub fn LayoutExtra.empty() -> LayoutExtra {
