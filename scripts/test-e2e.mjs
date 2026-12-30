@@ -1060,9 +1060,10 @@ async function main() {
       stress100: { minPages: 100, maxPages: 160, outlines: false, annots: false },
       'rtl-arabic': { minPages: 1, maxPages: 2, outlines: false, annots: false, extraFonts: true },
       'world-scripts': { minPages: 1, maxPages: 2, outlines: false, annots: false, extraFonts: true },
+      gcpm: { minPages: 4, maxPages: 4, outlines: true, annots: true },
     };
 
-    assert.equal(PRESETS.length, 13, `Expected 13 presets in web/presets.js, found ${PRESETS.length}`);
+    assert.equal(PRESETS.length, 14, `Expected 14 presets in web/presets.js, found ${PRESETS.length}`);
 
     const wasmEngine = await createEngine(distWasmPath);
     try {
@@ -1264,6 +1265,22 @@ async function main() {
                 assert.ok(
                   extracted.includes(token),
                   `Preset world-scripts: pdftotext missing expected script token ${JSON.stringify(token)}`
+                );
+              }
+            }
+            if (preset.id === 'gcpm') {
+              for (const token of [
+                'AUTOMATIC TABLE OF CONTENTS',
+                'Footnotes & Dynamic Bottom Areas',
+                'Inline Footnotes, Per-Page Reset & Bookmarks',
+                'CSS GCPM Level 3 Reference Matrix',
+                '@page :nth(2)',
+                'odd · :nth(2n+1)',
+                'Page 4 of 4',
+              ]) {
+                assert.ok(
+                  extracted.includes(token),
+                  `Preset gcpm: pdftotext missing expected GCPM token ${JSON.stringify(token)}`
                 );
               }
             }

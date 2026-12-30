@@ -103,6 +103,23 @@ CSS `@page` dimensions remain in physical paper coordinates while the CSS viewpo
 
 ---
 
+## CSS Paged Media & GCPM Level 3
+
+Standard W3C CSS Paged Media & Generated Content for Paged Media (GCPM Level 3) rules work out of the box with zero flags — documents that do not use these rules stay byte-for-byte identical to Chromium:
+
+- **Footnotes (`float: footnote`):**
+  - `@page { @footnote { border-top: 0.5pt solid #888; padding-top: 4pt; margin-top: 8pt; max-height: 40%; } }`
+  - `::footnote-call` (default superscript `counter(footnote)`) and `::footnote-marker` (default `counter(footnote) ". "`)
+  - `@page { counter-reset: footnote; }` for per-page numbering, `footnote-display: block | inline | compact`, `footnote-policy: auto | line | block`, automatic bottom-area shrinking and page-overflow convergence, plus PDF/UA-1 `/Note` tagging.
+- **Running Elements (`position: running(name)` & `content: element(name)`):**
+  - Move rich HTML headers/footers out of normal flow with `position: running(hdr)` and paint them inside any `@page` margin box via `content: element(hdr, first | start | last | first-except)` (alongside `string-set` / `string()`).
+- **Cross-References & Leaders (Automatic Table of Contents):**
+  - `target-counter(attr(href), page[, style])`, `target-counters(attr(href), section, ".")`, `target-text(attr(href)[, content | before | after | first-letter])`, and right-aligned grid `leader(dotted | solid | space | "string")`.
+- **CSS Bookmarks & `@page :nth(An+B)`:**
+  - `bookmark-level: none | <integer>`, `bookmark-label`, and `bookmark-state: open | closed` (negative `/Count` in PDF `/Outlines`), plus `@page :nth(2n+1)` / `@page :nth(2)` page selectors.
+
+---
+
 ## Colour Emoji (COLR v0 / CPAL & `ccmp`)
 
 Register a TrueType font containing `COLR` v0 and `CPAL` tables **after** your normal text and monochrome fallback fonts (for example, `--font "Emoji=emoji.ttf"` on the CLI). No colour emoji font is bundled; verify the font's redistribution and artwork license before shipping it.

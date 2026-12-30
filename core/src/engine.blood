@@ -224,6 +224,23 @@ priv fn warn_accessibility_issues(
     }
 }
 
+priv fn styled_has_page_target_counters(styled: StyledTree) -> bool {
+    for i in 0..styled.pool.styles.len() {
+        let st = styled.pool.styles[i]
+        for ti in 0..st.content.len() {
+            match st.content[ti] {
+                ContentToken.TargetCounter { counter, .. } | ContentToken.TargetCounters { counter, .. } => {
+                    if std.text.eq_ignore_ascii_case(counter, "page") {
+                        return true
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
 priv fn render_dom_impl(
     move dom: DomTree,
     move options: RenderOptions,
@@ -253,6 +270,46 @@ priv fn render_dom_impl(
         tags = TagTree.new()
         tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
     }
+    let target_pages: Map<str, u32> = Map.new()
+    if styled_has_page_target_counters(styled) {
+        let p1_dom = dom.clone()
+        let p1_styled = styled.clone()
+        let p1_fonts = fonts.clone()
+        let p1_ext_imgs = ImageCache.new()
+        let p1_layout = layout_document_with_pages_and_cache(
+            move p1_dom,
+            move p1_styled,
+            mut p1_fonts,
+            mut p1_ext_imgs,
+            content_w,
+            content_h,
+            viewport_w,
+            viewport_h,
+            sheet,
+            options,
+        )
+        let p1_templates = PageTemplates.prepare(
+            options, meta.title, measure_first_page(sheet, options), mut p1_fonts, mut p1_ext_imgs, mut warnings,
+        )
+        let p1_paged = paginate_document_compressed(
+            move p1_layout.root,
+            p1_layout.fixed_boxes.view_of(),
+            move p1_layout.style_pool,
+            move p1_layout.edge_pool,
+            move p1_layout.run_pool,
+            move p1_layout.extras,
+            sheet,
+            options,
+            meta.title,
+            mut p1_fonts,
+            p1_layout.images.view_of(),
+            mut p1_templates,
+            move p1_layout.relayout_ctx,
+            move p1_layout.footnotes,
+            move p1_layout.running_elements,
+        )
+        target_pages = move p1_paged.anchor_pages
+    }
     let layout_out = layout_document_with_pages_and_cache(
         move dom,
         move styled,
@@ -264,6 +321,7 @@ priv fn render_dom_impl(
         viewport_h,
         sheet,
         options,
+        move target_pages,
     )
     for w in move layout_out.warnings {
         warnings.push(move w)
@@ -288,6 +346,8 @@ priv fn render_dom_impl(
         layout_out.images.view_of(),
         mut templates,
         move layout_out.relayout_ctx,
+        move layout_out.footnotes,
+        move layout_out.running_elements,
     )
     templates.embed_images(mut layout_out.images)
     layout_out.fixed_boxes = []

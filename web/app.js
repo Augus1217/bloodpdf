@@ -4,7 +4,7 @@
  * Boots `bloodpdf.wasm` (verified 0 host imports), loads bundled SIL OFL 1.1
  * IBM Plex Sans & Mono UTF-8 fonts once onto the engine handle, lazy-loads
  * compact SIL OFL 1.1 Noto Sans script fonts on demand whenever RTL or
- * non-Latin world scripts are detected, and renders any of the 13 presets or
+ * non-Latin world scripts are detected, and renders any of the 14 presets or
  * user-edited HTML/CSS to deterministic PDF 1.7 live.
  */
 import { setupPdfSettings } from './settings.js?v=1.6.0';
