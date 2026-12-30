@@ -1756,6 +1756,28 @@ priv fn collect_box_plain_text(b: LayoutBox, runs: TextRunPool, mut out: str) ->
     collect_box_plain_text_depth(b, runs, mut out, 0u32)
 }
 
+priv const MAX_STRING_SET_LEN: u64 = 4096
+priv const MAX_FILTER_DRAW_CMDS: u64 = 16384
+
+priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) -> () {
+    if dst.len() >= max_bytes || src.is_empty() {
+        return
+    }
+    let rem = max_bytes - dst.len()
+    if src.len() <= rem {
+        dst.push_str(src)
+        return
+    }
+    let cut = rem
+    while cut > 0 && (src.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    if cut > 0 {
+        let v: view str = src[0..cut]
+        dst.push_str(v)
+    }
+}
+
 priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, box_y: f64) -> () {
     let sid = b.style_id.to_u64()
     if p.style_pool.styles[sid].string_set.is_empty() {
@@ -1783,38 +1805,41 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
     let n_ss = p.style_pool.styles[sid].string_set.len()
     for si in 0..n_ss {
         let op = p.style_pool.styles[sid].string_set[si]
-        let val = ""
+        let val_buf = std.bytes.Bytes.new()
         for ti in 0..op.content.len() {
+            if val_buf.len() >= MAX_STRING_SET_LEN {
+                break
+            }
             match op.content[ti] {
                 ContentToken.Text { value } => {
                     if value == "__content__" {
-                        val.push(box_txt)
+                        push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     } else if value == "__content_before__" {
-                        val.push(before_txt)
+                        push_capped_bytes(mut val_buf, before_txt, MAX_STRING_SET_LEN)
                     } else if value == "__content_after__" {
-                        val.push(after_txt)
+                        push_capped_bytes(mut val_buf, after_txt, MAX_STRING_SET_LEN)
                     } else if value == "__content_first_letter__" {
-                        val.push(first_letter_str(box_txt))
+                        push_capped_bytes(mut val_buf, first_letter_str(box_txt), MAX_STRING_SET_LEN)
                     } else {
-                        val.push(value)
+                        push_capped_bytes(mut val_buf, value, MAX_STRING_SET_LEN)
                     }
                 }
                 ContentToken.StringRef { name, .. } => {
                     if name == "content" || name == "content()" || name == "text" {
-                        val.push(box_txt)
+                        push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     } else if str_pairs_get(p.pages[pg_u].string_last.view_of(), name) is .Some(prev) {
-                        val.push(prev)
+                        push_capped_bytes(mut val_buf, prev, MAX_STRING_SET_LEN)
                     }
                 }
                 ContentToken.Attr { name } => {
                     if name == "content" || name == "text" {
-                        val.push(box_txt)
+                        push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
                     }
                 }
-                ContentToken.CounterPage => val.push(std.text.show(page_index + 1u32))
+                ContentToken.CounterPage => push_capped_bytes(mut val_buf, std.text.show(page_index + 1u32), MAX_STRING_SET_LEN)
                 ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
                     if name == "page" {
-                        val.push(format_counter_value(style, (page_index + 1u32).to_i32()))
+                        push_capped_bytes(mut val_buf, format_counter_value(style, (page_index + 1u32).to_i32()), MAX_STRING_SET_LEN)
                     }
                 }
                 ContentToken.CounterPages
@@ -1830,8 +1855,9 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32, 
             }
         }
         if op.content.is_empty() {
-            val = box_txt.clone()
+            push_capped_bytes(mut val_buf, box_txt, MAX_STRING_SET_LEN)
         }
+        let val = std.text.from_utf8_lossy(val_buf.view_of())
         let at_page_start = p.pages[pg_u].boxes.is_empty() && box_y <= p.pages[pg_u].content_y + 1.0
         if !str_pairs_contains(p.pages[pg_u].string_first.view_of(), op.name) {
             p.pages[pg_u].string_first.push((op.name.clone(), val.clone()))
@@ -9962,21 +9988,28 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                 }
             }
             FilterOp.DropShadow { offset_x, offset_y, blur, color } => {
-                let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color)
-                let combined: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(shadow_cmds.len() + cur.len())
-                for sc in move shadow_cmds { combined.push(move sc) }
-                for c in move cur { combined.push(move c) }
-                cur = move combined
+                if cur.len() <= MAX_FILTER_DRAW_CMDS / 2u64 {
+                    let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color)
+                    let combined: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(shadow_cmds.len() + cur.len())
+                    for sc in move shadow_cmds { combined.push(move sc) }
+                    for c in move cur { combined.push(move c) }
+                    cur = move combined
+                }
             }
             FilterOp.Blur { radius } => {
-                if radius > 0.25 {
-                    let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cur.len() * 4u64)
+                if radius > 0.25 && cur.len() < MAX_FILTER_DRAW_CMDS {
+                    let cap = if cur.len() * 4u64 > MAX_FILTER_DRAW_CMDS { MAX_FILTER_DRAW_CMDS } else { cur.len() * 4u64 }
+                    let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cap)
                     for c in move cur {
-                        match c {
-                            DrawCommand.FillRect { rect, radii, color } => {
-                                emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
+                        if blurred.len() < MAX_FILTER_DRAW_CMDS {
+                            match c {
+                                DrawCommand.FillRect { rect, radii, color } => {
+                                    emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
+                                }
+                                other => blurred.push(move other)
                             }
-                            other => blurred.push(move other)
+                        } else {
+                            blurred.push(move c)
                         }
                     }
                     cur = move blurred
