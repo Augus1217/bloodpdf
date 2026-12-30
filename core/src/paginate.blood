@@ -592,7 +592,7 @@ priv fn is_plain_table_style(st: ComputedStyle) -> bool {
     }
     st.position == Position.Static
         && st.opacity >= 0.999
-        && st.visibility != Visibility.Hidden
+        && st.visibility == Visibility.Visible
         && st.transforms.is_empty()
         && no_clip
         && st.box_shadows.is_empty()
@@ -3984,8 +3984,14 @@ priv fn table_break_before_advance(
         emit_table_group_list(mut p, footers, x_offset, spacing_v, false)
     }
     if draw_table_chrome {
+        let max_frag_y1 = p.page_content_h()
+        let frag_y1 = if brk_side == BreakValue.Auto {
+            max_frag_y1
+        } else {
+            std.f64.min(p.cursor_y, max_frag_y1)
+        }
         emit_table_chrome_slice(
-            mut p, table, x_offset, slice_start_page, slice_start_y, p.cursor_y,
+            mut p, table, x_offset, slice_start_page, slice_start_y, frag_y1,
             slice_box_start_idx, is_first_table_page, false,
         )
     }
@@ -4979,6 +4985,9 @@ priv fn Paginator.place_table(
     let bottom_captions: Vec<LayoutBox> = []
     let tbody_avoid_starts: Vec<u64> = []
     let tbody_avoid_hs: Vec<f64> = []
+    let row_suppress_tr_break: Vec<bool> = []
+    let first_tbody_brk_before = BreakValue.Auto
+    let saw_first_nonempty_tbody = false
     let pending_brk_before = BreakValue.Auto
     let trailing_brk_after = BreakValue.Auto
 
@@ -5025,6 +5034,12 @@ priv fn Paginator.place_table(
             } else {
                 pending_brk_before = BreakValue.Auto
                 trailing_brk_after = BreakValue.Auto
+                if !saw_first_nonempty_tbody {
+                    saw_first_nonempty_tbody = true
+                    if tbody_brk_before != BreakValue.Auto {
+                        first_tbody_brk_before = tbody_brk_before
+                    }
+                }
                 if tbody_brk_before != BreakValue.Auto {
                     apply_row_break_override(mut p, mut rows[0], tbody_brk_before, BreakValue.Auto)
                 }
@@ -5052,6 +5067,13 @@ priv fn Paginator.place_table(
                     tbody_avoid_hs.push(seg_h)
                 }
             }
+            let nr_tbody = rows.len()
+            for sri in 0..nr_tbody {
+                // R2-TBL-17: Blink TableSectionLayoutAlgorithm ignores a <tr>'s own break-before on the
+                // first row of a section (has_container_separation = !is_first_non_collapsed_row), while
+                // still honoring break-before declared on <tbody> itself!
+                row_suppress_tr_break.push(sri == 0u64 && tbody_brk_before == BreakValue.Auto)
+            }
             if inherited_col_layers.is_empty() && body_rows.is_empty() {
                 body_rows = move rows
             } else {
@@ -5066,11 +5088,13 @@ priv fn Paginator.place_table(
                 }
             }
         } else if child.kind == BoxKind.TableRow {
-            if pending_brk_before != BreakValue.Auto {
+            let had_pending = pending_brk_before != BreakValue.Auto
+            if had_pending {
                 apply_row_break_override(mut p, mut child, pending_brk_before, BreakValue.Auto)
                 pending_brk_before = BreakValue.Auto
             }
             trailing_brk_after = BreakValue.Auto
+            row_suppress_tr_break.push(body_rows.is_empty() && !had_pending)
             body_rows.push(move child)
         } else {
             // TBL-16: <caption> caption-side inherits from table; check ONLY caption's own computed caption_side!
@@ -5216,19 +5240,17 @@ priv fn Paginator.place_table(
         []
     }
 
+    let trail_sp_trim = if reserve_tfoot_h > 0.0 { 0.0 } else { spacing_v }
     let first_keep_h = if !row_keep_hs.is_empty() {
-        row_keep_hs[0]
+        std.f64.max(0.0, row_keep_hs[0] - trail_sp_trim)
     } else if total_rows > 0u64 {
-        body_rows[0].rect.h + spacing_v
+        body_rows[0].rect.h + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 })
     } else {
         0.0
     }
 
-    if total_rows > 0u64 {
-        let first_row_bb = p.style_pool.styles[body_rows[0].style_id.to_u64()].break_before
-        if is_forced_break(first_row_bb) {
-            p.ensure_page_for_side(first_row_bb)
-        }
+    if is_forced_break(first_tbody_brk_before) {
+        p.ensure_page_for_side(first_tbody_brk_before)
     }
 
     let first_tb_avoid_h = if !tbody_avoid_starts.is_empty() && tbody_avoid_starts[0] == 0u64 {
@@ -5283,9 +5305,11 @@ priv fn Paginator.place_table(
         let row_brk_before = p.style_pool.styles[row_sid].break_before
         let row_brk_after = p.style_pool.styles[row_sid].break_after
         let row_brk_inside = p.style_pool.styles[row_sid].break_inside
-        let need_break_before = row_brk_before == BreakValue.Always
-            || row_brk_before == BreakValue.Left
-            || row_brk_before == BreakValue.Right
+        let suppress_bb = r_idx < row_suppress_tr_break.len() && row_suppress_tr_break[r_idx]
+        let need_break_before = !suppress_bb
+            && (row_brk_before == BreakValue.Always
+                || row_brk_before == BreakValue.Left
+                || row_brk_before == BreakValue.Right)
 
         let need_group_h = if !row_keep_hs.is_empty() { row_keep_hs[r_idx] } else { row.rect.h + spacing_v }
         while avoid_pos < tbody_avoid_starts.len() && tbody_avoid_starts[avoid_pos] < r_idx {
@@ -5295,7 +5319,8 @@ priv fn Paginator.place_table(
             need_group_h = std.f64.max(need_group_h, tbody_avoid_hs[avoid_pos])
         }
         let row_avoid = row_brk_inside == BreakValue.Avoid || need_group_h > row.rect.h + spacing_v + 0.5
-        let fits_here = (need_group_h + reserve_tfoot_h) <= p.remaining_h() + 0.5
+        let fit_need_h = std.f64.max(row.rect.h, need_group_h - trail_sp_trim)
+        let fits_here = (fit_need_h + reserve_tfoot_h) <= p.remaining_h() + 0.5
         let can_break_here = rows_on_page > 0u64 || (!p.page_is_empty && !table_started_on_empty_page)
         let row_frag = row_is_fragmentable(row)
         let can_start_frag = row_frag && row_can_fragment_in(p, row, p.remaining_h() - reserve_tfoot_h)
@@ -5317,7 +5342,7 @@ priv fn Paginator.place_table(
             table_started_on_empty_page = true
         }
 
-        let row_fits_now = (row.rect.h + spacing_v + reserve_tfoot_h) <= p.remaining_h() + 0.5
+        let row_fits_now = (row.rect.h + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= p.remaining_h() + 0.5
         if row.children.len() == 1u64 && row_frag && p.depth < 8u32
             && (children_have_forced_break(row, p.style_pool, p.cur_page_name)
                 || (!row_fits_now && contains_flow_table(row.children[0], p.style_pool, 0u32)))
@@ -7086,7 +7111,7 @@ priv fn paint_table_part_layer_into_cells(
         if ch.kind != BoxKind.TableCell { continue }
         if (ch.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
         let cs = style_pool.styles[ch.style_id.to_u64()]
-        if cs.visibility == Visibility.Hidden { continue }
+        if cs.visibility != Visibility.Visible { continue }
         if filter_cols {
             if ch.extra_id == BOX_EXTRA_NONE || ch.extra_id.to_u64() >= extras.len() {
                 continue
@@ -7473,7 +7498,7 @@ priv fn run_paint_stack(
                 }
 
                 let is_empty_cell_hidden = (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
-                let visible = style_pool.styles[sid].visibility != Visibility.Hidden && !is_empty_cell_hidden
+                let visible = style_pool.styles[sid].visibility == Visibility.Visible && !is_empty_cell_hidden
                 let is_collapsed_cell = b.kind == BoxKind.TableCell
                     && style_pool.styles[sid].border_collapse == BorderCollapse.Collapse
                 let is_collapsed_table = b.kind == BoxKind.Table
