@@ -15,6 +15,9 @@ priv struct WasmEngine {
     creation_date: str
     lang: str
     scale: f64
+    // Image bytes given in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`), registered by
+    // `bloodpdf_image_register`.
+    image_parts: Option<std.bytes.Bytes> = .None
 }
 
 priv fn WasmEngine.new() -> WasmEngine {
@@ -95,6 +98,7 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     }
     eng.fonts = bloodpdf.FontRegistry.new()
     eng.images.clear_all()
+    eng.image_parts = .None
     eng.attachments = []
     eng.font_count = 0
     eng.font_warnings = []
@@ -144,28 +148,92 @@ pub fn bloodpdf_register_image(
         return -2
     }
 
-    let rc: i32 = if img_data.len() == 0 {
-        eng.last_error = "empty image data"
-        -3
-    } else {
-        let raw_name = std.text.from_utf8_lossy(name)
-        let trimmed = raw_name.trim()
-        if trimmed.is_empty() {
-            eng.last_error = "empty image name"
-            -4
-        } else {
-            let img_bytes = Vec.filled<u8>(img_data.len(), 0)
-            let _ = std.slice.copy_bytes(mut img_bytes.view_of_mut(), img_data)
-            let res = eng.images.register_named(trimmed, move img_bytes)
-            if res < 0 {
-                eng.last_error = "failed to decode registered image '$trimmed'"
-            } else {
-                eng.last_error = ""
-            }
-            res
-        }
+    let img_bytes = Vec.filled<u8>(img_data.len(), 0)
+    if img_data.len() > 0 {
+        let _ = std.slice.copy_bytes(mut img_bytes.view_of_mut(), img_data)
     }
+    let rc = register_image_owned(mut eng, name, move img_bytes)
+    std.hot.box_put(handle, move eng)
+    rc
+}
 
+// Registers `img_bytes` under `name`: the number of registered images, or < 0.
+priv fn register_image_owned(mut eng: WasmEngine, name: [u8], move img_bytes: Vec<u8>) -> i32 {
+    if img_bytes.len() == 0 {
+        eng.last_error = "empty image data"
+        return -3
+    }
+    let raw_name = std.text.from_utf8_lossy(name)
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() {
+        eng.last_error = "empty image name"
+        return -4
+    }
+    let res = eng.images.register_named(trimmed, move img_bytes)
+    if res < 0 {
+        eng.last_error = "failed to decode registered image '$trimmed'"
+    } else {
+        eng.last_error = ""
+    }
+    res
+}
+
+/// Starts an image given in parts with `bloodpdf_image_append` (`img_len` bytes in all; room for
+/// them is reserved here), then registered with `bloodpdf_image_register`. The host needs only a
+/// small scratch block: with `bloodpdf_register_image` linear memory holds the host's copy of the
+/// picture and the engine's at the same time. Returns 0 or < 0.
+@export("bloodpdf_image_begin")
+pub fn bloodpdf_image_begin(handle: u64, img_len: u32) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.image_parts = .None
+    eng.image_parts = .Some(std.bytes.Bytes.with_capacity(img_len.to_u64()))
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// Appends the next part of the image started by `bloodpdf_image_begin`. Returns 0, or -3 when no
+/// image was begun.
+@export("bloodpdf_image_append")
+pub fn bloodpdf_image_append(handle: u64, part: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if std.mem.take(mut eng.image_parts) is .Some(b) {
+        b.push_bytes(part)
+        eng.image_parts = .Some(move b)
+        0
+    } else {
+        -3
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// Registers the image given in parts under `name`, like `bloodpdf_register_image` (same return
+/// values; -5 when no image was begun). The parts are released either way.
+@export("bloodpdf_image_register")
+pub fn bloodpdf_image_register(handle: u64, name: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if std.mem.take(mut eng.image_parts) is .Some(b) {
+        let img_bytes = std.bytes.Bytes.into_vec(move b)
+        register_image_owned(mut eng, name, move img_bytes)
+    } else {
+        eng.last_error = "no image begun"
+        -5
+    }
     std.hot.box_put(handle, move eng)
     rc
 }
