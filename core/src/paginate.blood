@@ -57,6 +57,7 @@ priv struct PageBuilder {
     boxes: Vec<LayoutBox>
     string_first: Vec<(str, str)>
     string_last: Vec<(str, str)>
+    string_start_override: Vec<(str, str)> = []
     running_first: Vec<(str, u32)> = []
     running_last: Vec<(str, u32)> = []
     footnotes: Vec<LayoutBox> = []
@@ -93,6 +94,17 @@ priv fn str_pairs_set(mut pairs: Vec<(str, str)>, key: str, move val: str) -> ()
         }
     }
     pairs.push((key.clone(), move val))
+}
+
+priv fn merge_string_start(base: [(str, str)], overrides: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity< (str, str) >(base.len() + overrides.len())
+    for i in 0..base.len() {
+        out.push((base[i].0.clone(), base[i].1.clone()))
+    }
+    for i in 0..overrides.len() {
+        str_pairs_set(mut out, overrides[i].0, overrides[i].1.clone())
+    }
+    out
 }
 
 priv fn run_pairs_get(pairs: [(str, u32)], key: str) -> Option<u32> {
@@ -161,6 +173,7 @@ priv struct DeferredPageOverlay {
     spec_idx: u16
     string_first: Vec<(str, str)>
     string_last: Vec<(str, str)>
+    string_start_override: Vec<(str, str)> = []
 }
 
 @derive(Copy)
@@ -221,6 +234,7 @@ priv struct Paginator {
     deferred_annots: Vec<DeferredPageAnnot>
     footnotes: Vec<Option<FootnoteBoxEntry>> = []
     deferred_footnotes: Vec<u32> = []
+    running_footnote_num: u32 = 0u32
     running_elements: Vec<RunningElementEntry> = []
     // Whether a header or footer template may hold links, which every page then keeps room for
     template_links: bool
@@ -1180,6 +1194,7 @@ priv fn flush_ready_pages(
                             spec_idx: sidx
                             string_first: std.mem.take(mut p.pages[pg_u].string_first)
                             string_last: std.mem.take(mut p.pages[pg_u].string_last)
+                            string_start_override: std.mem.take(mut p.pages[pg_u].string_start_override)
                         })
                     }
                     if an_id != 0u32 {
@@ -1251,6 +1266,9 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     p.cursor_y = p.continuation_top
     p.page_is_empty = true
     p.last_break_was_forced = false
+    if p.pages[next_idx.to_u64()].spec.reset_footnote_counter {
+        p.running_footnote_num = 0u32
+    }
     if !p.deferred_footnotes.is_empty() {
         p.drain_deferred_footnotes()
     }
@@ -1422,36 +1440,36 @@ priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page
     if pg_u >= p.pages.len() { return }
     let ch = footnote_area_chrome(p.pages[pg_u].spec, p.pages[pg_u].content_w, p.pages[pg_u].fragment_h)
     let v_chrome = footnote_chrome_v_total(ch)
-    let reset_c = p.pages[pg_u].spec.reset_footnote_counter
     for i in 0..ids.len() {
         let fid_u32 = ids[i]
         let fid = fid_u32.to_u64()
         if fid >= p.footnotes.len() { continue }
         if p.footnotes[fid].is_none() { continue }
         let fh = if p.footnotes[fid] is .Some(e) { footnote_entry_outer_h(e, p.edge_pool) } else { 0.0 }
-        let next_total = v_chrome + p.pages[pg_u].footnote_inner_h + fh
-        if ch.max_height is .Some(mh) && !p.pages[pg_u].footnotes.is_empty() && next_total > mh + 0.5 {
+        let next_inner = p.pages[pg_u].footnote_inner_h + fh
+        if ch.max_height is .Some(mh) && !p.pages[pg_u].footnotes.is_empty() && next_inner > mh + 0.5 {
             p.deferred_footnotes.push(fid_u32)
             continue
         }
         if std.mem.take(mut p.footnotes[fid]) is .Some(entry) {
             p.pages[pg_u].footnote_count = p.pages[pg_u].footnote_count + 1u32
-            let page_fn_num = p.pages[pg_u].footnote_count
-            if reset_c && page_fn_num != entry.number {
+            p.running_footnote_num = p.running_footnote_num + 1u32
+            let eff_fn_num = p.running_footnote_num
+            if eff_fn_num != entry.number {
                 if entry.call_uses_footnote_counter && entry.call_run_idx != 0xFFFF_FFFFu32 {
                     let s = entry.call_prefix.clone()
-                    s.push(format_counter_num(entry.call_counter_style, page_fn_num.to_i32()))
+                    s.push(format_counter_num(entry.call_counter_style, eff_fn_num.to_i32()))
                     s.push(entry.call_suffix)
                     p.pages[pg_u].footnote_renumbers.push((entry.call_run_idx, move s))
                 }
                 if entry.marker_uses_footnote_counter && entry.marker_run_idx != 0xFFFF_FFFFu32 {
                     let s2 = entry.marker_prefix.clone()
-                    s2.push(format_counter_num(entry.marker_counter_style, page_fn_num.to_i32()))
+                    s2.push(format_counter_num(entry.marker_counter_style, eff_fn_num.to_i32()))
                     s2.push(entry.marker_suffix)
                     p.pages[pg_u].footnote_renumbers.push((entry.marker_run_idx, move s2))
                 }
             }
-            p.pages[pg_u].footnote_inner_h = p.pages[pg_u].footnote_inner_h + fh
+            p.pages[pg_u].footnote_inner_h = next_inner
             p.pages[pg_u].footnote_h = v_chrome + p.pages[pg_u].footnote_inner_h
             p.pages[pg_u].footnote_displays.push(entry.display)
             p.pages[pg_u].footnotes.push(move entry.box)
@@ -1668,6 +1686,9 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
         p.pages[u].spec = spec
         p.cur_page_name = target_name.clone()
         p.page_group_index = 0u32
+        if p.pages[u].spec.reset_footnote_counter {
+            p.running_footnote_num = 0u32
+        }
         if std.f64.abs(dcx) > 0.01 || std.f64.abs(dcy) > 0.01 {
             for bi in 0..p.pages[u].boxes.len() {
                 shift_box_tree_pools(mut p.pages[u].boxes[bi], dcx, dcy, mut p.run_pool, mut p.extras)
@@ -1799,8 +1820,12 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
         if op.content.is_empty() {
             val = box_txt.clone()
         }
+        let at_page_start = p.pages[pg_u].boxes.is_empty() && b.rect.y <= p.pages[pg_u].content_y + 1.0
         if !str_pairs_contains(p.pages[pg_u].string_first.view_of(), op.name) {
             p.pages[pg_u].string_first.push((op.name.clone(), val.clone()))
+        }
+        if at_page_start && !str_pairs_contains(p.pages[pg_u].string_start_override.view_of(), op.name) {
+            p.pages[pg_u].string_start_override.push((op.name.clone(), val.clone()))
         }
         str_pairs_set(mut p.pages[pg_u].string_last, op.name, move val)
     }
@@ -11428,6 +11453,11 @@ priv fn paint_single_page_builder(
     extras.truncate(saved_extras)
 
     // Paint @page margin boxes with live counter(page), counter(pages), string(), and element() values
+    let eff_str_start = if pb.string_start_override.is_empty() {
+        []
+    } else {
+        merge_string_start(running_strings.view_of(), pb.string_start_override.view_of())
+    }
     paint_margin_boxes_with_running(
         mut cmds,
         pb.spec,
@@ -11438,7 +11468,7 @@ priv fn paint_single_page_builder(
         page_num,
         total_pages,
         doc_title,
-        running_strings.view_of(),
+        if eff_str_start.is_empty() { running_strings.view_of() } else { eff_str_start.view_of() },
         pb.string_first.view_of(),
         pb.string_last.view_of(),
         mut fonts,
@@ -11617,6 +11647,11 @@ pub fn paginate_document_compressed(
         cp.links = move links
         if !pb.spec.margin_boxes.is_empty() || options.has_page_templates() {
             built.stream_cmds.truncate(0u64)
+            let eff_str_start = if pb.string_start_override.is_empty() {
+                []
+            } else {
+                merge_string_start(running_strings.view_of(), pb.string_start_override.view_of())
+            }
             paint_margin_boxes_with_running(
                 mut built.stream_cmds,
                 pb.spec,
@@ -11627,7 +11662,7 @@ pub fn paginate_document_compressed(
                 page_num,
                 total_pages,
                 doc_title,
-                running_strings.view_of(),
+                if eff_str_start.is_empty() { running_strings.view_of() } else { eff_str_start.view_of() },
                 pb.string_first.view_of(),
                 pb.string_last.view_of(),
                 mut fonts,
@@ -12371,6 +12406,11 @@ pub fn StreamingPaginatorSession.step_overlays(
             let idx = sess.overlay_cursor
             let ov = sess.p.deferred_overlays[idx]
             sess.p.stream_cmds.truncate(0u64)
+            let eff_str_start = if ov.string_start_override.is_empty() {
+                []
+            } else {
+                merge_string_start(sess.running_strings.view_of(), ov.string_start_override.view_of())
+            }
             paint_margin_boxes(
                 mut sess.p.stream_cmds,
                 sess.p.overlay_specs[ov.spec_idx.to_u64()],
@@ -12381,7 +12421,7 @@ pub fn StreamingPaginatorSession.step_overlays(
                 ov.page_num,
                 total_pages,
                 doc_title,
-                sess.running_strings.view_of(),
+                if eff_str_start.is_empty() { sess.running_strings.view_of() } else { eff_str_start.view_of() },
                 ov.string_first.view_of(),
                 ov.string_last.view_of(),
                 mut fonts,
