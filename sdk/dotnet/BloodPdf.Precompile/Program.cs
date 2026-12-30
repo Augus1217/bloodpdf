@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using Wasmtime;
@@ -22,7 +23,11 @@ if (module.Imports.Count != 0)
 // The process keeps the assembly mapped. Compressed, the image takes a third of the
 // space there next to the copy that Wasmtime runs. Its size comes first.
 image ??= module.Serialize();
-using var output = File.Create(args[1]);
-output.Write(BitConverter.GetBytes(image.Length));
-using var brotli = new BrotliStream(output, CompressionLevel.Optimal);
-brotli.Write(image);
+var size = new byte[4];
+BinaryPrimitives.WriteInt32LittleEndian(size, image.Length);
+using var output = new MemoryStream();
+output.Write(size);
+using (var brotli = new BrotliStream(output, CompressionLevel.Optimal, leaveOpen: true))
+    brotli.Write(image);
+// Write in one go, so that an interrupted build leaves no newer, unfinished file behind.
+File.WriteAllBytes(args[1], output.ToArray());
