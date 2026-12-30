@@ -1506,6 +1506,11 @@ async function main() {
       const img = `<img src="${webp}" width="9" height="9">`;
       const table = engine.renderDetailed(getPresetById('stress50').html.replaceAll('<td>', `<td>${img}`));
       assert.deepEqual(table.warnings, ['img format not supported: image/webp (use PNG or JPEG)']);
+      // A border on the table body stops the streaming after the first batch.
+      const restarted = engine.renderDetailed(
+        `<table><tbody style="border:1px solid red">${`<tr><td>${img}</td></tr>`.repeat(200)}</tbody></table>`
+      );
+      assert.deepEqual(restarted.warnings, table.warnings);
       const templates = engine.renderDetailed(img, { headerTemplate: img, footerTemplate: img });
       assert.deepEqual(templates.warnings, table.warnings);
       const margins = engine.renderDetailed(
