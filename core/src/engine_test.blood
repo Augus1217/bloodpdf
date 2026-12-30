@@ -2052,3 +2052,87 @@ test "adversarial security bypasses and v170 regression guards" {
 
 
 
+
+// The line start (x, y) of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let nums: Vec<f64> = []
+    let lx: f64 = 0.0
+    let ly: f64 = 0.0
+    let i: u64 = 0u64
+    let n = pdf.len()
+    let last_str_match = false
+    while i < n {
+        let c = pdf[i]
+        if c == ' ' || c == '\n' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            let j = i + 1u64
+            while j < n && pdf[j] != ')' {
+                j += 1u64
+            }
+            last_str_match = j - i - 1u64 == text.len() && std.text.from_utf8_lossy(pdf[(i + 1u64)..j]) == text
+            i = j + 1u64
+            continue
+        }
+        let j = i
+        while j < n && pdf[j] != ' ' && pdf[j] != '\n' && pdf[j] != '\r' && pdf[j] != '(' {
+            j += 1u64
+        }
+        let tok = std.text.from_utf8_lossy(pdf[i..j])
+        if tok == "BT" {
+            lx = 0.0
+            ly = 0.0
+            nums.truncate(0u64)
+        } else if tok == "Tm" && nums.len() >= 6u64 {
+            lx = nums[nums.len() - 2u64]
+            ly = nums[nums.len() - 1u64]
+        } else if tok == "Td" && nums.len() >= 2u64 {
+            lx = lx + nums[nums.len() - 2u64]
+            ly = ly + nums[nums.len() - 1u64]
+        } else if tok == "Tj" && last_str_match {
+            out.push((lx, ly))
+        }
+        let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+        if v is .Some(f) {
+            nums.push(f)
+        } else {
+            nums.truncate(0u64)
+        }
+        last_str_match = last_str_match && tok.is_empty()
+        i = j
+    }
+    out
+}
+
+test "content after a streamed table keeps its margins and the body's content box" {
+    // The body's children after a streamed table are laid out one by one at the end of the
+    // file. They were placed at the body's margin edge with no left margin of their own (a
+    // `margin-left: auto` totals block sat at the left) and with no vertical margins between
+    // them. The same document rendered whole (the table in a <div>, which does not stream) is
+    // the reference.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css = "body{margin:0 30px}h2{margin:30px 0 10px}p{margin:20px 0}.tot{margin-left:auto;width:150px}.ind{margin-left:60px}"
+    let after = "<h2>NOTESX</h2><p>PARAX</p><div class=\"tot\">TOTALX</div><p class=\"ind\">INDENTX</p>"
+    let rows = std.bytes.Bytes.new()
+    for i in 1..301u64 {
+        rows.push_str("<tr><td>R")
+        rows.push_u64(i)
+        rows.push_str("</td><td>V</td></tr>")
+    }
+    let table = "<table><tbody>${rows.into_str_lossy()}</tbody></table>"
+    let streamed = render_html_to_pdf("<html><head><style>$css</style></head><body>$table$after</body></html>", opts)
+    let whole = render_html_to_pdf("<html><head><style>$css</style></head><body><div>$table</div>$after</body></html>", opts)
+    assert streamed.page_count == whole.page_count
+    for name in ["NOTESX", "PARAX", "TOTALX", "INDENTX"] {
+        let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), name)
+        let b = engine_test_text_pos(whole.pdf_bytes.view_of(), name)
+        assert a.len() == 1u64
+        assert b.len() == 1u64
+        assert std.f64.abs(a[0].0 - b[0].0) < 0.01
+        assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+    }
+}
