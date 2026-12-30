@@ -7347,3 +7347,59 @@ test "td max-width clamps column min-content width like Chrome and td flex keeps
     // Flex <td> keeps its 1-line content height instead of stretching to the 3-line sibling height
     assert fcell.h + 15.0 < tcell.h
 }
+
+test "layout text-overflow ellipsis counts word-spacing in the text it keeps" {
+    // Helvetica 10pt: "aa " = 13.34pt, "aa aa " = 26.68pt; ellipsis 10pt; box 40pt.
+    // Without word-spacing "aa aa" (24.46) + ellipsis fits; with 5pt per space it does not.
+    let html = """
+    <html><body><div id="a" style="width: 40pt; font: 10pt Helvetica; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">aa aa aa aa</div><div id="b" style="width: 40pt; font: 10pt Helvetica; word-spacing: 5pt; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">aa aa aa aa</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let a = lt_join_text(lt_must_id(lo, "a"), lo)
+    let b = lt_join_text(lt_must_id(lo, "b"), lo)
+    assert a.starts_with("aa aa")
+    assert b.starts_with("aa a") && !b.starts_with("aa aa")
+    assert b.ends_with("\u{2026}")
+}
+
+test "layout text-overflow ellipsis does not count a ligature across the cut" {
+    // The synthetic font gets an optional AV ligature 3.6pt narrower than A + V at 10pt. When the
+    // cut falls between A and V, V is truncated and no ligature is shaped, so the kept "A" is as
+    // wide as A plus its kerning with V. Counting the ligature made "A" fit 3.6pt too early.
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    reg.ttfs[0].ttf.gsub_ligas.push(GsubLigaEntry { key: 0x0001_0002u32, lig_gid: 18u16, delta: -440i16 })
+    font_init_ascii_caches(mut reg.ttfs[0].ttf)
+    let ell_w = reg.measure_text(fid, ellipsis_glyph_str(reg, fid), 10.0, 0.0)
+    let a_w = reg.measure_text(fid, "A", 10.0, 0.0) + reg.measure_pair_adjust(fid, 65u32, 86u32, 10.0, false)
+    assert reg.measure_pair_adjust(fid, 65u32, 86u32, 10.0, true) < reg.measure_pair_adjust(fid, 65u32, 86u32, 10.0, false) - 3.0
+    let narrow = ell_w + a_w - 1.0
+    let wide = ell_w + a_w + 0.3
+    let box = "white-space: nowrap; overflow: hidden; text-overflow: ellipsis"
+    let dom = parse_html("""
+    <div id="a" style="width: ${narrow}pt; $box">AVAV AVAV</div>
+    <div id="b" style="width: ${wide}pt; $box">AVAV AVAV</div>
+    <div id="c" style="width: ${narrow}pt; $box"><span>AVAV AVAV</span></div>
+    <div id="d" style="width: ${wide}pt; $box"><span>AVAV AVAV</span></div>
+    """)
+    let sheet = parse_stylesheet("body { margin: 0 } div { font: 10pt Test }")
+    let styled = compute_styles(dom, sheet, 400.0, 400.0)
+    let lo = layout_document(move dom, move styled, mut reg, 400.0, 400.0, 400.0, 400.0)
+    // Glyphs drawn in each box: the ellipsis alone, or "A" and the ellipsis
+    let n_ell = reg.shape_run(fid, ellipsis_glyph_str(reg, fid), 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0).gids.len()
+    assert lt_ell_glyphs(lt_must_id(lo, "a"), lo) == n_ell
+    assert lt_ell_glyphs(lt_must_id(lo, "b"), lo) == n_ell + 1u64
+    assert lt_ell_glyphs(lt_must_id(lo, "c"), lo) == n_ell
+    assert lt_ell_glyphs(lt_must_id(lo, "d"), lo) == n_ell + 1u64
+}
+
+priv fn lt_ell_glyphs(b: LayoutBox, lo: LayoutOutput) -> u64 {
+    let n: u64 = 0
+    for r in lt_runs(b, lo) { n = n + r.gids.len() }
+    for c in b.children { n = n + lt_ell_glyphs(c, lo) }
+    n
+}

@@ -7132,6 +7132,9 @@ priv fn truncate_box_runs_ltr(
     for b in move std.mem.take(mut children) {
         if b.run_len > 0u16 {
             let numeric = state.styled.pool.styles[b.style_id.to_u64()].numeric
+            // A shaped TrueType run has word-spacing baked into its kerns (run.word_spacing is 0),
+            // so the kept text is measured and shaped again with the box's CSS value.
+            let ws = state.styled.pool.styles[b.style_id.to_u64()].word_spacing
             let rs = b.run_start.to_u64()
             let rl = b.run_len.to_u64()
             let new_runs: Vec<u32> = []
@@ -7153,12 +7156,15 @@ priv fn truncate_box_runs_ltr(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = encode_utf8_prefix(cps.view_of(), mid)
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric)
+                        // the kept letters end where they sit in the whole run: the last one keeps its
+                        // kerning with the letter after it (HarfBuzz puts a pair's kerning on the first glyph)
+                        let next_k = if mid < cps.len() { fonts.measure_pair_adjust(r.font_id, cps[mid - 1u64], cps[mid], r.font_size, false, numeric) } else { 0.0 }
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric) + ellipsis_word_spacing(cand, ws) + next_k
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = encode_utf8_prefix(cps.view_of(), lo)
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, numeric)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, ws, FontLigatures.Normal, numeric)
                         shaped.snap_y = r.snap_y
                         let sw = shaped.width
                         let nr = state.runs.push_text_run(shaped)
@@ -7254,6 +7260,9 @@ priv fn truncate_box_runs_rtl(
         let b = children[ci].clone()
         if b.run_len > 0u16 {
             let numeric = state.styled.pool.styles[b.style_id.to_u64()].numeric
+            // A shaped TrueType run has word-spacing baked into its kerns (run.word_spacing is 0),
+            // so the kept text is measured and shaped again with the box's CSS value.
+            let ws = state.styled.pool.styles[b.style_id.to_u64()].word_spacing
             let rs = b.run_start.to_u64()
             let rl = b.run_len.to_u64()
             let new_rev: Vec<u32> = []
@@ -7281,12 +7290,12 @@ priv fn truncate_box_runs_rtl(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = if is_rtl_log { encode_utf8_prefix(cps.view_of(), mid) } else { encode_utf8_suffix(cps.view_of(), mid) }
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric)
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric) + ellipsis_word_spacing(cand, ws)
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = if is_rtl_log { encode_utf8_prefix(cps.view_of(), lo) } else { encode_utf8_suffix(cps.view_of(), lo) }
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, numeric)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, ws, FontLigatures.Normal, numeric)
                         shaped.snap_y = r.snap_y
                         let new_x = r_end - shaped.width
                         shaped.x = new_x
@@ -7334,6 +7343,18 @@ priv fn truncate_box_runs_rtl(
     children = move out
 }
 
+// `word-spacing` on the spaces of a candidate prefix (measure_text leaves it out).
+priv fn ellipsis_word_spacing(text: str, word_spacing: f64) -> f64 {
+    if word_spacing == 0.0 {
+        return 0.0
+    }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 32u8 { n = n + 1u64 }
+    }
+    word_spacing * n.to_f64()
+}
+
 priv fn truncate_line_with_ellipsis(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -7349,6 +7370,9 @@ priv fn truncate_line_with_ellipsis(
 ) -> () {
     let ell_str = ellipsis_glyph_str(fonts, block_font_id)
     let ell_w = fonts.measure_text(block_font_id, ell_str, block_style.font_size, block_style.letter_spacing, block_style.ligatures, block_style.numeric)
+    // A shaped TrueType run has word-spacing baked into its kerns (run.word_spacing is 0), so the
+    // kept text is measured and shaped again with the CSS value.
+    let ws = block_style.word_spacing
     if !is_rtl {
         let max_x = band_l + std.f64.max(0.0, avail_line_w - ell_w)
         let kept_any = false
@@ -7374,12 +7398,15 @@ priv fn truncate_line_with_ellipsis(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = encode_utf8_prefix(cps.view_of(), mid)
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, block_style.numeric)
+                        // the kept letters end where they sit in the whole run: the last one keeps its
+                        // kerning with the letter after it (HarfBuzz puts a pair's kerning on the first glyph)
+                        let next_k = if mid < cps.len() { fonts.measure_pair_adjust(r.font_id, cps[mid - 1u64], cps[mid], r.font_size, false, block_style.numeric) } else { 0.0 }
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, block_style.numeric) + ellipsis_word_spacing(cand, ws) + next_k
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = encode_utf8_prefix(cps.view_of(), lo)
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, block_style.numeric)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, ws, FontLigatures.Normal, block_style.numeric)
                         shaped.snap_y = r.snap_y
                         let sw = shaped.width
                         let nr = state.runs.push_text_run(shaped)
@@ -7432,12 +7459,12 @@ priv fn truncate_line_with_ellipsis(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = if is_rtl_log { encode_utf8_prefix(cps.view_of(), mid) } else { encode_utf8_suffix(cps.view_of(), mid) }
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, block_style.numeric)
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, block_style.numeric) + ellipsis_word_spacing(cand, ws)
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = if is_rtl_log { encode_utf8_prefix(cps.view_of(), lo) } else { encode_utf8_suffix(cps.view_of(), lo) }
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, block_style.numeric)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, ws, FontLigatures.Normal, block_style.numeric)
                         shaped.snap_y = r.snap_y
                         let new_x = r_end - shaped.width
                         shaped.x = new_x
