@@ -22516,9 +22516,24 @@ priv fn new_layout_state(
     }
 }
 
+// The right edge of the document's scrollable overflow, from the left of
+// the page area: what Blink compares with the page width before it shrinks
+// a document to fit. The root's flow lies after its left margin. Its
+// absolutely positioned children with the initial containing block are in
+// page-area coordinates already, and they count as well.
+priv fn print_document_right(root: LayoutBox, state: LayoutState) -> f64 {
+    let right = box_margin(root, state.edges).left + print_overflow_right(root, state, 0u32, true)
+    for child in root.children {
+        if (child.flags & BOX_FLAG_ICB_ABS) != 0u8 {
+            right = std.f64.max(right, print_overflow_right(child, state, 1u32))
+        }
+    }
+    right
+}
+
 // Only visible overflow propagates up to the page. Coordinates in the
 // layout tree are already relative to the root, before its outer margin.
-priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32) -> f64 {
+priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32, skip_icb_abs: bool = false) -> f64 {
     let style = state.styled.pool.styles[b.style_id.to_u64()]
     if !style.page_name.is_empty() || style.position == Position.Fixed {
         return 0.0
@@ -22544,7 +22559,9 @@ priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32) -> f6
             }
         }
         for child in b.children {
-            right = std.f64.max(right, print_overflow_right(child, state, depth + 1u32))
+            if !skip_icb_abs || (child.flags & BOX_FLAG_ICB_ABS) == 0u8 {
+                right = std.f64.max(right, print_overflow_right(child, state, depth + 1u32))
+            }
         }
     }
     if style.has_any_transform() && b.rect.w > 0.0 {
@@ -22682,11 +22699,14 @@ priv fn layout_document_impl(
         "",
         .None,
     )
+    // Absolutely positioned boxes of the root are laid out before the
+    // overflow is measured: they count toward it.
+    let html_id_opt = drain_root_positioned(mut state, mut fonts, body_id, mut root_box)
     // Blink expands the layout viewport once for horizontal print overflow,
     // then scales the contents back into the original paper margins.
     let eff_scale = base_scale
     if page_area is .Some((w, h)) {
-        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
+        let right = print_document_right(root_box, state)
         if right > content_w + 0.001 && content_w > 0.0 {
             // Headless Chromium limits the expansion to 150%.
             let shrink = std.f64.max(1.0 / 1.5, content_w / right)
@@ -22707,7 +22727,8 @@ priv fn layout_document_impl(
             root_box = layout_block_box_inner(
                 mut state, mut fonts, body_id, blink_ceil_px_pt(w / eff_scale), blink_ceil_px_pt(h / eff_scale), "", .None,
             )
-            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
+            html_id_opt = drain_root_positioned(mut state, mut fonts, body_id, mut root_box)
+            let new_right = print_document_right(root_box, state)
             // The page and expanded layout widths are independently rounded
             // to CSS pixels. A full-width block can occupy the rounded band
             // without overflowing it. A run beyond it can still fit the clip.
@@ -22720,7 +22741,6 @@ priv fn layout_document_impl(
         let idx = box_extra_ensure(mut root_box, mut state.extras)
         state.extras[idx].print_scale = eff_scale
     }
-    let html_id_opt = drain_root_positioned(mut state, mut fonts, body_id, mut root_box)
 
     // PNT-01: CSS Backgrounds 3 §2.11.2 root canvas background propagation:
     // If <html> has ANY background (color, gradient, or image), propagate <html>'s full background
