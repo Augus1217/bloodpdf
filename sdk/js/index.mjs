@@ -12,11 +12,17 @@ const textDecoder = new TextDecoder();
 
 /** Standard page sizes in PDF points (1 in = 72 pt, 1 mm = 72 / 25.4 pt). */
 export const PAGE_SIZES = Object.freeze({
+  A0: Object.freeze({ width: 2383.94, height: 3370.39 }),
+  A1: Object.freeze({ width: 1683.78, height: 2383.94 }),
+  A2: Object.freeze({ width: 1190.55, height: 1683.78 }),
+  A3: Object.freeze({ width: 841.89, height: 1190.55 }),
   A4: Object.freeze({ width: 595.28, height: 841.89 }),
+  A5: Object.freeze({ width: 419.53, height: 595.28 }),
+  A6: Object.freeze({ width: 297.64, height: 419.53 }),
   Letter: Object.freeze({ width: 612.0, height: 792.0 }),
   Legal: Object.freeze({ width: 612.0, height: 1008.0 }),
-  A3: Object.freeze({ width: 841.89, height: 1190.55 }),
-  A5: Object.freeze({ width: 419.53, height: 595.28 }),
+  Tabloid: Object.freeze({ width: 792.0, height: 1224.0 }),
+  Ledger: Object.freeze({ width: 1224.0, height: 792.0 }),
 });
 
 /**
@@ -142,12 +148,29 @@ export function resolvePageSize(pageSize) {
   }
   if (typeof pageSize === 'string') {
     const key = pageSize.trim().toLowerCase();
+    if (key === 'a0') return { ...PAGE_SIZES.A0 };
+    if (key === 'a1') return { ...PAGE_SIZES.A1 };
+    if (key === 'a2') return { ...PAGE_SIZES.A2 };
+    if (key === 'a3') return { ...PAGE_SIZES.A3 };
     if (key === 'a4') return { ...PAGE_SIZES.A4 };
+    if (key === 'a5') return { ...PAGE_SIZES.A5 };
+    if (key === 'a6') return { ...PAGE_SIZES.A6 };
     if (key === 'letter') return { ...PAGE_SIZES.Letter };
     if (key === 'legal') return { ...PAGE_SIZES.Legal };
-    if (key === 'a3') return { ...PAGE_SIZES.A3 };
-    if (key === 'a5') return { ...PAGE_SIZES.A5 };
-    throw new TypeError(`Unsupported pageSize: "${pageSize}" (expected A4, Letter, Legal, A3, A5, or { width, height })`);
+    if (key === 'tabloid') return { ...PAGE_SIZES.Tabloid };
+    if (key === 'ledger') return { ...PAGE_SIZES.Ledger };
+    const parts = pageSize.trim().split(/[\s,]+/).filter(Boolean);
+    if (parts.length === 2) {
+      const width = parseLengthPt(parts[0]);
+      const height = parseLengthPt(parts[1]);
+      if (width > 0 && height > 0) {
+        return { width, height };
+      }
+      throw new TypeError(`Invalid pageSize "${pageSize}": width and height must be positive`);
+    }
+    throw new TypeError(
+      `Unsupported pageSize: "${pageSize}" (expected A0..A6, Letter, Legal, Tabloid, Ledger, "W,H", or { width, height })`
+    );
   }
   if (typeof pageSize === 'object' && pageSize.width !== undefined && pageSize.height !== undefined) {
     return {
@@ -1436,7 +1459,8 @@ export class BloodPdfEngine {
       (options.landscape ? 1 : 0) |
       (options.compress === false ? 2 : 0) |
       (options.tagged === true ? 4 : 0) |
-      ((pdfStandardCode & 0xf) << 3);
+      ((pdfStandardCode & 0xf) << 3) |
+      (options.preferCssPageSize === false ? 128 : 0);
     const perCallAttachments = Array.isArray(options.attachments)
       ? options.attachments.map(normalizeAttachmentDescriptor)
       : [];

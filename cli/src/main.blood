@@ -35,6 +35,7 @@ priv struct CliOptions {
     page_height: f64
     scale: f64
     landscape: bool
+    prefer_css_page_size: bool
     compress: bool
     tagged: bool
     pdf_standard: bloodpdf.PdfStandard
@@ -64,6 +65,7 @@ priv fn CliOptions.default() -> CliOptions {
         page_height: bloodpdf.PAGE_A4_HEIGHT
         scale: 1.0
         landscape: false
+        prefer_css_page_size: true
         compress: true
         tagged: false
         pdf_standard: bloodpdf.PdfStandard.None
@@ -227,6 +229,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         render_opts.page_height = opts.page_height
         render_opts.scale = opts.scale
         render_opts.landscape = opts.landscape
+        render_opts.prefer_css_page_size = opts.prefer_css_page_size
         render_opts.compress = opts.compress
         render_opts.tagged = opts.tagged
         render_opts.pdf_standard = opts.pdf_standard
@@ -484,7 +487,9 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --footer-template <f.html>  HTML printed in the bottom margin of every page\n")
     text.push("  --font <[Family=]file.ttf>  Embed custom TrueType font for UTF-8 (repeatable)\n")
     text.push("  --image <[name=]file>       Register local image (PNG/JPEG/GIF/BMP/SVG) for <img src> (repeatable)\n")
-    text.push("  --page-size <size>          Page size: A4 (default), Letter, Legal, A3, A5\n")
+    text.push("  --page-size <size>          Page size: A4 (default), Letter, Legal, Tabloid, Ledger, A0..A6, or W,H (e.g. 100mm,50mm)\n")
+    text.push("  --prefer-css-page-size      Let CSS @page { size } override --page-size (default)\n")
+    text.push("  --no-prefer-css-page-size   Ignore CSS @page { size } dimensions so --page-size wins\n")
     text.push("  --scale <factor>            Scale webpage rendering between 0.1 and 2.0 (default: 1.0)\n")
     text.push("  --landscape                 Use landscape page orientation\n")
     text.push("  --no-compress               Disable Flate compression on PDF page streams (faster)\n")
@@ -518,6 +523,12 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             i += 1
         } else if a == "--landscape" {
             opts.landscape = true
+            i += 1
+        } else if a == "--prefer-css-page-size" {
+            opts.prefer_css_page_size = true
+            i += 1
+        } else if a == "--no-prefer-css-page-size" {
+            opts.prefer_css_page_size = false
             i += 1
         } else if a == "--no-compress" {
             opts.compress = false
@@ -630,7 +641,7 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             i += 1
         } else if a == "--page-size" {
             if i + 1 >= args.len() {
-                return .Err("--page-size requires a size (A4, Letter, Legal, A3, A5)")
+                return .Err("--page-size requires a size (A4, Letter, Legal, Tabloid, Ledger, A0..A6, or W,H)")
             }
             let (pw, ph) = parse_page_size(args[i + 1])?
             opts.page_width = pw
@@ -723,19 +734,49 @@ priv fn str_contains(haystack: str, needle: str) -> bool {
 
 priv fn parse_page_size(raw: str) -> Result<(f64, f64), str> {
     let lower = ascii_lower(raw.trim())
-    if lower == "a4" {
-        .Ok((bloodpdf.PAGE_A4_WIDTH, bloodpdf.PAGE_A4_HEIGHT))
-    } else if lower == "letter" {
-        .Ok((bloodpdf.PAGE_LETTER_WIDTH, bloodpdf.PAGE_LETTER_HEIGHT))
-    } else if lower == "legal" {
-        .Ok((bloodpdf.PAGE_LEGAL_WIDTH, bloodpdf.PAGE_LEGAL_HEIGHT))
+    if lower == "a0" {
+        return .Ok((bloodpdf.PAGE_A0_WIDTH, bloodpdf.PAGE_A0_HEIGHT))
+    } else if lower == "a1" {
+        return .Ok((bloodpdf.PAGE_A1_WIDTH, bloodpdf.PAGE_A1_HEIGHT))
+    } else if lower == "a2" {
+        return .Ok((bloodpdf.PAGE_A2_WIDTH, bloodpdf.PAGE_A2_HEIGHT))
     } else if lower == "a3" {
-        .Ok((841.89, 1190.55))
+        return .Ok((bloodpdf.PAGE_A3_WIDTH, bloodpdf.PAGE_A3_HEIGHT))
+    } else if lower == "a4" {
+        return .Ok((bloodpdf.PAGE_A4_WIDTH, bloodpdf.PAGE_A4_HEIGHT))
     } else if lower == "a5" {
-        .Ok((419.53, 595.28))
-    } else {
-        .Err("unsupported --page-size '$raw' (expected A4, Letter, Legal, A3, or A5)")
+        return .Ok((bloodpdf.PAGE_A5_WIDTH, bloodpdf.PAGE_A5_HEIGHT))
+    } else if lower == "a6" {
+        return .Ok((bloodpdf.PAGE_A6_WIDTH, bloodpdf.PAGE_A6_HEIGHT))
+    } else if lower == "letter" {
+        return .Ok((bloodpdf.PAGE_LETTER_WIDTH, bloodpdf.PAGE_LETTER_HEIGHT))
+    } else if lower == "legal" {
+        return .Ok((bloodpdf.PAGE_LEGAL_WIDTH, bloodpdf.PAGE_LEGAL_HEIGHT))
+    } else if lower == "tabloid" {
+        return .Ok((bloodpdf.PAGE_TABLOID_WIDTH, bloodpdf.PAGE_TABLOID_HEIGHT))
+    } else if lower == "ledger" {
+        return .Ok((bloodpdf.PAGE_LEDGER_WIDTH, bloodpdf.PAGE_LEDGER_HEIGHT))
     }
+    let tokens: Vec<str> = []
+    let comma_parts = raw.split(",")
+    for cp in comma_parts {
+        let space_parts = cp.trim().split(" ")
+        for sp in space_parts {
+            let t = sp.trim()
+            if !t.is_empty() {
+                tokens.push(t.clone())
+            }
+        }
+    }
+    if tokens.len() == 2 {
+        let pw = parse_length_pt(tokens[0])?
+        let ph = parse_length_pt(tokens[1])?
+        if pw <= 0.0 || ph <= 0.0 {
+            return .Err("invalid --page-size '$raw' (width and height must be positive)")
+        }
+        return .Ok((pw, ph))
+    }
+    .Err("unsupported --page-size '$raw' (expected A4, Letter, Legal, Tabloid, Ledger, A0..A6, or W,H like 100mm,50mm)")
 }
 
 priv fn parse_scale_arg(raw: str) -> Result<f64, str> {
@@ -783,7 +824,7 @@ priv fn parse_length_pt(raw: str) -> Result<f64, str> {
         std.Malformed { .. } => return .Err("invalid length value '$raw'")
     }
     if v < 0.0 {
-        return .Err("margin length cannot be negative: '$raw'")
+        return .Err("length cannot be negative: '$raw'")
     }
     .Ok(v * scale)
 }

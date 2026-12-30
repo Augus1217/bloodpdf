@@ -227,7 +227,7 @@ priv fn resolve_named_page_geometry_raw(
         blink_print_option_margin_pt(options.margin_right),
         blink_print_option_margin_pt(options.margin_bottom),
         blink_print_option_margin_pt(options.margin_left),
-        options.landscape, include_boxes,
+        options.landscape, include_boxes, options.prefer_css_page_size,
     )
     let w = if res.width < 72.0 { PAGE_A4_WIDTH } else { res.width }
     let h = if res.height < 72.0 { PAGE_A4_HEIGHT } else { res.height }
@@ -255,6 +255,7 @@ priv fn resolve_named_page_geometry_raw(
         box_width: res.box_width
         box_height: res.box_height
         box_sizing: res.box_sizing
+        css_size_specified: res.css_size_specified
     }
 }
 
@@ -319,19 +320,34 @@ priv fn measure_first_page(sheet: Stylesheet, options: RenderOptions) -> Resolve
     snap_page_geometry(sheet, move raw)
 }
 
+// Chrome's PDF backend quantizes emitted /MediaBox dimensions to a 300-DPI grid (72/300 = 0.24 pt).
+// - Page.printToPDF paper options (--page-size / RenderOptions) round up to whole PDF points first
+//   (e.g. A4 595.28x841.89 -> 596x842 -> 595.92x841.92; 100x50mm -> 284x142 -> 283.92x142.08).
+// - CSS `@page { size }` (when prefer_css_page_size is true) rounds to nearest whole PDF point first
+//   (e.g. A4 -> 595x842 -> 594.96x841.92; 100x50mm -> 283x142 -> 282.96x142.08).
+priv fn blink_snap_300dpi_pt(whole_pt: f64) -> f64 {
+    std.f64.floor(whole_pt / 0.24 + 0.5) * 0.24
+}
+
+priv fn blink_snap_paper_option_pt(pt: f64) -> f64 {
+    blink_snap_300dpi_pt(std.f64.ceil(pt - 1.0e-6))
+}
+
+priv fn blink_snap_css_page_pt(pt: f64) -> f64 {
+    blink_snap_300dpi_pt(std.f64.floor(pt + 0.5))
+}
+
 priv fn snap_page_geometry(sheet: Stylesheet, move raw: ResolvedPageStyle) -> ResolvedPageStyle {
-    let pw = raw.width
-    let ph = raw.height
-    // Chrome 159 lays out @page A4 at full ISO 595.28 x 841.89 pt (in resolve_page_content_area)
-    // and quantizes only the emitted PDF /MediaBox & margin boxes to 300-DPI 594.96 x 841.92 pt.
-    if !sheet.page_rules.is_empty() {
-        if std.f64.abs(pw - PAGE_A4_WIDTH) < 0.05 && std.f64.abs(ph - PAGE_A4_HEIGHT) < 0.05 {
-            pw = 594.96
-            ph = 841.92
-        } else if std.f64.abs(pw - PAGE_A4_HEIGHT) < 0.05 && std.f64.abs(ph - PAGE_A4_WIDTH) < 0.05 {
-            pw = 841.92
-            ph = 594.96
-        }
+    let _ = sheet
+    let pw = if raw.css_size_specified {
+        blink_snap_css_page_pt(raw.width)
+    } else {
+        blink_snap_paper_option_pt(raw.width)
+    }
+    let ph = if raw.css_size_specified {
+        blink_snap_css_page_pt(raw.height)
+    } else {
+        blink_snap_paper_option_pt(raw.height)
     }
     // Blink snaps @page margin box offsets to integer CSS px (pagination_utils.cc)
     ResolvedPageStyle {
@@ -354,6 +370,7 @@ priv fn snap_page_geometry(sheet: Stylesheet, move raw: ResolvedPageStyle) -> Re
         box_width: raw.box_width
         box_height: raw.box_height
         box_sizing: raw.box_sizing
+        css_size_specified: raw.css_size_specified
     }
 }
 

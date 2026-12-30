@@ -30,11 +30,17 @@ __all__ = [
 __version__ = "1.5.4"
 
 PAGE_SIZES: dict[str, tuple[float, float]] = {
+    "A0": (2383.94, 3370.39),
+    "A1": (1683.78, 2383.94),
+    "A2": (1190.55, 1683.78),
+    "A3": (841.89, 1190.55),
     "A4": (595.28, 841.89),
+    "A5": (419.53, 595.28),
+    "A6": (297.64, 419.53),
     "Letter": (612.0, 792.0),
     "Legal": (612.0, 1008.0),
-    "A3": (841.89, 1190.55),
-    "A5": (419.53, 595.28),
+    "Tabloid": (792.0, 1224.0),
+    "Ledger": (1224.0, 792.0),
 }
 
 _LENGTH_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*(mm|cm|in|pt|px)?$", re.IGNORECASE)
@@ -189,8 +195,15 @@ def resolve_page_size(
         for name, dims in PAGE_SIZES.items():
             if name.lower() == key:
                 return dims
+        parts = [p for p in re.split(r"[\s,]+", page_size.strip()) if p]
+        if len(parts) == 2:
+            w, h = parse_length_pt(parts[0]), parse_length_pt(parts[1])
+            if w > 0.0 and h > 0.0:
+                return (w, h)
+            raise ValueError(f'Invalid page_size "{page_size}": width and height must be positive')
         raise ValueError(
-            f'Unsupported page_size: "{page_size}" (expected A4, Letter, Legal, A3, A5, or (width, height))'
+            f'Unsupported page_size: "{page_size}" '
+            "(expected A0..A6, Letter, Legal, Tabloid, Ledger, 'W,H', or (width, height))"
         )
     if isinstance(page_size, Mapping):
         if "width" not in page_size or "height" not in page_size:
@@ -720,6 +733,7 @@ class Engine:
         css: str | Sequence[str] | None = None,
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
+        prefer_css_page_size: bool = True,
         scale: float = 1.0,
         tagged: bool = False,
         pdf_standard: str | None = None,
@@ -752,7 +766,12 @@ class Engine:
         m_top, m_right, m_bottom, m_left = parse_margin(margin)
         eff_scale = _normalize_scale(scale)
         std_code = _normalize_pdf_standard(pdf_standard)
-        render_flags = (1 if landscape else 0) | (4 if tagged else 0) | ((std_code & 0xF) << 3)
+        render_flags = (
+            (1 if landscape else 0)
+            | (4 if tagged else 0)
+            | ((std_code & 0xF) << 3)
+            | (0 if prefer_css_page_size else 128)
+        )
         per_call_atts = [_normalize_attachment(a) for a in attachments] if attachments else []
         eff_date = (creation_date or "").strip()
         eff_lang = (lang or "").strip()
@@ -895,6 +914,7 @@ class Engine:
         css: str | Sequence[str] | None = None,
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
+        prefer_css_page_size: bool = True,
         scale: float = 1.0,
         tagged: bool = False,
         pdf_standard: str | None = None,
@@ -912,6 +932,7 @@ class Engine:
             css=css,
             page_size=page_size,
             landscape=landscape,
+            prefer_css_page_size=prefer_css_page_size,
             scale=scale,
             tagged=tagged,
             pdf_standard=pdf_standard,

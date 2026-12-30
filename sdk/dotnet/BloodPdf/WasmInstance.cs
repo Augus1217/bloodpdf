@@ -219,11 +219,13 @@ internal sealed class WasmInstance
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
         var margin = options?.Margin ?? PageMargin.Default;
         var stdCode = (int)(options?.PdfStandard ?? PdfStandard.None);
-        // bloodpdf_render uses bit 1 to disable compression, bit 2 for tagged, bits 3..6 for PdfStandard.
+        // bloodpdf_render uses bit 1 to disable compression, bit 2 for tagged, bits 3..6 for PdfStandard,
+        // and bit 7 to ignore CSS @page { size } dimensions (prefer_css_page_size = false).
         var renderFlags =
             (options?.Landscape == true ? 1 : 0) |
             (options?.Tagged == true ? 4 : 0) |
-            ((stdCode & 0xF) << 3);
+            ((stdCode & 0xF) << 3) |
+            (options?.PreferCssPageSize == false ? 128 : 0);
 
         var perCallAttachments = options?.Attachments;
         var hasPerCallAttachments = perCallAttachments is { Count: > 0 };

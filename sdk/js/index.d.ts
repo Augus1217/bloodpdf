@@ -7,7 +7,18 @@ export type WasmSource =
   | Response
   | string;
 
-export type PageSizeName = 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5';
+export type PageSizeName =
+  | 'A0'
+  | 'A1'
+  | 'A2'
+  | 'A3'
+  | 'A4'
+  | 'A5'
+  | 'A6'
+  | 'Letter'
+  | 'Legal'
+  | 'Tabloid'
+  | 'Ledger';
 
 export type PdfStandard =
   | 'none'
@@ -39,7 +50,7 @@ export interface CustomPageSize {
   height: number | string;
 }
 
-export type PageSizeOption = PageSizeName | CustomPageSize;
+export type PageSizeOption = PageSizeName | (string & {}) | CustomPageSize;
 
 export interface MarginBox {
   top?: number | string;
@@ -114,6 +125,11 @@ export interface RenderOptions {
   fonts?: FontInput[];
   pageSize?: PageSizeOption;
   landscape?: boolean;
+  /**
+   * When `true` (default), CSS `@page { size }` overrides `pageSize`.
+   * Set `false` to match Chrome/Puppeteer's `preferCSSPageSize: false` so `pageSize` wins.
+   */
+  preferCssPageSize?: boolean;
   /** Print scale factor between 0.1 and 2.0 (default: 1.0), matching Chrome `Page.printToPDF({ scale })`. */
   scale?: number;
   /** Compress PDF page content streams with FlateDecode (default: true). Set false for fastest rendering. */
@@ -158,11 +174,17 @@ export interface RenderDetailedResult {
 }
 
 export const PAGE_SIZES: Readonly<{
+  A0: Readonly<{ width: number; height: number }>;
+  A1: Readonly<{ width: number; height: number }>;
+  A2: Readonly<{ width: number; height: number }>;
+  A3: Readonly<{ width: number; height: number }>;
   A4: Readonly<{ width: number; height: number }>;
+  A5: Readonly<{ width: number; height: number }>;
+  A6: Readonly<{ width: number; height: number }>;
   Letter: Readonly<{ width: number; height: number }>;
   Legal: Readonly<{ width: number; height: number }>;
-  A3: Readonly<{ width: number; height: number }>;
-  A5: Readonly<{ width: number; height: number }>;
+  Tabloid: Readonly<{ width: number; height: number }>;
+  Ledger: Readonly<{ width: number; height: number }>;
 }>;
 
 export class BloodPdfError extends Error {

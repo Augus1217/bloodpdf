@@ -886,12 +886,17 @@ async function main() {
       assert.ok(text.includes('/Subtype /Type0') && text.includes('/ToUnicode '), 'Expected Type0 + /ToUnicode');
     });
 
-    await test('CLI: --page-size A4|Letter|Legal & --landscape emit exact /MediaBox dimensions', async () => {
+    await test('CLI: --page-size A0..A6|Letter|Legal|Tabloid|Ledger|W,H & --landscape emit Chrome 300-DPI /MediaBox dimensions', async () => {
       const cases = [
-        { args: ['--page-size', 'A4'], w: 595.28, h: 841.89 },
+        { args: ['--page-size', 'A4'], w: 595.92, h: 841.92 },
         { args: ['--page-size', 'Letter'], w: 612.0, h: 792.0 },
         { args: ['--page-size', 'Legal'], w: 612.0, h: 1008.0 },
-        { args: ['--page-size', 'A4', '--landscape'], w: 841.89, h: 595.28 },
+        { args: ['--page-size', 'Tabloid'], w: 792.0, h: 1224.0 },
+        { args: ['--page-size', 'Ledger'], w: 1224.0, h: 792.0 },
+        { args: ['--page-size', 'A0'], w: 2383.92, h: 3371.04 },
+        { args: ['--page-size', 'A6'], w: 298.08, h: 420.0 },
+        { args: ['--page-size', '100mm,50mm', '--margin', '5mm'], w: 283.92, h: 142.08 },
+        { args: ['--page-size', 'A4', '--landscape'], w: 841.92, h: 595.92 },
         { args: ['--page-size', 'Letter', '--landscape'], w: 792.0, h: 612.0 },
         { args: ['--page-size', 'Legal', '--landscape'], w: 1008.0, h: 612.0 },
       ];
@@ -901,9 +906,11 @@ async function main() {
         const pdf = new Uint8Array(r.stdout);
         assertValidPdf(pdf, `CLI ${c.args.join(' ')}`);
         const boxes = extractMediaBoxes(pdf);
-        assert.equal(boxes.length, 1);
-        assert.ok(Math.abs(boxes[0][2] - c.w) < 0.05, `${c.args.join(' ')} width=${boxes[0][2]} expected ${c.w}`);
-        assert.ok(Math.abs(boxes[0][3] - c.h) < 0.05, `${c.args.join(' ')} height=${boxes[0][3]} expected ${c.h}`);
+        assert.ok(boxes.length >= 1);
+        for (const box of boxes) {
+          assert.ok(Math.abs(box[2] - c.w) < 0.05, `${c.args.join(' ')} width=${box[2]} expected ${c.w}`);
+          assert.ok(Math.abs(box[3] - c.h) < 0.05, `${c.args.join(' ')} height=${box[3]} expected ${c.h}`);
+        }
       }
     });
 

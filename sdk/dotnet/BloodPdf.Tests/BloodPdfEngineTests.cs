@@ -299,6 +299,23 @@ public sealed class BloodPdfEngineTests
         AssertValidPdf17(pdf);
         var text = Encoding.Latin1.GetString(pdf);
         Assert.Contains("/MediaBox [0 0 792 612]", text, StringComparison.Ordinal);
+
+        // Puppeteer formats + custom W,H + PreferCssPageSize (GH #99, #100)
+        Assert.Contains("/MediaBox [0 0 792 1224]", Encoding.Latin1.GetString(engine.Render("<p>Tabloid</p>", new RenderOptions { PageSize = PageSize.Tabloid })), StringComparison.Ordinal);
+        Assert.Contains("/MediaBox [0 0 1224 792]", Encoding.Latin1.GetString(engine.Render("<p>Ledger</p>", new RenderOptions { PageSize = PageSize.Ledger })), StringComparison.Ordinal);
+        Assert.Contains("/MediaBox [0 0 298.08 420]", Encoding.Latin1.GetString(engine.Render("<p>A6</p>", new RenderOptions { PageSize = PageSize.A6 })), StringComparison.Ordinal);
+        var customPdf = engine.Render("<p>Label</p>", new RenderOptions { PageSize = PageSize.Parse("100mm,50mm") });
+        Assert.Contains("/MediaBox [0 0 283.92 142.08]", Encoding.Latin1.GetString(customPdf), StringComparison.Ordinal);
+        var cliCustom = RenderViaNativeCli("<p>Label</p>", "--page-size", "100mm,50mm");
+        Assert.Equal(Sha256Hex(customPdf), Sha256Hex(cliCustom));
+
+        const string cssHtml = "<!doctype html><style>@page { size: 50mm 100mm }</style><p>Hi</p>";
+        var cssWins = engine.Render(cssHtml, new RenderOptions { PageSize = PageSize.A4 });
+        Assert.Contains("/MediaBox [0 0 142.08 282.96]", Encoding.Latin1.GetString(cssWins), StringComparison.Ordinal);
+        var optWins = engine.Render(cssHtml, new RenderOptions { PageSize = PageSize.A4, PreferCssPageSize = false });
+        Assert.Contains("/MediaBox [0 0 595.92 841.92]", Encoding.Latin1.GetString(optWins), StringComparison.Ordinal);
+        var cliOpt = RenderViaNativeCli(cssHtml, "--page-size", "A4", "--no-prefer-css-page-size");
+        Assert.Equal(Sha256Hex(optWins), Sha256Hex(cliOpt));
     }
 
     [Fact]
