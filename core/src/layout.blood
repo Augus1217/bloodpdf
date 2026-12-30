@@ -7592,6 +7592,54 @@ priv fn layout_split_inline_node(
     state.layout_depth = state.layout_depth - 1u32
 }
 
+// CSS 2.1 §10.5 and §10.7: against a containing block without a definite height, a
+// percentage height is auto, min-height is 0 and max-height is none.
+priv fn drop_indefinite_pct_height(mut state: LayoutState, node_id: u32) -> () {
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    // Positioned boxes resolve against their own containing block, not the parent.
+    if s.position == Position.Absolute || s.position == Position.Fixed {
+        return
+    }
+    if !length_has_pct(s.height) && !length_has_pct(s.min_height) && !length_has_pct(s.max_height) {
+        return
+    }
+    // Replaced content is not sliced across pages, so its percentages keep fitting the page.
+    let node = state.dom.nodes[node_id.to_u64()]
+    if is_replaced_elem(state.dom.node_tag(node_id), node.is_svg) {
+        return
+    }
+    let ms = state.styled.pool.get(sid)
+    if length_has_pct(ms.height) {
+        ms.height = Length.auto()
+    }
+    if length_has_pct(ms.min_height) {
+        ms.min_height = Length.pt(0.0)
+    }
+    if length_has_pct(ms.max_height) {
+        ms.max_height = Length.none()
+    }
+    state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move ms)
+}
+
+// Flex and grid items, table cells and aspect-ratio boxes can get a definite height from
+// something other than their own `height`.
+priv fn has_indefinite_height(state: LayoutState, node_id: u32, setup: BlockLayoutSetup) -> bool {
+    if setup.has_def_h {
+        return false
+    }
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    if s.aspect_ratio > 0.001 || s.display == Display.TableCell {
+        return false
+    }
+    let parent = state.dom.nodes[node_id.to_u64()].parent
+    if parent == DOM_NONE {
+        return true
+    }
+    let pd = state.styled.pool.styles[state.styled.node_style_id(parent).to_u64()].display
+    pd != Display.Flex && pd != Display.InlineFlex && pd != Display.Grid && pd != Display.InlineGrid
+}
+
 priv fn layout_block_step_children(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -7630,6 +7678,9 @@ priv fn layout_block_step_children(
             continue
         }
 
+        if has_indefinite_height(state, frame.node_id, frame.setup) {
+            drop_indefinite_pct_height(mut state, cid)
+        }
         let csid = state.styled.node_style_id(cid)
         let cs_st = state.styled.pool.styles[csid.to_u64()]
         let cs_disp = cs_st.display
