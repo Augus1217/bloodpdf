@@ -1422,3 +1422,92 @@ test "SVG-10 vector-effect non-scaling-stroke and paint-order stroke fill" {
     let p_fill = std.text.find(pdf_str, "0.996 0.941 0.541 rg") catch { NotFound => 0u64 }
     assert p_stroke < p_fill
 }
+
+test "r2_svg_01_02_03 pct_opacity diag_stroke transform_origin markers pattern and mask" {
+    // R2-SVG-01: percentage opacity, normalized diagonal % stroke-width, CSS transform-origin
+    let m1 = """
+    <svg width="300" height="60" viewBox="0 0 300 60" overflow="visible">
+      <rect x="0" y="0" width="20" height="20" fill="#16a34a" fill-opacity="30%" stroke="#2563eb" stroke-opacity="40%" stroke-width="10%"/>
+      <rect x="25" y="25" width="50" height="50" fill="#9333ea" style="transform-origin: 50px 50px; transform: rotate(45deg);"/>
+    </svg>
+    """
+    let reg1 = FontRegistry.new()
+    let cmds1 = render_svg_str(m1, Rect { x: 0.0, y: 0.0, w: 300.0, h: 60.0 }, mut reg1, Color.black())
+    assert cmds1.len() == 2
+    match cmds1[0] {
+        DrawCommand.DrawPath { path } => {
+            assert svg_test_near(path.fill_opacity, 0.30)
+            assert svg_test_near(path.stroke_opacity, 0.40)
+            // 10% of sqrt((300^2 + 60^2)/2) = 21.6333
+            assert std.f64.abs(path.stroke_width - 21.6333) < 0.1
+        }
+        _ => assert false
+    }
+    match cmds1[1] {
+        DrawCommand.DrawPath { path } => {
+            // Rotated 45deg around (50, 50): center stays at (50, 50), top-left corner (25, 25) moves to (50, 50 - 25*sqrt(2))
+            if path.ops[0] is PathOp.MoveTo { x, y } {
+                assert std.f64.abs(x - 50.0) < 0.2 && std.f64.abs(y - (50.0 - 35.355)) < 0.2
+            } else { assert false }
+        }
+        _ => assert false
+    }
+
+    // R2-SVG-02: <marker> start/mid/end with orient="auto"
+    let m2 = """
+    <svg width="200" height="100" viewBox="0 0 200 100" overflow="visible">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#dc2626"/>
+        </marker>
+        <marker id="dot" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="4" markerHeight="4">
+          <circle cx="5" cy="5" r="4" fill="#2563eb"/>
+        </marker>
+      </defs>
+      <path d="M 10 50 L 100 20 L 180 80" fill="none" stroke="#111" stroke-width="4" marker-start="url(#dot)" marker-mid="url(#dot)" marker-end="url(#arrow)"/>
+    </svg>
+    """
+    let reg2 = FontRegistry.new()
+    let cmds2 = render_svg_str(m2, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg2, Color.black())
+    let path_cnt: u32 = 0
+    for c in cmds2 { if c is DrawCommand.DrawPath { .. } { path_cnt += 1 } }
+    assert path_cnt == 4 // 1 main path + 2 dot markers + 1 arrow marker
+
+    // R2-SVG-03: <pattern> tiled clipped fill & <mask> soft-mask group emitted into PDF /SMask
+    let m3 = """
+    <svg width="200" height="100" viewBox="0 0 200 100" overflow="visible">
+      <defs>
+        <pattern id="pat" width="10" height="10" patternUnits="userSpaceOnUse">
+          <rect width="5" height="10" fill="#2563eb"/>
+        </pattern>
+        <mask id="msk">
+          <rect width="40" height="40" fill="white"/>
+          <circle cx="20" cy="20" r="10" fill="black"/>
+        </mask>
+      </defs>
+      <rect x="0" y="0" width="30" height="20" fill="url(#pat)"/>
+      <rect x="60" y="0" width="40" height="40" fill="#16a34a" mask="url(#msk)"/>
+    </svg>
+    """
+    let reg3 = FontRegistry.new()
+    let cmds3 = render_svg_str(m3, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg3, Color.black())
+    let saw_soft_mask = false
+    let pat_paths: u32 = 0
+    for c in cmds3 {
+        if c is DrawCommand.BeginSoftMask { .. } { saw_soft_mask = true }
+        if c is DrawCommand.DrawPath { .. } { pat_paths += 1 }
+    }
+    assert saw_soft_mask
+    assert pat_paths >= 6 // 3x2 tiles for 30x20 rect with 10x10 pattern + masked rect
+    let doc3 = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList { width: 200.0, height: 100.0, commands: move cmds3, links: [] }]
+        fonts: reg3.finalize_resources()
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf3 = write_pdf(doc3)?
+    let pdf3_str = std.text.from_utf8_lossy(pdf3.view_of())
+    assert pdf3_str.contains("/SMask << /Type /Mask /S /Luminosity /BC [0 0 0] /G ")
+}

@@ -662,7 +662,15 @@ pub enum Display {
     TableColumnGroup
     TableCaption
     ListItem
+    Contents
     None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContainerType {
+    Normal
+    InlineSize
+    Size
 }
 
 @derive(Copy, Eq, Show)
@@ -710,6 +718,7 @@ pub enum TextAlign {
     Justify
     Start
     End
+    WebkitCenter
 }
 
 @derive(Copy, Eq, Show)
@@ -1364,6 +1373,15 @@ pub struct CssRule {
     pub order: u32
     pub layer: u32 = 0
     pub layer_name: str = ""
+    pub container_queries: Vec<(str, str)> = []
+}
+
+pub struct CssPropertyDef {
+    pub name: str
+    pub syntax: str
+    pub inherits: bool
+    pub initial_value: str
+    pub has_initial: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -1394,6 +1412,10 @@ pub enum ContentToken {
     StringRef { name: str, policy: StringPolicy = StringPolicy.First }
     Counter { name: str, style: ListStyleType = ListStyleType.Decimal }
     Counters { name: str, separator: str, style: ListStyleType = ListStyleType.Decimal }
+    OpenQuote
+    CloseQuote
+    NoOpenQuote
+    NoCloseQuote
 }
 
 pub struct MarginBackground {
@@ -1497,6 +1519,7 @@ pub struct Stylesheet {
     pub page_rules: Vec<PageRule>
     pub font_faces: Vec<FontFaceRule>
     pub layer_order: Vec<str> = []
+    pub property_defs: Vec<CssPropertyDef> = []
 }
 
 // calc-size(auto, ...) needs the intrinsic size from layout, plus the unit
@@ -1683,7 +1706,12 @@ pub struct ComputedStyle {
     pub page_name: str
     pub string_set: Vec<StringSetOp>
     pub counter_reset: Vec<CounterOp>
+    pub counter_set: Vec<CounterOp> = []
     pub counter_increment: Vec<CounterOp>
+    pub quotes: Vec<str> = []
+    pub quotes_none: bool = false
+    pub container_type: ContainerType = ContainerType.Normal
+    pub container_name: str = ""
     pub background_radial_gradient: Option<RadialGradient>
     pub background_conic_gradient: Option<ConicGradient> = .None
     pub background_image_url: str
@@ -2097,6 +2125,10 @@ priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
                 name == bn && separator == bsep && style == bs
             _ => false
         }
+        ContentToken.OpenQuote => match b { ContentToken.OpenQuote => true, _ => false }
+        ContentToken.CloseQuote => match b { ContentToken.CloseQuote => true, _ => false }
+        ContentToken.NoOpenQuote => match b { ContentToken.NoOpenQuote => true, _ => false }
+        ContentToken.NoCloseQuote => match b { ContentToken.NoCloseQuote => true, _ => false }
     }
 }
 
@@ -2319,7 +2351,12 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && clip_path_eq(a.clip_path, b.clip_path)
         && string_sets_eq(a.string_set.view_of(), b.string_set.view_of())
         && counter_ops_eq(a.counter_reset.view_of(), b.counter_reset.view_of())
+        && counter_ops_eq(a.counter_set.view_of(), b.counter_set.view_of())
         && counter_ops_eq(a.counter_increment.view_of(), b.counter_increment.view_of())
+        && a.quotes_none == b.quotes_none
+        && str_vec_eq(a.quotes.view_of(), b.quotes.view_of())
+        && a.container_type == b.container_type
+        && a.container_name == b.container_name
 }
 
 priv fn computed_style_hash(s: ComputedStyle) -> u64 {
@@ -2330,7 +2367,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
         Display.Table => 9, Display.InlineTable => 20, Display.TableRowGroup => 10, Display.TableHeaderGroup => 11
         Display.TableFooterGroup => 12, Display.TableRow => 13, Display.TableCell => 14
         Display.TableColumn => 15, Display.TableColumnGroup => 16, Display.TableCaption => 17
-        Display.ListItem => 18, Display.None => 19
+        Display.ListItem => 18, Display.Contents => 21, Display.None => 19
     }
     h = fnv_mix_u64(h, disp_u)
     h = fnv_mix_u64(h, s.decoration_parent.to_u64())
@@ -2341,7 +2378,7 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_f64(h, s.line_height)
     let ta_u: u64 = match s.text_align {
         TextAlign.Left => 0, TextAlign.Center => 1, TextAlign.Right => 2, TextAlign.Justify => 3
-        TextAlign.Start => 4, TextAlign.End => 5
+        TextAlign.Start => 4, TextAlign.End => 5, TextAlign.WebkitCenter => 6
     }
     h = fnv_mix_u64(h, ta_u)
     h = fnv_mix_len(h, s.width)
@@ -2368,7 +2405,11 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
     h = fnv_mix_u64(h, s.transforms.len())
     h = fnv_mix_u64(h, s.grid_template_columns.len())
     h = fnv_mix_str(h, s.page_name)
-    h = fnv_mix_u64(h, (if s.column_span_all { 1u64 } else { 0u64 }) | (if s.column_fill_auto { 2u64 } else { 0u64 }))
+    h = fnv_mix_u64(h, (if s.column_span_all { 1u64 } else { 0u64 }) | (if s.column_fill_auto { 2u64 } else { 0u64 }) | (if s.quotes_none { 4u64 } else { 0u64 }))
+    h = fnv_mix_u64(h, s.counter_set.len() * 31 + s.quotes.len())
+    let ct_u: u64 = match s.container_type { ContainerType.Normal => 0, ContainerType.InlineSize => 1, ContainerType.Size => 2 }
+    h = fnv_mix_u64(h, ct_u)
+    if !s.container_name.is_empty() { h = fnv_mix_str(h, s.container_name) }
     h
 }
 
@@ -2756,6 +2797,8 @@ pub enum DrawCommand {
     SetOpacity { fill_alpha: f64, stroke_alpha: f64 }
     BeginOpacityGroup { alpha: f64 }
     EndOpacityGroup
+    BeginSoftMask { is_alpha: bool, mask_cmds: Vec<DrawCommand> }
+    EndSoftMask
     Transform { matrix: Matrix2D }
     ClipRect { rect: Rect, radii: CornerRadii }
     ClipPath { ops: Vec<PathOp>, fill_rule: FillRule }

@@ -3023,6 +3023,69 @@ priv fn emit_draw_commands_range(
                 s.push_str("Q\n")
                 st = PdfStreamState.unknown()
             }
+            DrawCommand.BeginSoftMask { is_alpha, mask_cmds } => {
+                end_text_if_open(mut st, mut s)
+                if group_depth < 8u32 && !mask_cmds.is_empty() {
+                    let sub_tr = tracker_new()
+                    sub_tr.tagged = false
+                    sub_tr.page_id = tr.page_id
+                    let sub_s = std.bytes.Bytes.with_capacity(mask_cmds.len() * 48 + 64)
+                    let sub_st = PdfStreamState.unknown()
+                    emit_draw_commands_range(
+                        mut w,
+                        mut sub_tr,
+                        mut sub_s,
+                        mut sub_st,
+                        mask_cmds.view_of(),
+                        0u64,
+                        mask_cmds.len(),
+                        page_w,
+                        page_h,
+                        fonts,
+                        font_res_ids,
+                        font_obj_ids,
+                        img_res_ids,
+                        img_obj_ids,
+                        compress,
+                        group_depth + 1u32,
+                        tt_end_id,
+                    )
+                    end_text_if_open(mut sub_st, mut sub_s)
+                    let form_dict = std.bytes.Bytes.with_capacity(256)
+                    form_dict.push_str("/Type /XObject /Subtype /Form /BBox [0 0 ")
+                    push_num(mut form_dict, page_w)
+                    form_dict.push_byte(32u8)
+                    push_num(mut form_dict, page_h)
+                    form_dict.push_str("] /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Resources ")
+                    push_resources_dict(mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
+                    let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
+                    let mask_form_id = pdf_add_stream_object(mut w, form_dict.view_of(), sub_vec.view_of(), compress)
+                    let gs_b = std.bytes.Bytes.with_capacity(128)
+                    if is_alpha {
+                        gs_b.push_str("<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G ")
+                        gs_b.push_u64(mask_form_id.to_u64())
+                        gs_b.push_str(" 0 R >> >>")
+                    } else {
+                        gs_b.push_str("<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /BC [0 0 0] /G ")
+                        gs_b.push_u64(mask_form_id.to_u64())
+                        gs_b.push_str(" 0 R >> >>")
+                    }
+                    let gs_vec = std.bytes.Bytes.into_vec(move gs_b)
+                    let gs_obj_id = pdf_add_object(mut w, gs_vec)
+                    let gs_idx = add_custom_gs(mut tr, gs_obj_id)
+                    s.push_str("q\n/GS")
+                    s.push_u64(gs_idx.to_u64())
+                    s.push_str(" gs\n")
+                } else {
+                    s.push_str("q\n")
+                }
+                st = PdfStreamState.unknown()
+            }
+            DrawCommand.EndSoftMask => {
+                end_text_if_open(mut st, mut s)
+                s.push_str("Q\n")
+                st = PdfStreamState.unknown()
+            }
             DrawCommand.Transform { matrix } => {
                 end_text_if_open(mut st, mut s)
                 // Conjugate top-down affine matrix into PDF bottom-left coordinate space:
@@ -3654,6 +3717,7 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
     for i in 0..cmds.len() {
         match cmds[i] {
             DrawCommand.BeginOpacityGroup { .. }
+            | DrawCommand.BeginSoftMask { .. }
             | DrawCommand.FillLinearGradient { .. }
             | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. } => return true

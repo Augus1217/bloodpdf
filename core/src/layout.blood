@@ -199,6 +199,8 @@ priv struct LayoutState {
     inline_cb_rects: Vec<(u32, Rect, bool, bool)>
     counters: Vec<CounterEntry>
     counter_depth: u32
+    quote_depth: u32 = 0u32
+    active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
     warnings: Vec<str>
     unresolved: UnresolvedImages
@@ -1163,10 +1165,26 @@ priv fn format_counter_num(style_type: ListStyleType, val: i32) -> str {
     }
 }
 
-priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], cur_d: u32) -> () {
+priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], sets: [CounterOp], cur_d: u32) -> () {
     for i in 0..resets.len() {
         let op = resets[i]
-        state.counters.push(CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
+        // CSS Lists 3 §6.1: resetting the same counter name at the same scope replaces it
+        let replaced = false
+        let n = state.counters.len()
+        for ri in 0..n {
+            let idx = n - 1u64 - ri
+            if state.counters[idx].scope_depth < cur_d {
+                break
+            }
+            if state.counters[idx].scope_depth == cur_d && state.counters[idx].name == op.name {
+                state.counters[idx].value = op.value
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            state.counters.push(CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
+        }
     }
     for i in 0..increments.len() {
         let op = increments[i]
@@ -1184,33 +1202,61 @@ priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], incremen
             state.counters.push(CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
         }
     }
-}
-
-// Enter an element for CSS counters. The element's own counter-reset and
-// counter-increment apply first, then those of its ::before pseudo-element
-// (for example `.step::before { counter-increment: step; content: counter(step) }`).
-// The ::before ops share the element's scope.
-priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle, node_id: u32) -> u32 {
-    let prev_depth = state.counter_depth
-    let ps_resets: Vec<CounterOp> = []
-    let ps_incs: Vec<CounterOp> = []
-    if !state.styled.before_styles.is_empty() && state.styled.before_style_id(node_id) is .Some(ps_sid) {
-        let ps = state.styled.pool.styles[ps_sid.to_u64()]
-        if ps.has_content && ps.display != Display.None {
-            ps_resets = ps.counter_reset.clone()
-            ps_incs = ps.counter_increment.clone()
+    for i in 0..sets.len() {
+        let op = sets[i]
+        let found = false
+        let n = state.counters.len()
+        for ri in 0..n {
+            let idx = n - 1u64 - ri
+            if state.counters[idx].name == op.name {
+                state.counters[idx].value = op.value
+                found = true
+                break
+            }
+        }
+        if !found {
+            state.counters.push(CounterEntry { name: op.name.clone(), value: op.value, scope_depth: cur_d })
         }
     }
-    let has_ops = !s.counter_reset.is_empty() || !s.counter_increment.is_empty()
-        || !ps_resets.is_empty() || !ps_incs.is_empty()
-    if !has_ops {
-        return prev_depth
+}
+
+// Enter an element for CSS counters (CSS Lists 3 §6.1):
+// - The element's own counter-reset/increment/set instantiate at the PARENT's scope
+//   depth (`prev_depth`) so subsequent siblings share the scope until the parent exits.
+// - Then `counter_depth` increments to `prev_depth + 1` for the element's children
+//   and its `::before`/`::after` pseudo-elements.
+priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle, node_id: u32) -> u32 {
+    let prev_depth = state.counter_depth
+    if !s.counter_reset.is_empty() || !s.counter_increment.is_empty() || !s.counter_set.is_empty() {
+        counters_apply_ops(mut state, s.counter_reset.view_of(), s.counter_increment.view_of(), s.counter_set.view_of(), prev_depth)
     }
     state.counter_depth = prev_depth + 1u32
-    let cur_d = state.counter_depth
-    counters_apply_ops(mut state, s.counter_reset.view_of(), s.counter_increment.view_of(), cur_d)
-    counters_apply_ops(mut state, ps_resets.view_of(), ps_incs.view_of(), cur_d)
+    if !state.styled.before_styles.is_empty() && state.styled.before_style_id(node_id) is .Some(ps_sid) {
+        let ps = state.styled.pool.styles[ps_sid.to_u64()]
+        if ps.has_content && ps.display != Display.None
+            && (!ps.counter_reset.is_empty() || !ps.counter_increment.is_empty() || !ps.counter_set.is_empty())
+        {
+            let ps_r = ps.counter_reset.clone()
+            let ps_i = ps.counter_increment.clone()
+            let ps_s = ps.counter_set.clone()
+            counters_apply_ops(mut state, ps_r.view_of(), ps_i.view_of(), ps_s.view_of(), state.counter_depth)
+        }
+    }
     prev_depth
+}
+
+priv fn counters_apply_after_node(mut state: LayoutState, node_id: u32) -> () {
+    if !state.styled.after_styles.is_empty() && state.styled.after_style_id(node_id) is .Some(ps_sid) {
+        let ps = state.styled.pool.styles[ps_sid.to_u64()]
+        if ps.has_content && ps.display != Display.None
+            && (!ps.counter_reset.is_empty() || !ps.counter_increment.is_empty() || !ps.counter_set.is_empty())
+        {
+            let ps_r = ps.counter_reset.clone()
+            let ps_i = ps.counter_increment.clone()
+            let ps_s = ps.counter_set.clone()
+            counters_apply_ops(mut state, ps_r.view_of(), ps_i.view_of(), ps_s.view_of(), state.counter_depth)
+        }
+    }
 }
 
 priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
@@ -1226,6 +1272,58 @@ priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
         }
     }
     state.counter_depth = prev_depth
+}
+
+priv fn enter_container_if_needed(mut state: LayoutState, node_id: u32, s: ComputedStyle, cw: f64, ch_opt: Option<f64>) -> bool {
+    if s.container_type == ContainerType.Normal {
+        return false
+    }
+    if state.styled.container_sheet.is_none() {
+        return false
+    }
+    let is_size = s.container_type == ContainerType.Size
+    let ch = ch_opt ?? 0.0
+    state.active_containers.push(ActiveContainer {
+        node_id
+        name: s.container_name.clone()
+        width_pt: cw
+        height_pt: ch
+        is_size
+    })
+    restyle_subtree_for_containers(
+        state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
+    )
+    true
+}
+
+priv fn exit_container_if_needed(mut state: LayoutState, pushed: bool) -> () {
+    if pushed && !state.active_containers.is_empty() {
+        let _ = try { state.active_containers.pop()? } catch { std.NotFound { .. } => return }
+    }
+}
+
+priv fn collect_flattened_children_into(state: LayoutState, parent_id: u32, mut out: Vec<u32>, depth: u32) -> () {
+    if depth > 32u32 { return }
+    let cid = state.dom.first_child(parent_id)
+    while cid != DOM_NONE {
+        let cn = state.dom.nodes[cid.to_u64()]
+        if cn.kind == NodeKind.Element && !is_skipped_tag(state.dom.node_tag(cid)) {
+            let csid = state.styled.node_style_id(cid)
+            if state.styled.pool.styles[csid.to_u64()].display == Display.Contents {
+                collect_flattened_children_into(state, cid, mut out, depth + 1u32)
+                cid = state.dom.next_sibling(cid)
+                continue
+            }
+        }
+        out.push(cid)
+        cid = state.dom.next_sibling(cid)
+    }
+}
+
+priv fn collect_flattened_children(state: LayoutState, parent_id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    collect_flattened_children_into(state, parent_id, mut out, 0u32)
+    out
 }
 
 priv fn counters_get(state: LayoutState, name: str) -> i32 {
@@ -1497,7 +1595,23 @@ priv fn parse_attr_length_pt(dom: DomTree, node_id: u32, name: str) -> Option<f6
     .Some(v * 0.75)
 }
 
-priv fn eval_pseudo_content_with_state(state: LayoutState, tokens: [ContentToken], node_id: u32) -> str {
+priv fn resolve_quote_str(s: ComputedStyle, depth: u32, is_open: bool) -> str {
+    if s.quotes_none {
+        return ""
+    }
+    if s.quotes.len() >= 2u64 {
+        let num_pairs = s.quotes.len() / 2u64
+        let pidx = if depth.to_u64() < num_pairs { depth.to_u64() } else { num_pairs - 1u64 }
+        return s.quotes[pidx * 2u64 + (if is_open { 0u64 } else { 1u64 })].clone()
+    }
+    if depth == 0u32 {
+        if is_open { "\u{201C}" } else { "\u{201D}" }
+    } else {
+        if is_open { "\u{2018}" } else { "\u{2019}" }
+    }
+}
+
+priv fn eval_pseudo_content_with_state(mut state: LayoutState, ps: ComputedStyle, tokens: [ContentToken], node_id: u32) -> str {
     let out = ""
     for i in 0..tokens.len() {
         match tokens[i] {
@@ -1520,6 +1634,66 @@ priv fn eval_pseudo_content_with_state(state: LayoutState, tokens: [ContentToken
                     out.push(format_counter_num(style, vals[k]))
                 }
             }
+            ContentToken.OpenQuote => {
+                out.push(resolve_quote_str(ps, state.quote_depth, true))
+                state.quote_depth = state.quote_depth + 1u32
+            }
+            ContentToken.CloseQuote => {
+                if state.quote_depth > 0u32 {
+                    state.quote_depth = state.quote_depth - 1u32
+                }
+                out.push(resolve_quote_str(ps, state.quote_depth, false))
+            }
+            ContentToken.NoOpenQuote => {
+                state.quote_depth = state.quote_depth + 1u32
+            }
+            ContentToken.NoCloseQuote => {
+                if state.quote_depth > 0u32 {
+                    state.quote_depth = state.quote_depth - 1u32
+                }
+            }
+            ContentToken.CounterPage
+            | ContentToken.CounterPages
+            | ContentToken.StringRef { .. } => ()
+        }
+    }
+    out
+}
+
+priv fn eval_pseudo_content_ro(state: LayoutState, ps: ComputedStyle, tokens: [ContentToken], node_id: u32) -> str {
+    let out = ""
+    let qd = state.quote_depth
+    for i in 0..tokens.len() {
+        match tokens[i] {
+            ContentToken.Text { value } => out.push(value)
+            ContentToken.Attr { name } => {
+                if state.dom.node_get_attr(node_id, name) is .Some(v) {
+                    out.push(v)
+                }
+            }
+            ContentToken.Counter { name, style } => {
+                let v = counters_get(state, name)
+                out.push(format_counter_num(style, v))
+            }
+            ContentToken.Counters { name, separator, style } => {
+                let vals = counters_get_all(state, name)
+                for k in 0..vals.len() {
+                    if k > 0u64 {
+                        out.push(separator)
+                    }
+                    out.push(format_counter_num(style, vals[k]))
+                }
+            }
+            ContentToken.OpenQuote => {
+                out.push(resolve_quote_str(ps, qd, true))
+                qd = qd + 1u32
+            }
+            ContentToken.CloseQuote => {
+                if qd > 0u32 { qd = qd - 1u32 }
+                out.push(resolve_quote_str(ps, qd, false))
+            }
+            ContentToken.NoOpenQuote => { qd = qd + 1u32 }
+            ContentToken.NoCloseQuote => { if qd > 0u32 { qd = qd - 1u32 } }
             ContentToken.CounterPage
             | ContentToken.CounterPages
             | ContentToken.StringRef { .. } => ()
@@ -1538,7 +1712,11 @@ priv fn eval_pseudo_content(dom: DomTree, tokens: [ContentToken], node_id: u32) 
                     out.push(v)
                 }
             }
-            ContentToken.CounterPage
+            ContentToken.OpenQuote => out.push("\u{201C}")
+            ContentToken.CloseQuote => out.push("\u{201D}")
+            ContentToken.NoOpenQuote
+            | ContentToken.NoCloseQuote
+            | ContentToken.CounterPage
             | ContentToken.CounterPages
             | ContentToken.StringRef { .. }
             | ContentToken.Counter { .. }
@@ -1546,6 +1724,60 @@ priv fn eval_pseudo_content(dom: DomTree, tokens: [ContentToken], node_id: u32) 
         }
     }
     out
+}
+
+priv fn layout_pseudo_item_box(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    ps_sid: u32,
+    node_id: u32,
+    ps_text: str,
+    avail_w: f64,
+    avail_h: f64,
+    href: str,
+    forced_outer_w: Option<f64>,
+    forced_outer_h: Option<f64>,
+) -> LayoutBox {
+    let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
+    let pad = resolve_padding(ps, avail_w)
+    let border = resolve_border(ps)
+    let margin = resolve_margin(ps, avail_w)
+    let h_chrome = pad.left + pad.right + border.left + border.right
+    let v_chrome = pad.top + pad.bottom + border.top + border.bottom
+    let cw = if forced_outer_w is .Some(fw) {
+        std.f64.max(0.0, fw - h_chrome)
+    } else if ps.width.resolve_opt(avail_w) is .Some(w) {
+        clamp_content_width(ps, to_content_w(ps, w, pad, border), avail_w, pad, border)
+    } else if !ps_text.is_empty() {
+        let iw = measure_text_intrinsic(fonts, ps_text, ps)
+        clamp_content_width(ps, std.f64.min(std.f64.max(0.0, avail_w - h_chrome), iw.max_w), avail_w, pad, border)
+    } else {
+        0.0
+    }
+    let plines: Vec<LayoutBox> = []
+    let content_h = 0.0
+    if !ps_text.is_empty() {
+        let p_atoms: Vec<InlineAtom> = []
+        push_block_text_atoms(mut p_atoms, mut fonts, ps_text, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, false)
+        let (lines, ph) = layout_inline_atoms(mut state, mut fonts, move p_atoms, border.left + pad.left, border.top + pad.top, std.f64.max(1.0, cw), ps_sid)
+        plines = move lines
+        content_h = ph
+    }
+    let ch = if forced_outer_h is .Some(fh) {
+        std.f64.max(0.0, fh - v_chrome)
+    } else if ps.height.resolve_opt(avail_h) is .Some(h) {
+        clamp_content_height(ps, to_content_h(ps, h, pad, border), avail_h, pad, border)
+    } else if ps.aspect_ratio > 0.001 && cw > 0.0 {
+        clamp_content_height(ps, aspect_ratio_content_h(ps, cw, pad, border), avail_h, pad, border)
+    } else {
+        clamp_content_height(ps, content_h, avail_h, pad, border)
+    }
+    let bw = cw + h_chrome
+    let bh = ch + v_chrome
+    let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
+    let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, ps_sid, eid, 0u32, 0u16, move plines)
+    attach_bg_image(mut state, mut fonts, mut b)
+    b
 }
 
 priv fn shift_box_tree(mut state: LayoutState, mut b: LayoutBox, dx: f64, dy: f64) -> () {
@@ -1885,7 +2117,7 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
         if ps.has_content && ps.display != Display.None && ps.position != Position.Absolute {
             // Use the live counters so counter() text has a real width
             // (an empty counter made items too narrow and wrapped early).
-            let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+            let txt = eval_pseudo_content_ro(state, ps, ps.content.view_of(), node_id)
             return measure_text_intrinsic(fonts, txt, ps)
         }
     }
@@ -2788,18 +3020,18 @@ priv fn layout_svg_element(
     let eff_w: Option<f64> = if css_w is .Some(v) {
         .Some(to_content_w(s, v, pad, border))
     } else if attr_w_pct is .Some(v) {
-        .Some(v)
+        .Some(to_content_w(s, v, pad, border))
     } else if sz.has_width && sz.width > 0.0 {
-        .Some(sz.width)
+        .Some(to_content_w(s, sz.width, pad, border))
     } else {
         .None
     }
     let eff_h: Option<f64> = if css_h is .Some(v) {
         .Some(to_content_h(s, v, pad, border))
     } else if attr_h_pct is .Some(v) {
-        .Some(v)
+        .Some(to_content_h(s, v, pad, border))
     } else if sz.has_height && sz.height > 0.0 {
-        .Some(sz.height)
+        .Some(to_content_h(s, sz.height, pad, border))
     } else {
         .None
     }
@@ -4495,13 +4727,16 @@ priv fn push_inline_pseudo_atoms(
         get_after_style_id(state.styled, node_id)
     }
     if ps_sid_opt is .Some(ps_sid) {
+        if !is_before {
+            counters_apply_after_node(mut state, node_id)
+        }
         if queue_abs_pseudo(mut state, ps_sid, node_id, href) {
             return
         }
-        let ps = state.styled.pool.styles[ps_sid.to_u64()]
+        let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
         if ps.has_content && ps.display != Display.None {
             let start_idx = atoms.len()
-            let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+            let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
             if !txt.is_empty() {
                 let ps_chrome = inline_has_chrome_w(ps, avail_w)
                 let rec_opt: Option<OpenInlineRec> = if ps_chrome {
@@ -4635,6 +4870,30 @@ priv fn collect_inline_atoms_inner(
     let disp = state.styled.pool.styles[sid.to_u64()].display
     let pos = state.styled.pool.styles[sid.to_u64()].position
     if disp == Display.None {
+        return
+    }
+    if disp == Display.Contents {
+        let href_c = effective_href(state.dom, node_id, inherited_href)
+        let prev_cd = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
+        if state.styled.before_style_id(node_id).is_some() {
+            push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, sid, true, avail_w, avail_h, rel_cb_h, cb_is_rtl, href_c, mut cap_word_start)
+        }
+        let elem_pctx_c = parent_font_ctx_of(fonts, state.styled.pool.styles[parent_sid.to_u64()])
+        let cid_c = state.dom.first_child(node_id)
+        while cid_c != DOM_NONE {
+            let cn_c = state.dom.nodes[cid_c.to_u64()]
+            if cn_c.kind == NodeKind.Text {
+                let ctxt = state.dom.node_text(cid_c)
+                push_text_atoms_impl(mut atoms, mut fonts, ctxt, state.styled.pool.styles[sid.to_u64()], sid, cn_c.pdf_tag_id, href_c, false, false, elem_pctx_c, mut cap_word_start)
+            } else {
+                collect_inline_atoms_from_node(mut state, mut fonts, mut atoms, cid_c, sid, avail_w, avail_h, rel_cb_h, cb_is_rtl, href_c, mut cap_word_start)
+            }
+            cid_c = state.dom.next_sibling(cid_c)
+        }
+        if state.styled.after_style_id(node_id).is_some() {
+            push_inline_pseudo_atoms(mut state, mut fonts, mut atoms, node_id, sid, false, avail_w, avail_h, rel_cb_h, cb_is_rtl, href_c, mut cap_word_start)
+        }
+        counters_exit_node(mut state, prev_cd)
         return
     }
     if pos == Position.Fixed {
@@ -7773,11 +8032,11 @@ priv fn position_absolute_pseudo_box(
 // If this ::before / ::after is position: absolute, queue it for the nearest
 // positioned ancestor (like an absolute element) and return true.
 priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href: str) -> bool {
-    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
     if ps.position != Position.Absolute || !ps.has_content || ps.display == Display.None {
         return false
     }
-    let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+    let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
     state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt })
     true
 }
@@ -8129,14 +8388,14 @@ priv fn layout_block_pseudo_elem(
     if queue_abs_pseudo(mut state, ps_sid, node_id, href) {
         return
     }
-    let ps = state.styled.pool.styles[ps_sid.to_u64()]
+    let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
     if !ps.has_content || ps.display == Display.None {
         return
     }
     let ps_disp = ps.display
     let has_vis = pseudo_box_has_visual(ps)
     let has_chrome = inline_has_chrome(ps)
-    let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
+    let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
     if is_inline_level_display(ps_disp) {
         if !txt.is_empty() {
             push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, has_chrome)
@@ -9153,6 +9412,9 @@ priv fn layout_block_push_pseudo_by_id(
         get_after_style_id(state.styled, node_id)
     }
     if ps_sid_opt is .Some(ps_sid) {
+        if !is_before {
+            counters_apply_after_node(mut state, node_id)
+        }
         let parent_sid = state.styled.node_style_id(node_id)
         layout_block_pseudo_elem(
             mut state, mut fonts, ps_sid, node_id, parent_sid, href,
@@ -9322,7 +9584,7 @@ priv fn push_inside_list_marker_atoms(
     }
 
     let marker_str = if has_custom_content {
-        eval_pseudo_content_with_state(state, ms.content.view_of(), node_id)
+        eval_pseudo_content_with_state(mut state, ms, ms.content.view_of(), node_id)
     } else if eff_ltype == ListStyleType.Custom {
         cs.list_style_custom.clone()
     } else {
@@ -9446,7 +9708,7 @@ priv fn layout_block_apply_list_marker(
     }
 
     let marker_str = if has_custom_content {
-        eval_pseudo_content_with_state(state, ms.content.view_of(), cid)
+        eval_pseudo_content_with_state(mut state, ms, ms.content.view_of(), cid)
     } else if eff_ltype == ListStyleType.Custom {
         cs.list_style_custom.clone()
     } else {
@@ -9587,6 +9849,8 @@ priv struct BlockFrame {
     pending_float_min_y: f64
     escaped_floats: Vec<FloatExclusion>
     cap_word_start: bool = true
+    pushed_container: bool = false
+    contents_resume: Vec<u32> = []
 }
 
 priv fn is_plain_block_element(state: LayoutState, node_id: u32) -> bool {
@@ -9701,7 +9965,20 @@ priv fn finish_block_child(
             0.0
         }
         f.cursor_y = f.cursor_y + y_advance
-        let child_x = f.setup.content_x + float_extra_x + ml
+        let f_ta = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()].text_align
+        let webkit_center_dx = if f_ta == TextAlign.WebkitCenter
+            && !cs.margin_left.is_auto() && !cs.margin_right.is_auto()
+        {
+            let child_outer_w = f.children_boxes[last_idx].rect.w + ml + last_e.margin.right
+            if f.setup.flow_w > child_outer_w + 0.001 {
+                (f.setup.flow_w - child_outer_w) * 0.5
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+        let child_x = f.setup.content_x + float_extra_x + ml + webkit_center_dx
         if !f.active_floats.is_empty() && avoids_floats(state, cid, cs_disp) {
             // A formatting context (including a flex row) may start above
             // a float but still intersect it partway down the border box.
@@ -9771,9 +10048,12 @@ priv fn push_block_frame_or_leaf(
     }
 
     let sid = state.styled.node_style_id(node_id)
-    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
+    let st_enter = state.styled.pool.styles[sid.to_u64()].clone()
+    let ch_opt_cq: Option<f64> = if setup.has_def_h { .Some(setup.child_avail_h) } else { .None }
+    let pushed_container = enter_container_if_needed(mut state, node_id, st_enter, setup.cw, ch_opt_cq)
+    let prev_cdepth = counters_enter_node(mut state, st_enter, node_id)
 
-    if setup.can_fast_leaf {
+    if setup.can_fast_leaf && !pushed_container {
         let handled = if !frames.is_empty() {
             let p_idx = frames.len() - 1u64
             layout_block_try_fast_leaf(mut state, mut fonts, node_id, avail_w, setup, avail_h, href, mut frames[p_idx].children_boxes)
@@ -9782,6 +10062,7 @@ priv fn push_block_frame_or_leaf(
         }
         if handled {
             counters_exit_node(mut state, prev_cdepth)
+            exit_container_if_needed(mut state, pushed_container)
             return
         }
     }
@@ -9910,6 +10191,7 @@ priv fn push_block_frame_or_leaf(
         pending_float_extra_x: 0.0
         pending_float_min_y: 0.0
         escaped_floats: []
+        pushed_container
     })
 }
 
@@ -10371,7 +10653,12 @@ priv fn layout_block_step_children(
     f_sid: u32,
     cur_depth: u32,
 ) -> Option<(u32, f64, f64, str, Vec<FloatExclusion>)> {
-    while frame.next_cid != DOM_NONE {
+    while frame.next_cid != DOM_NONE || !frame.contents_resume.is_empty() {
+        if frame.next_cid == DOM_NONE {
+            let popped: Option<u32> = try { .Some(frame.contents_resume.pop()?) } catch { std.NotFound { .. } => .None }
+            frame.next_cid = popped ?? DOM_NONE
+            continue
+        }
         let cid = frame.next_cid
         frame.next_cid = state.dom.next_sibling(cid)
         let ckind = state.dom.nodes[cid.to_u64()].kind
@@ -10411,6 +10698,14 @@ priv fn layout_block_step_children(
         let cs_float = cs_st.float
         let cs_clear = cs_st.clear
         if cs_disp == Display.None {
+            continue
+        }
+        if cs_disp == Display.Contents {
+            let first_ch = state.dom.first_child(cid)
+            if first_ch != DOM_NONE {
+                frame.contents_resume.push(frame.next_cid)
+                frame.next_cid = first_ch
+            }
             continue
         }
         if frame.is_fieldset && ctag == "legend" && frame.legend_boxes.is_empty() && cs_pos != Position.Fixed && cs_pos != Position.Absolute {
@@ -10637,6 +10932,7 @@ priv fn layout_block_push_into(
         }
         state.layout_depth = saved_d
         counters_exit_node(mut state, frame.prev_cdepth)
+        exit_container_if_needed(mut state, frame.pushed_container)
     }
 }
 
@@ -10648,6 +10944,8 @@ priv struct FlexItemInfo {
     node_id: u32
     is_anon_text: bool
     anon_text: str
+    is_pseudo: bool = false
+    pseudo_text: str = ""
     style_id: u32
     order: i32
     dom_index: u64
@@ -10663,6 +10961,100 @@ priv struct FlexItemInfo {
     flex_grow: f64
     flex_shrink: f64
     frozen: bool
+}
+
+priv fn flex_try_push_pseudo_item(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    is_before: bool,
+    is_row: bool,
+    cw: f64,
+    child_avail_h: f64,
+    href: str,
+    mut dom_idx: u64,
+    mut items: Vec<FlexItemInfo>,
+) -> () {
+    let ps_sid_opt = if is_before {
+        state.styled.before_style_id(node_id)
+    } else {
+        state.styled.after_style_id(node_id)
+    }
+    let .Some(ps_sid) = ps_sid_opt else { return }
+    if !is_before {
+        counters_apply_after_node(mut state, node_id)
+    }
+    let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
+    if !ps.has_content || ps.display == Display.None { return }
+    let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
+    if ps.position == Position.Fixed {
+        state.pending_fixed.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt })
+        return
+    }
+    if ps.position == Position.Absolute {
+        state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt })
+        return
+    }
+    let cp = resolve_padding(ps, cw)
+    let cb = resolve_border(ps)
+    let cm = resolve_margin(ps, cw)
+    let h_ch = cp.left + cp.right + cb.left + cb.right
+    let v_ch = cp.top + cp.bottom + cb.top + cb.bottom
+    let m_start_auto = if is_row { ps.margin_left.is_auto() } else { ps.margin_top.is_auto() }
+    let m_end_auto = if is_row { ps.margin_right.is_auto() } else { ps.margin_bottom.is_auto() }
+    let m_start = if m_start_auto { 0.0 } else if is_row { cm.left } else { cm.top }
+    let m_end = if m_end_auto { 0.0 } else if is_row { cm.right } else { cm.bottom }
+    let base_main = 0.0
+    let min_main = 0.0
+    let max_main = 1.0e9
+    if is_row {
+        let tw = if !txt.is_empty() { measure_text_intrinsic(fonts, txt, ps).max_w } else { 0.0 }
+        if ps.flex_basis.resolve_opt(cw) is .Some(fb) {
+            base_main = to_content_w(ps, fb, cp, cb) + h_ch
+        } else if ps.width.resolve_opt(cw) is .Some(w) {
+            base_main = to_content_w(ps, w, cp, cb) + h_ch
+        } else {
+            base_main = tw + h_ch
+        }
+        if ps.max_width.resolve_opt(cw) is .Some(mx) { max_main = to_content_w(ps, mx, cp, cb) + h_ch }
+        if ps.min_width.resolve_opt(cw) is .Some(mn) { min_main = to_content_w(ps, mn, cp, cb) + h_ch }
+    } else {
+        if ps.flex_basis.resolve_opt(child_avail_h) is .Some(fb) {
+            base_main = to_content_h(ps, fb, cp, cb) + v_ch
+        } else if ps.height.resolve_opt(child_avail_h) is .Some(h) {
+            base_main = to_content_h(ps, h, cp, cb) + v_ch
+        } else {
+            let probe = layout_pseudo_item_box(mut state, mut fonts, ps_sid, node_id, txt, cw, child_avail_h, href, .None, .None)
+            base_main = probe.rect.h
+        }
+        if ps.max_height.resolve_opt(child_avail_h) is .Some(mx) { max_main = to_content_h(ps, mx, cp, cb) + v_ch }
+        if ps.min_height.resolve_opt(child_avail_h) is .Some(mn) { min_main = to_content_h(ps, mn, cp, cb) + v_ch }
+    }
+    let clamped_target = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
+    let main_ch = if is_row { h_ch } else { v_ch }
+    items.push(FlexItemInfo {
+        node_id
+        is_anon_text: false
+        anon_text: ""
+        is_pseudo: true
+        pseudo_text: move txt
+        style_id: ps_sid
+        order: ps.order
+        dom_index: dom_idx
+        base_main
+        base_content_main: std.f64.max(0.0, base_main - main_ch)
+        target_main: clamped_target
+        min_main
+        max_main
+        margin_main_start: m_start
+        margin_main_end: m_end
+        margin_main_start_auto: m_start_auto
+        margin_main_end_auto: m_end_auto
+        flex_grow: ps.flex_grow
+        flex_shrink: ps.flex_shrink
+        frozen: false
+    })
+    dom_idx = dom_idx + 1u64
 }
 
 priv fn layout_flex_box(
@@ -10985,6 +11377,7 @@ priv fn measure_column_item(
     // Restore side effects of layout, including positioned descendants.
     let saved_counters = state.counters.clone()
     let saved_cdepth = state.counter_depth
+    let saved_qdepth = state.quote_depth
     let run_mark = state.runs.mark()
     let extras_mark = state.extras.len()
     let abs_mark = state.pending_abs.len()
@@ -10999,6 +11392,7 @@ priv fn measure_column_item(
     }
     state.counters = move saved_counters
     state.counter_depth = saved_cdepth
+    state.quote_depth = saved_qdepth
     state.pending_abs.truncate(abs_mark)
     state.pending_fixed.truncate(pending_fixed_mark)
     state.fixed_boxes.truncate(fixed_mark)
@@ -11063,17 +11457,22 @@ priv fn layout_flex_box_impl(
     let flex_direct_fixed: Vec<(u64, u32)> = []
     let dom_idx: u64 = 0
 
-    let cid = state.dom.first_child(node_id)
-    while cid != DOM_NONE {
+    let s_enter = state.styled.pool.styles[sid.to_u64()].clone()
+    let pushed_container = enter_container_if_needed(mut state, node_id, s_enter, cw, definite_ch)
+    let prev_cdepth = counters_enter_node(mut state, s_enter, node_id)
+
+    flex_try_push_pseudo_item(mut state, mut fonts, node_id, true, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
+
+    let flat_children = collect_flattened_children(state, node_id)
+    for fi_ch in 0..flat_children.len() {
+        let cid = flat_children[fi_ch]
         let cn = state.dom.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Comment {
-            cid = state.dom.next_sibling(cid)
             continue
         }
         if cn.kind == NodeKind.Text {
             let ctxt = state.dom.node_text(cid)
             if is_ascii_whitespace_only(ctxt) {
-                cid = state.dom.next_sibling(cid)
                 continue
             }
             let st_now = state.styled.pool.styles[sid.to_u64()]
@@ -11110,32 +11509,27 @@ priv fn layout_flex_box_impl(
                 frozen: false
             })
             dom_idx = dom_idx + 1u64
-            cid = state.dom.next_sibling(cid)
             continue
         }
         let ctag = state.dom.node_tag(cid)
         if cn.kind != NodeKind.Element || is_skipped_tag(ctag) {
-            cid = state.dom.next_sibling(cid)
             continue
         }
         let csid = state.styled.node_style_id(cid)
         let cs = state.styled.pool.styles[csid.to_u64()]
         if cs.display == Display.None {
-            cid = state.dom.next_sibling(cid)
             continue
         }
         if cs.position == Position.Fixed {
             let p_idx = state.pending_fixed.len()
             state.pending_fixed.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
             flex_direct_fixed.push((p_idx, cid))
-            cid = state.dom.next_sibling(cid)
             continue
         }
         if cs.position == Position.Absolute {
             let p_idx = state.pending_abs.len()
             state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
             flex_direct_abs.push((p_idx, cid))
-            cid = state.dom.next_sibling(cid)
             continue
         }
 
@@ -11290,8 +11684,9 @@ priv fn layout_flex_box_impl(
             frozen: false
         })
         dom_idx = dom_idx + 1u64
-        cid = state.dom.next_sibling(cid)
     }
+
+    flex_try_push_pseudo_item(mut state, mut fonts, node_id, false, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
 
     // Stable sort items by CSS `order`
     let n_items = items.len()
@@ -11513,6 +11908,38 @@ priv fn layout_flex_box_impl(
                 }
                 let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, text_w), sid)
                 make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
+            } else if it.is_pseudo {
+                let its = state.styled.pool.styles[it.style_id.to_u64()]
+                let eff_align = resolve_item_align(s_align_items, its.align_self)
+                if is_row {
+                    let forced_h: Option<f64> = if n_lines == 1u64
+                        && definite_ch is .Some(dch)
+                        && eff_align == AlignItems.Stretch
+                        && its.height.is_auto()
+                        && !its.margin_top.is_auto()
+                        && !its.margin_bottom.is_auto()
+                    {
+                        let cm = resolve_margin(its, cw)
+                        let ipad = resolve_padding(its, cw)
+                        let ibdr = resolve_border(its)
+                        let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
+                        let raw_ch = std.f64.max(0.0, dch - cm.top - cm.bottom - ivc)
+                        .Some(clamp_content_height(its, raw_ch, dch, ipad, ibdr) + ivc)
+                    } else {
+                        .None
+                    }
+                    layout_pseudo_item_box(mut state, mut fonts, it.style_id, it.node_id, it.pseudo_text, cw, child_avail_h, href, .Some(it.target_main), forced_h)
+                } else {
+                    let forced_w: Option<f64> = if its.width.is_auto() && eff_align == AlignItems.Stretch && n_lines == 1u64
+                        && !its.margin_left.is_auto() && !its.margin_right.is_auto()
+                    {
+                        let cm = resolve_margin(its, cw)
+                        .Some(std.f64.max(0.0, cw - cm.left - cm.right))
+                    } else {
+                        .None
+                    }
+                    layout_pseudo_item_box(mut state, mut fonts, it.style_id, it.node_id, it.pseudo_text, cw, child_avail_h, href, forced_w, .Some(it.target_main))
+                }
             } else if is_row {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let eff_align = resolve_item_align(s_align_items, its.align_self)
@@ -11904,10 +12331,13 @@ priv fn layout_flex_box_impl(
             }
         }
     }
-    finalize_container_box(
+    let res_flex = finalize_container_box(
         mut state, mut fonts, BoxKind.Flex, node_id, sid, pad, border, margin,
         box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
+    counters_exit_node(mut state, prev_cdepth)
+    exit_container_if_needed(mut state, pushed_container)
+    res_flex
 }
 
 priv fn flex_first_baseline_offset(b: LayoutBox, runs: TextRunPool) -> f64 {
@@ -11943,6 +12373,8 @@ priv struct PlacedGridItem {
     node_id: u32
     style_id: u32
     is_anon_text: bool
+    is_pseudo: bool = false
+    is_before_pseudo: bool = true
     col: u64
     col_span: u64
     row: u64
@@ -11955,6 +12387,8 @@ priv struct GridItemSource {
     style_id: u32
     order: i32
     is_anon_text: bool
+    is_pseudo: bool = false
+    is_before_pseudo: bool = true
 }
 
 priv fn grid_track_repeat_min_size(tr: GridTrackSize, cw: f64) -> f64 {
@@ -12074,11 +12508,27 @@ priv fn measure_grid_item_contrib(
     p: PlacedGridItem,
     container_sid: u32,
     cw: f64,
+    before_txt: str,
+    after_txt: str,
 ) -> (f64, f64, f64) {
     if p.is_anon_text {
         let st = state.styled.pool.styles[container_sid.to_u64()]
         let iw = measure_text_intrinsic(fonts, state.dom.node_text(p.node_id), st)
         return (iw.min_w, iw.max_w, iw.min_w)
+    }
+    if p.is_pseudo {
+        let ps = state.styled.pool.styles[p.style_id.to_u64()]
+        let pad = resolve_padding(ps, cw)
+        let bdr = resolve_border(ps)
+        let mar = resolve_margin(ps, cw)
+        let hc = pad.left + pad.right + bdr.left + bdr.right
+        let hm = std.f64.max(0.0, mar.left) + std.f64.max(0.0, mar.right)
+        let txt = if p.is_before_pseudo { before_txt } else { after_txt }
+        let tiw = if !txt.is_empty() { measure_text_intrinsic(fonts, txt, ps) } else { IntrinsicWidths { min_w: 0.0, max_w: 0.0 } }
+        let w_min = if ps.width.resolve_opt(cw) is .Some(w) { to_content_w(ps, w, pad, bdr) + hc + hm } else { tiw.min_w + hc + hm }
+        let w_max = if ps.width.resolve_opt(cw) is .Some(w) { to_content_w(ps, w, pad, bdr) + hc + hm } else { tiw.max_w + hc + hm }
+        let min_auto = if ps.min_width.resolve_opt(cw) is .Some(mn) { to_content_w(ps, mn, pad, bdr) + hc + hm } else { w_min }
+        return (w_min, w_max, min_auto)
     }
     let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
     let ps = state.styled.pool.styles[p.style_id.to_u64()]
@@ -12289,47 +12739,79 @@ priv fn layout_grid_box_impl(
     let fixed_mark = state.pending_fixed.len()
     let grid_direct_abs: Vec<(u64, u32)> = []
     let grid_direct_fixed: Vec<(u64, u32)> = []
-    let cid = state.dom.first_child(node_id)
-    while cid != DOM_NONE {
+
+    let s_enter = state.styled.pool.styles[sid.to_u64()].clone()
+    let pushed_container = enter_container_if_needed(mut state, node_id, s_enter, cw, definite_ch)
+    let prev_cdepth = counters_enter_node(mut state, s_enter, node_id)
+
+    let grid_before_txt = ""
+    let grid_after_txt = ""
+    if state.styled.before_style_id(node_id) is .Some(bsid) {
+        let bps = state.styled.pool.styles[bsid.to_u64()].clone()
+        if bps.has_content && bps.display != Display.None {
+            let txt = eval_pseudo_content_with_state(mut state, bps, bps.content.view_of(), node_id)
+            if bps.position == Position.Fixed {
+                state.pending_fixed.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid: bsid, ps_text: move txt })
+            } else if bps.position == Position.Absolute {
+                state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid: bsid, ps_text: move txt })
+            } else {
+                grid_before_txt = move txt
+                item_sources.push(GridItemSource { node_id, style_id: bsid, order: bps.order, is_anon_text: false, is_pseudo: true, is_before_pseudo: true })
+            }
+        }
+    }
+
+    let flat_grid_children = collect_flattened_children(state, node_id)
+    for gi_ch in 0..flat_grid_children.len() {
+        let cid = flat_grid_children[gi_ch]
         let cn = state.dom.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Comment {
-            cid = state.dom.next_sibling(cid)
             continue
         }
         if cn.kind == NodeKind.Text {
             if !is_ascii_whitespace_only(state.dom.node_text(cid)) {
                 item_sources.push(GridItemSource { node_id: cid, style_id: sid, order: 0, is_anon_text: true })
             }
-            cid = state.dom.next_sibling(cid)
             continue
         }
         let ctag = state.dom.node_tag(cid)
         if cn.kind != NodeKind.Element || is_skipped_tag(ctag) {
-            cid = state.dom.next_sibling(cid)
             continue
         }
         let csid = state.styled.node_style_id(cid)
         let cs = state.styled.pool.styles[csid.to_u64()]
         if cs.display == Display.None {
-            cid = state.dom.next_sibling(cid)
             continue
         }
         if cs.position == Position.Fixed {
             let p_idx = state.pending_fixed.len()
             state.pending_fixed.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
             grid_direct_fixed.push((p_idx, cid))
-            cid = state.dom.next_sibling(cid)
             continue
         }
         if cs.position == Position.Absolute {
             let p_idx = state.pending_abs.len()
             state.pending_abs.push(PendingAbs { node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "" })
             grid_direct_abs.push((p_idx, cid))
-            cid = state.dom.next_sibling(cid)
             continue
         }
         item_sources.push(GridItemSource { node_id: cid, style_id: csid, order: cs.order, is_anon_text: false })
-        cid = state.dom.next_sibling(cid)
+    }
+
+    if state.styled.after_style_id(node_id) is .Some(asid) {
+        counters_apply_after_node(mut state, node_id)
+        let aps = state.styled.pool.styles[asid.to_u64()].clone()
+        if aps.has_content && aps.display != Display.None {
+            let txt = eval_pseudo_content_with_state(mut state, aps, aps.content.view_of(), node_id)
+            if aps.position == Position.Fixed {
+                state.pending_fixed.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid: asid, ps_text: move txt })
+            } else if aps.position == Position.Absolute {
+                state.pending_abs.push(PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid: asid, ps_text: move txt })
+            } else {
+                grid_after_txt = move txt
+                item_sources.push(GridItemSource { node_id, style_id: asid, order: aps.order, is_anon_text: false, is_pseudo: true, is_before_pseudo: false })
+            }
+        }
     }
 
     // Stable insertion sort by CSS `order`
@@ -12372,7 +12854,7 @@ priv fn layout_grid_box_impl(
                 let c_cl = std.num.min(c0, num_cols - 1u64)
                 grid_mark_occ(mut occ, num_cols, r0, c_cl, r_sp, c_sp)
                 if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
-                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, col: c_cl, col_span: c_sp, row: r0, row_span: r_sp })
+                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c_cl, col_span: c_sp, row: r0, row_span: r_sp })
                 continue
             }
         }
@@ -12398,7 +12880,7 @@ priv fn layout_grid_box_impl(
             }
             grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
             if r + r_span > num_rows { num_rows = r + r_span }
-            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, col: c, col_span: c_span, row: r, row_span: r_span })
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: c, col_span: c_span, row: r, row_span: r_span })
         } else {
             auto_items.push(src)
         }
@@ -12475,7 +12957,7 @@ priv fn layout_grid_box_impl(
         if scan_r + r_span > num_rows {
             num_rows = scan_r + r_span
         }
-        placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: src.is_anon_text, col: scan_c, col_span: c_span, row: scan_r, row_span: r_span })
+        placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: src.is_anon_text, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, col: scan_c, col_span: c_span, row: scan_r, row_span: r_span })
         if !is_col_flow && !is_dense {
             scan_c = scan_c + c_span
             if scan_c >= num_cols {
@@ -12572,7 +13054,7 @@ priv fn layout_grid_box_impl(
             let needs_min = min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.MinContent || min_k == TrackBreadthKind.MaxContent
             let needs_max = col_is_fit[c] || max_k == TrackBreadthKind.Auto || max_k == TrackBreadthKind.MinContent || max_k == TrackBreadthKind.MaxContent
             if !needs_min && !needs_max { continue }
-            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw)
+            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw, grid_before_txt, grid_after_txt)
             if min_k == TrackBreadthKind.MinContent {
                 col_w[c] = std.f64.max(col_w[c], item_min_c)
             } else if min_k == TrackBreadthKind.Auto {
@@ -12630,7 +13112,7 @@ priv fn layout_grid_box_impl(
             }
             if intr_min_cnt == 0u64 && intr_max_cnt == 0u64 { continue }
             let sp_gaps = if active_in_span > 1u64 { s_col_gap * (active_in_span - 1u64).to_f64() } else { 0.0 }
-            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw)
+            let (item_min_c, item_max_c, item_min_auto) = measure_grid_item_contrib(state, fonts, p, sid, cw, grid_before_txt, grid_after_txt)
             let min_need = std.f64.max(0.0, item_min_auto - (sum_base + sp_gaps))
             if intr_min_cnt > 0u64 && min_need > 0.001 {
                 let add = min_need / intr_min_cnt.to_f64()
@@ -12803,6 +13285,25 @@ priv fn layout_grid_box_impl(
             push_block_text_atoms(mut p_atoms, mut fonts, txt, st_now, sid, state.dom.nodes[p.node_id.to_u64()].pdf_tag_id, href, false)
             let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, span_w), sid)
             make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: span_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
+        } else if p.is_pseudo {
+            let ps = state.styled.pool.styles[p.style_id.to_u64()]
+            let cm = resolve_margin(ps, span_w)
+            let ml_auto = ps.margin_left.is_auto()
+            let mr_auto = ps.margin_right.is_auto()
+            let eff_j = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
+            let forced_w: Option<f64> = if ps.width.is_auto() && !ml_auto && !mr_auto
+                && (eff_j == JustifyItems.Stretch || eff_j == JustifyItems.Auto)
+            {
+                let ipad = resolve_padding(ps, span_w)
+                let ibdr = resolve_border(ps)
+                let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
+                let raw_cw = std.f64.max(0.0, span_w - cm.left - cm.right - ihc)
+                .Some(clamp_content_width(ps, raw_cw, span_w, ipad, ibdr) + ihc)
+            } else {
+                .None
+            }
+            let ptxt = if p.is_before_pseudo { grid_before_txt } else { grid_after_txt }
+            layout_pseudo_item_box(mut state, mut fonts, p.style_id, p.node_id, ptxt, span_w, child_avail_h, href, forced_w, .None)
         } else {
             let ps = state.styled.pool.styles[p.style_id.to_u64()]
             let cm = resolve_margin(ps, span_w)
@@ -13070,10 +13571,13 @@ priv fn layout_grid_box_impl(
             }
         }
     }
-    finalize_container_box(
+    let res_grid = finalize_container_box(
         mut state, mut fonts, BoxKind.Grid, node_id, sid, pad, border, margin,
         box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
+    counters_exit_node(mut state, prev_cdepth)
+    exit_container_if_needed(mut state, pushed_container)
+    res_grid
 }
 
 priv fn grid_line_to_index(line: i32, num_tracks: u64) -> i64 {
@@ -13173,22 +13677,20 @@ priv fn collect_table_section_rows(
         let row_cells: Vec<TableCellInfo> = []
         let cur_col: u64 = 0
 
-        let cid = state.dom.first_child(tr_id)
-        while cid != DOM_NONE {
+        let flat_cells = collect_flattened_children(state, tr_id)
+        for ci_cell in 0..flat_cells.len() {
+            let cid = flat_cells[ci_cell]
             let cn = state.dom.nodes[cid.to_u64()]
             if cn.kind != NodeKind.Element {
-                cid = state.dom.next_sibling(cid)
                 continue
             }
             let csid = state.styled.node_style_id(cid)
             let cs = state.styled.pool.styles[csid.to_u64()]
             if cs.display == Display.None {
-                cid = state.dom.next_sibling(cid)
                 continue
             }
             let is_cell = state.dom.node_tag_is(cid, "td") || state.dom.node_tag_is(cid, "th") || cs.display == Display.TableCell
             if !is_cell {
-                cid = state.dom.next_sibling(cid)
                 continue
             }
             let colspan = parse_attr_u32(state.dom, cid, "colspan", 1u32).to_u64()
@@ -13234,7 +13736,6 @@ priv fn collect_table_section_rows(
                 is_anon: false
             })
             cur_col = cur_col + colspan
-            cid = state.dom.next_sibling(cid)
         }
         for oc in 0..occ_rem.len() {
             if occ_rem[oc] > 0u16 {
@@ -13266,14 +13767,14 @@ priv fn layout_table_box(
 
 priv fn collect_table_group_rows(state: LayoutState, cid: u32, mut num_cols: u64) -> Vec<TableRowInfo> {
     let tr_ids: Vec<u32> = []
-    let rk = state.dom.first_child(cid)
-    while rk != DOM_NONE {
+    let flat_rows = collect_flattened_children(state, cid)
+    for ri in 0..flat_rows.len() {
+        let rk = flat_rows[ri]
         let rn = state.dom.nodes[rk.to_u64()]
         let rsid = state.styled.node_style_id(rk)
         if rn.kind == NodeKind.Element && (state.dom.node_tag_is(rk, "tr") || state.styled.pool.styles[rsid.to_u64()].display == Display.TableRow) {
             tr_ids.push(rk)
         }
-        rk = state.dom.next_sibling(rk)
     }
     collect_table_section_rows(state, tr_ids.view_of(), mut num_cols)
 }
