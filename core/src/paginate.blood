@@ -1230,6 +1230,12 @@ priv fn Paginator.remaining_h(p: Paginator) -> f64 {
     std.f64.max(0.0, pg.fragment_h - pg.footnote_h - pg.held_h - p.reserved_bottom - p.cursor_y)
 }
 
+// Whether the current page ends early to make room for the end of an open box.
+// Adding and removing room can leave a rounding error, far less than any room held.
+priv fn Paginator.holds_room(p: Paginator) -> bool {
+    p.pages[p.cur_page.to_u64()].held_h > FIT_SLACK
+}
+
 priv fn Paginator.page_content_h(p: Paginator) -> f64 {
     let pg = p.pages[p.cur_page.to_u64()]
     std.f64.max(0.0, pg.fragment_h - pg.footnote_h - p.continuation_top - p.reserved_bottom)
@@ -2254,7 +2260,7 @@ priv fn starts_too_late(b: LayoutBox, avail: f64, style_pool: StylePool, edge_po
     }
     let is_row = is_flex_row(b, style_pool)
     let is_plain_column = is_flex && !is_row && e.border.bottom + e.padding.bottom <= 0.0
-    if (is_row || is_plain_column) && !has_definite_block_size(st) {
+    if ((is_row && !has_wrapped_lines(b, style_pool)) || is_plain_column) && !has_definite_block_size(st) {
         let end = b.rect.y
         for ch in b.children {
             if !is_out_of_flow(ch, style_pool) { end = std.f64.max(end, ch.rect.y + ch.rect.h) }
@@ -2301,16 +2307,19 @@ priv fn is_out_of_flow(b: LayoutBox, style_pool: StylePool) -> bool {
 // Whether the box has a place inside where a page can break: between lines or between boxes.
 priv fn can_break_inside(b: LayoutBox, style_pool: StylePool, depth: u32) -> bool {
     let st = style_pool.styles[b.style_id.to_u64()]
-    if b.children.is_empty() || is_flex_row(b, style_pool) || has_definite_block_size(st)
+    if b.children.is_empty() || b.kind == BoxKind.TableRow || b.kind == BoxKind.Grid || has_definite_block_size(st)
         || st.break_inside == BreakValue.Avoid || depth >= MAX_PAGINATE_DEPTH
     {
         return false
     }
+    if is_flex_row(b, style_pool) { return has_wrapped_lines(b, style_pool) }
     if all_children_are_text_lines(b) { return b.children.len() >= st.orphans.to_u64() + st.widows.to_u64() }
     let only: Option<u64> = .None
     for i in 0..b.children.len() {
-        let cst = style_pool.styles[b.children[i].style_id.to_u64()]
-        if cst.position == Position.Absolute || cst.position == Position.Fixed || cst.float != FloatKind.None { continue }
+        let ch = b.children[i]
+        // A table breaks between body rows. Its headers, footers and captions go with them.
+        if b.kind == BoxKind.Table && ch.kind != BoxKind.TableRow && ch.kind != BoxKind.TableBodyGroup { continue }
+        if is_out_of_flow(ch, style_pool) || style_pool.styles[ch.style_id.to_u64()].float != FloatKind.None { continue }
         if only.is_some() { return true }
         only = .Some(i)
     }
@@ -2341,6 +2350,23 @@ priv fn end_margins_inside(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
 priv fn is_flex_row(b: LayoutBox, style_pool: StylePool) -> bool {
     let dir = style_pool.styles[b.style_id.to_u64()].flex_direction
     b.kind == BoxKind.Flex && (dir == FlexDirection.Row || dir == FlexDirection.RowReverse)
+}
+
+// Whether the items of a flex row are on more than one line.
+priv fn has_wrapped_lines(b: LayoutBox, style_pool: StylePool) -> bool {
+    if style_pool.styles[b.style_id.to_u64()].flex_wrap == FlexWrap.Nowrap { return false }
+    let first_top = std.f64.INFINITY
+    let first_end = std.f64.INFINITY
+    let last_top = 0.0
+    for ch in b.children {
+        if is_out_of_flow(ch, style_pool) { continue }
+        if ch.rect.y < first_top {
+            first_top = ch.rect.y
+            first_end = ch.rect.y + ch.rect.h
+        }
+        last_top = std.f64.max(last_top, ch.rect.y)
+    }
+    last_top >= first_end - 1.0
 }
 
 priv fn single_line_height(st: ComputedStyle) -> f64 {
@@ -3374,8 +3400,7 @@ priv fn step_place_frame(
             let has_prior_in_slice = !(p.cur_page == frame.slice_start_page && p.cursor_y <= frame.slice_start_y + frame.top_inset + 0.5)
             // The child's footnotes take their room from the same page.
             let rem_now = p.remaining_h() - p.footnote_growth(frame.child_slots[i])
-            if has_prior_in_slice
-                && c_rect_h <= rem_now + FIT_SLACK
+            if c_rect_h <= rem_now + FIT_SLACK
                 && (c_rect_h + frame.trailing_margin + frame.bot_inset) > rem_now + FIT_SLACK
                 // The end margin inside a flex item can go on after the break.
                 && (!frame.is_item || c_rect_h + frame.trailing_margin <= rem_now + FIT_SLACK)
@@ -3387,7 +3412,8 @@ priv fn step_place_frame(
                     let content_h = c_rect_h - end_margins_inside(child, p.style_pool, p.edge_pool, 0u32)
                     frame.held = (p.cur_page, rem_now - content_h + 0.1)
                     p.pages[p.cur_page.to_u64()].held_h += frame.held.1
-                } else {
+                } else if has_prior_in_slice || (p.holds_room() && !p.page_is_empty) {
+                    // Room is only held back where an outer box has a place to break before this child.
                     p.advance_page()
                 }
             }
@@ -3699,7 +3725,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 let lh_pt = single_line_height(st_b)
                 let be = p.edge_pool.edges[box.edges_id.to_u64()]
                 let min_line_h = be.border.top + be.padding.top + lh_pt
-                if box_h > min_line_h + be.border.bottom + be.padding.bottom + 0.5 {
+                if box_h > min_line_h + be.border.bottom + be.padding.bottom + FIT_SLACK {
                     empty_block_can_frag = true
                 }
             }
@@ -4097,6 +4123,15 @@ priv fn Paginator.place_text_block(
                 fit = target
             }
         }
+        // The page could hold all lines, but has to break before the end of a container.
+        // Then a break above the block is better than one that leaves too few lines after it.
+        if is_first_slice && p.holds_room() && !p.page_is_empty
+            && idx + fit < total_lines && total_lines - (idx + fit) < widows
+        {
+            gaps[idx] = 0.0
+            p.advance_page()
+            continue
+        }
 
         // Cap blank continuations for pathological CSS heights. Always
         // finish paginating the actual lines, regardless of this bound.
@@ -4127,9 +4162,9 @@ priv fn Paginator.place_text_block(
 
         let slice_h = slice_top_inset + lines_h + slice_bot_inset
         // R2-PAG-07: Non-final fragments of split text blocks extend to fragmentainer block-end,
-        // over the space held back for the end of the containers.
+        // over the space held back for the end of the containers, but not over footnotes.
         if !is_last_slice {
-            slice_h = std.f64.max(slice_h, rem + p.pages[page_idx.to_u64()].held_h)
+            slice_h = std.f64.max(slice_h, p.remaining_h() + p.pages[page_idx.to_u64()].held_h)
         }
         if remaining_height > FIT_SLACK {
             slice_h = std.f64.max(slice_h, std.f64.min(remaining_height, rem))
@@ -5523,6 +5558,12 @@ priv fn Paginator.place_banded_container(
         }
         let band_h = std.f64.max(0.0, band_end_y - band_start_y)
         let band_gap = std.f64.max(0.0, band_start_y - prev_band_end_y)
+        // The end padding and border go along with the last line of a wrapped row.
+        let end_h = if end_pos == n && bands_on_page > 0u64 && is_flex_row(box, p.style_pool) && p.reserved_bottom == outer_bottom {
+            bot_inset
+        } else {
+            0.0
+        }
 
         // CSS Flexbox §12 / Grid: forced break-before/break-after on any item in a row propagates to the row band
         let band_brk_before = BreakValue.Auto
@@ -5561,7 +5602,7 @@ priv fn Paginator.place_banded_container(
                     mut is_first_slice, mut bands_on_page,
                 )
             }
-        } else if !fragment && !p.page_is_empty && (band_gap + band_h) > p.remaining_h() + FIT_SLACK {
+        } else if !fragment && !p.page_is_empty && (band_gap + band_h + end_h) > p.remaining_h() + FIT_SLACK {
             banded_break_slice(
                 mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                 mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
@@ -7212,7 +7253,9 @@ priv fn Paginator.place_table(
         if avoid_pos < tbody_avoid_starts.len() && tbody_avoid_starts[avoid_pos] == r_idx {
             need_group_h = std.f64.max(need_group_h, tbody_avoid_hs[avoid_pos])
         }
-        let row_avoid = row_brk_inside == BreakValue.Avoid || need_group_h > row.rect.h + spacing_v + 0.5
+        // A row that would fit but for the end of a container moves as a whole.
+        let is_held = rows_on_page > 0u64 && p.holds_room()
+        let row_avoid = row_brk_inside == BreakValue.Avoid || need_group_h > row.rect.h + spacing_v + 0.5 || is_held
         let fit_need_h = std.f64.max(row.rect.h, need_group_h - trail_sp_trim)
         let fits_here = (fit_need_h + reserve_tfoot_h) <= p.remaining_h() + FIT_SLACK
         let can_break_here = rows_on_page > 0u64 || (!p.page_is_empty && !table_started_on_empty_page)
