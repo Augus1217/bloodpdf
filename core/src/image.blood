@@ -1321,7 +1321,47 @@ priv fn img_clone_with_id(src: DecodedImage, id: u32) -> DecodedImage {
         png_predictor: src.png_predictor
         png_colors: src.png_colors
         palette: src.palette.clone()
+        named_ref: src.named_ref
     }
+}
+
+// What a render holds for the registered image at `idx`: its size, format and palette, no streams
+// (the PDF writer writes the registered entry's own, see registered_image_slot).
+priv fn img_named_stub(src: DecodedImage, id: u32, idx: u64) -> DecodedImage {
+    DecodedImage {
+        id
+        format: src.format
+        width: src.width
+        height: src.height
+        bits_per_component: src.bits_per_component
+        color_space: src.color_space
+        data: []
+        alpha: []
+        invert_cmyk: src.invert_cmyk
+        data_is_flate: src.data_is_flate
+        alpha_is_flate: src.alpha_is_flate
+        png_predictor: src.png_predictor
+        png_colors: src.png_colors
+        palette: src.palette.clone()
+        named_ref: (idx + 1u64).to_u32()
+    }
+}
+
+// Index in `named` of the registered entry whose streams `img` draws (a stub made by lookup_named
+// from the same registered images), or None for an image with its own streams.
+pub fn registered_image_slot(named: [NamedImageEntry], img: DecodedImage) -> Option<u64> {
+    if img.named_ref == 0u32 {
+        return .None
+    }
+    let k = (img.named_ref - 1u32).to_u64()
+    if k >= named.len() {
+        return .None
+    }
+    let e = named[k].image
+    if e.width != img.width || e.height != img.height || e.format != img.format {
+        return .None
+    }
+    .Some(k)
 }
 
 priv fn img_preencode_for_cache(mut img: DecodedImage) {
@@ -1456,18 +1496,20 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     (c.named.len() + c.named_svgs.len()).to_i32()
 }
 
+// The registered image `src` names, as a stub that refers to the registered streams (no copy):
+// the PDF writer is given `named` and writes them from there.
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
     let t = src.trim()
     let has_pfx = t.starts_with("bloodpdf://")
     let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
     for i in 0..c.named.len() {
         if c.named[i].name == key {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+            return .Some(img_named_stub(c.named[i].image, id, i))
         }
     }
     for i in 0..c.named.len() {
         if img_name_matches(c.named[i].name, key) {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+            return .Some(img_named_stub(c.named[i].image, id, i))
         }
     }
     .None

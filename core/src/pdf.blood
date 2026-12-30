@@ -5014,10 +5014,13 @@ pub fn StreamingPdfWriter.write_page_annots_array(
     sw.out.push_str("]\nendobj\n")
 }
 
+// A registered image's stub in `images` (DecodedImage.named_ref) is written from its entry in
+// `named`, the registered images it was looked up in: straight from there, never copied.
 priv fn sw_emit_fonts_and_images(
     mut sw: StreamingPdfWriter,
     fonts: [PdfFontResource],
     images: [DecodedImage],
+    named: [NamedImageEntry],
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
     let font_res_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
     let font_obj_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
@@ -5049,7 +5052,11 @@ priv fn sw_emit_fonts_and_images(
     let img_res_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     let img_obj_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     for i in 0..images.len() {
-        let obj_id = emit_image_xobject(mut sw.w, images[i], sw.compress, cmyk_icc_id)
+        let obj_id = if registered_image_slot(named, images[i]) is .Some(k) {
+            emit_image_xobject(mut sw.w, named[k].image, sw.compress, cmyk_icc_id)
+        } else {
+            emit_image_xobject(mut sw.w, images[i], sw.compress, cmyk_icc_id)
+        }
         img_res_ids.push(images[i].id)
         img_obj_ids.push(obj_id)
         sw_flush_objs(mut sw)
@@ -5087,8 +5094,21 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     images: [DecodedImage],
     outlines: [OutlineEntry],
 ) -> () {
+    let no_named: Vec<NamedImageEntry> = []
+    sw.write_trailer_and_eof_with_named(meta, fonts, images, outlines, no_named.view_of())
+}
+
+// Same, with the registered images (`ImageCache.named`) that `images` may hold stubs of.
+pub fn StreamingPdfWriter.write_trailer_and_eof_with_named(
+    mut sw: StreamingPdfWriter,
+    meta: DocumentMeta,
+    fonts: [PdfFontResource],
+    images: [DecodedImage],
+    outlines: [OutlineEntry],
+    named: [NamedImageEntry],
+) -> () {
     if !sw.resources_emitted {
-        let _ = sw_emit_fonts_and_images(mut sw, fonts, images)
+        let _ = sw_emit_fonts_and_images(mut sw, fonts, images, named)
     }
 
     let eff_meta = meta.clone()
@@ -5210,6 +5230,7 @@ pub fn write_pdf_compressed(
     move outlines: Vec<OutlineEntry>,
     compress: bool,
 ) -> Vec<u8> fails { PdfError } {
+    let no_named: Vec<NamedImageEntry> = []
     write_pdf_with_tags(
         TagTree { nodes: [], lang: "" },
         PdfStandardConfig.default(),
@@ -5219,6 +5240,7 @@ pub fn write_pdf_compressed(
         move images,
         move outlines,
         compress,
+        no_named.view_of(),
     )?
 }
 
@@ -5231,6 +5253,7 @@ priv fn write_pdf_with_tags(
     move images: Vec<DecodedImage>,
     move outlines: Vec<OutlineEntry>,
     compress: bool,
+    named: [NamedImageEntry],
 ) -> Vec<u8> fails { PdfError } {
     if pages.is_empty() {
         fail PdfError { message: "Cannot write PDF with zero pages" }
@@ -5244,6 +5267,7 @@ priv fn write_pdf_with_tags(
         mut sw,
         fonts.view_of(),
         images.view_of(),
+        named,
     )
     images = []
 
