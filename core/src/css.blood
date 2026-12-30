@@ -6316,7 +6316,7 @@ priv fn css_build_dom_index_selective_offset(
         if s == "valign" || s == "cellpadding" || s == "border" || s == "rules" {
             has_table_pres_attr = true
         }
-        is_pres_attr.push(packed_str_has(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;", s))
+        is_pres_attr.push(packed_str_has(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;", s))
         if by_tag.lookup(s) is .Some(bi) {
             tag_bucket.push(bi)
         } else {
@@ -11746,6 +11746,27 @@ priv fn css_apply_matched_list(
     defined_custom_props
 }
 
+// HTML "rules for parsing dimension values" ("100", "100px", "50%", "100pt"): a length in px
+// or a percentage, or "" when the value does not start with a number. Units other than % are
+// ignored, as in browsers ("100pt" is 100px).
+priv fn css_html_dimension(raw: str) -> str {
+    let t = raw.trim()
+    let i: u64 = 0
+    if i < t.len() && t.byte(i) == '+' { i += 1 }
+    let ds = i
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if i == ds { return "" }
+    let num_end = i
+    if i < t.len() && t.byte(i) == '.' {
+        let j = i + 1
+        while j < t.len() && t.byte(j) >= '0' && t.byte(j) <= '9' { j += 1 }
+        if j > i + 1 { num_end = j }
+        i = j
+    }
+    let num = css_slice(t, ds, num_end)
+    if i < t.len() && t.byte(i) == '%' { "$num%" } else { "${num}px" }
+}
+
 priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, idx: u32) {
     matched.push(CssMatchedDecl {
         priority_tier: 1
@@ -11889,7 +11910,7 @@ priv fn css_collect_presentational_decls(
         while ai < end && ai < tree.attrs.len() {
             let a = tree.attrs[ai]
             let aname: view str = tree.tag_pool[a.name_id.to_u64()]
-            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;", aname)
+            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;", aname)
             if pid >= 0 {
                 let aval = tree.attr_value(ai)
                 match pid {
@@ -11921,6 +11942,9 @@ priv fn css_collect_presentational_decls(
                             }
                         } else if tag == "hr" {
                             hr_align = al
+                        } else if tag == "caption" && (al == "top" || al == "bottom") {
+                            // Chrome's HTMLTableCaptionElement: align top / bottom is caption-side
+                            css_push_pres_decl(mut matched, "caption-side", al, di); di += 1
                         } else if al == "center" {
                             css_push_pres_decl(mut matched, "text-align", "-webkit-center", di); di += 1
                         } else if packed_str_has(";left;right;justify;", al) {
@@ -11931,7 +11955,11 @@ priv fn css_collect_presentational_decls(
                         let vl = std.text.ascii_lower_str(aval.trim())
                         if packed_str_has(";top;middle;bottom;baseline;", vl) { css_push_pres_decl(mut matched, "vertical-align", vl, di); di += 1; has_own_valign = true }
                     }
-                    5 => { let bv = aval.trim(); if !bv.is_empty() { css_push_pres_decl(mut matched, "background-color", bv, di); di += 1 } }
+                    // bgcolor works on <body>, <table> and the table parts only, as in Chrome
+                    5 => if packed_str_has(";body;table;td;th;tr;thead;tbody;tfoot;col;colgroup;", tag) {
+                        let bv = aval.trim()
+                        if !bv.is_empty() { css_push_pres_decl(mut matched, "background-color", bv, di); di += 1 }
+                    }
                     6 => if tag == "table" {
                         let raw = aval.trim()
                         if css_parse_f64(raw) is .Some(px) { if px >= 0.0 { css_push_pres_decl(mut matched, "border-spacing", "${raw}px", di); di += 1 } }
@@ -11940,9 +11968,8 @@ priv fn css_collect_presentational_decls(
                         let ok = if pid == 7 { packed_str_has(";table;td;th;col;img;hr;", tag) } else { packed_str_has(";table;td;th;tr;img;", tag) }
                         if ok {
                             let pname = if pid == 7 { "width" } else { "height" }
-                            let raw = aval.trim()
-                            if raw.ends_with("%") || raw.ends_with("px") || raw.ends_with("pt") { css_push_pres_decl(mut matched, pname, raw, di); di += 1 }
-                            else if css_parse_f64(raw) is .Some(_) { css_push_pres_decl(mut matched, pname, "${raw}px", di); di += 1 }
+                            let dv = css_html_dimension(aval)
+                            if !dv.is_empty() { css_push_pres_decl(mut matched, pname, dv, di); di += 1 }
                         }
                     }
                     9 => if tag == "table" {
@@ -11985,6 +12012,19 @@ priv fn css_collect_presentational_decls(
                             }
                             if !has_table_border {
                                 css_push_pres_decl(mut matched, "border-style", "hidden", di); di += 1
+                            }
+                        }
+                    }
+                    14 | 15 | 16 | 17 => if tag == "body" {
+                        // Chrome's HTMLBodyElement: marginwidth and leftmargin set the left and
+                        // right margins, marginheight and topmargin the top and bottom ones (a
+                        // later attribute wins). rightmargin and bottommargin are not mapped.
+                        let dv = css_html_dimension(aval)
+                        if !dv.is_empty() {
+                            if pid == 14 || pid == 16 {
+                                css_push_pres_decl(mut matched, "margin-left", dv, di); css_push_pres_decl(mut matched, "margin-right", dv, di + 1); di += 2
+                            } else {
+                                css_push_pres_decl(mut matched, "margin-top", dv, di); css_push_pres_decl(mut matched, "margin-bottom", dv, di + 1); di += 2
                             }
                         }
                     }
