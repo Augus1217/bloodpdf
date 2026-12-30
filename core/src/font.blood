@@ -343,6 +343,8 @@ pub struct ParsedTrueType {
     pub ascii_gid: Vec<u16>
     pub ascii_adv: Vec<u16>
     pub arabic_gid: Vec<u16>
+    /// Glyphs for U+0080 to U+00FF
+    pub latin_gid: Vec<u16> = []
     pub gid_adv_1000: Vec<u16>
     pub gdef_class: Vec<u8>
     pub gdef_mgs_off: u32
@@ -1981,6 +1983,9 @@ priv fn font_init_ascii_caches(mut ttf: ParsedTrueType) {
             }
         }
     }
+    let latin = Vec.with_capacity<u16>(128u64)
+    for cp in 128u32..256u32 { latin.push(ttf_cmap_lookup(ttf, cp)) }
+    ttf.latin_gid = move latin
     ttf.ascii_gid = move ag
     ttf.ascii_adv = move aa
     ttf.ascii_liga_lo = liga_lo
@@ -2067,6 +2072,9 @@ pub fn ttf_cmap_lookup(ttf: ParsedTrueType, cp: u32) -> u16 {
     }
     if cp >= 0x0600u32 && cp <= 0x06FFu32 && !ttf.arabic_gid.is_empty() {
         return ttf.arabic_gid[(cp - 0x0600u32).to_u64()]
+    }
+    if cp < 256u32 && !ttf.latin_gid.is_empty() {
+        return ttf.latin_gid[(cp - 128u32).to_u64()]
     }
     // 1. Format 12 (full Unicode, binary search)
     if !ttf.cmap_fmt12.is_empty() {
@@ -2162,8 +2170,26 @@ priv fn ttf_pair_adjust_1000(ttf: ParsedTrueType, left_gid: u16, right_gid: u16,
 
 // For separately positioned glyphs keep the unrounded hmtx ratio
 // through shaping and correct the integer PDF /W entries in the TJ array.
-priv fn subpixel_advance_pt(ttf: ParsedTrueType, gid: u16, effective_size: f64) -> f64 {
-    let em = std.f64.floor(effective_size * (64.0 / 0.75) + 1.0e-9) * (0.75 / 64.0)
+priv fn font_subpixel_em(effective_size: f64) -> f64 {
+    std.f64.floor(effective_size * (64.0 / 0.75) + 1.0e-9) * (0.75 / 64.0)
+}
+
+priv fn font_set_ascii_advances(mut entry: RegisteredTtf, size: f64, subpixel: bool) -> () {
+    if (entry.ascii_advances.size == size && entry.ascii_advances.subpixel == subpixel) || size <= 0.0 { return }
+    let em = font_subpixel_em(size)
+    let points = Vec.with_capacity<f64>(95u64)
+    let correction = Vec.with_capacity<f32>(95u64)
+    for c in 32u64..127u64 {
+        let units = entry.ttf.ascii_adv[c].to_f64()
+        let advance = if subpixel { subpixel_advance_pt(entry.ttf, entry.ttf.ascii_gid[c], em) } else { (units / 1000.0) * size }
+        points.push(advance)
+        correction.push((advance * 1000.0 / size - units).to_f32())
+    }
+    entry.ascii_advances = AsciiAdvances { size, subpixel, points, correction }
+}
+
+// `em` comes from font_subpixel_em, once per run.
+priv fn subpixel_advance_pt(ttf: ParsedTrueType, gid: u16, em: f64) -> f64 {
     ttf_raw_advance_width(ttf, gid).to_f64() * em / ttf.units_per_em.to_f64()
 }
 
@@ -2839,7 +2865,17 @@ priv const WORD_CACHE_MASK: u64 = 16383u64
 priv const COMPOSITE_ONLY_CP: u32 = 0xFFFF_FFFFu32
 priv const TO_UNI_SEQ_FLAG: u32 = 0x4000_0000u32
 
+// Advances of printable ASCII at the size last shaped, starting at U+0020.
+priv struct AsciiAdvances {
+    size: f64 = 0.0
+    subpixel: bool = false
+    points: Vec<f64> = []
+    // What a subpixel advance adds to the PDF glyph width, in 1/1000 em
+    correction: Vec<f32> = []
+}
+
 priv struct RegisteredTtf {
+    ascii_advances: AsciiAdvances = AsciiAdvances {}
     has_emoji: bool = false
     color: bool = false
     forbid_notdef: bool = false
@@ -3208,6 +3244,9 @@ priv fn font_slice_eq_lower(raw: str, s: u64, e: u64, lower_target: str) -> bool
 priv fn font_generic_kind_slice(raw: str, s: u64, e: u64) -> u8 {
     let n = e - s
     if n < 5 || n > 18 { return 0u8 }
+    // Most families are not generic. Skip the copy unless the first letter fits.
+    let first = raw.byte(s) | 32u8
+    if first != 'm' && first != 'u' && first != 's' && first != '-' && first != 'b' { return 0u8 }
     let v: view str = raw[s..e]
     match packed_str_idx(";monospace;ui-monospace;serif;ui-serif;sans-serif;ui-sans-serif;system-ui;-apple-system;blinkmacsystemfont;", font_lower_ascii(v.to_owned())) {
         0 | 1 => 1u8
@@ -3579,7 +3618,7 @@ pub fn FontRegistry.measure_codepoint(reg: FontRegistry, font_id: u32, cp: u32, 
         if idx < reg.ttfs.len() {
             let eff_sz = font_blink_effective_size(font_size)
             let gid = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp)
-            if !allow_liga { return subpixel_advance_pt(reg.ttfs[idx].ttf, gid, eff_sz) }
+            if !allow_liga { return subpixel_advance_pt(reg.ttfs[idx].ttf, gid, font_subpixel_em(eff_sz)) }
             let w1000 = ttf_glyph_advance_1000(reg.ttfs[idx].ttf, gid)
             return (w1000.to_f64() / 1000.0) * eff_sz
         }
@@ -3679,8 +3718,9 @@ priv fn font_next_utf8_cp(s: str, pos: u64) -> (u32, u64) {
 // Devanagari (U+0900..U+097F), or Thai SARA AM (U+0E33).
 // ASCII, Latin-1, Turkish, Greek, Cyrillic, Georgian, Armenian, CJK skip in O(N) byte check!
 pub fn font_needs_complex_shaping(text: str) -> bool {
-    let has_hi = for i in 0..text.len() {
-        if text.byte(i) >= 0xCCu8 {
+    let bytes: [u8] = text
+    let has_hi = for b in bytes {
+        if b >= 0xCCu8 {
             break true
         }
     } else {
@@ -5372,56 +5412,77 @@ pub fn FontRegistry.measure_text(
     let is_ttf = font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len()
     if is_ttf {
         let idx = (font_id - 14).to_u64()
+        let entry = reg.ttfs[idx]
         let eff_sz = font_blink_effective_size(font_size)
         if font_needs_complex_shaping(text) {
-            if ligatures.enabled(letter_spacing) && !reg.ttfs[idx].word_cache_slots.is_empty() {
-                if font_word_cache_lookup(reg.ttfs[idx], text, 0, text.len()) is .Some(si) {
-                    return (reg.ttfs[idx].word_cache_w1000[si].to_f64() / 1000.0) * eff_sz
+            if ligatures.enabled(letter_spacing) && !entry.word_cache_slots.is_empty() {
+                if font_word_cache_lookup(entry, text, 0, text.len()) is .Some(si) {
+                    return (entry.word_cache_w1000[si].to_f64() / 1000.0) * eff_sz
                 }
             }
             let allow_liga = ligatures.enabled(letter_spacing)
-            let items = font_shape_complex_ttf_ex(reg.ttfs[idx].ttf, text, allow_liga, false)
-            let (w1000, bcnt) = font_measure_items_1000(reg.ttfs[idx].ttf, items.view_of())
+            let items = font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, false)
+            let (w1000, bcnt) = font_measure_items_1000(entry.ttf, items.view_of())
             return (w1000 / 1000.0) * eff_sz + bcnt.to_f64() * letter_spacing
         }
-        let allow_liga = ligatures.enabled(letter_spacing) && !reg.ttfs[idx].ttf.gsub_ligas.is_empty()
-        let has_kern = reg.ttfs[idx].ttf.has_kern
-        let n = text.len()
+        let subpixel = !ligatures.enabled(letter_spacing)
+        let em = if subpixel { font_subpixel_em(eff_sz) } else { 0.0 }
+        let allow_liga = !subpixel && !entry.ttf.gsub_ligas.is_empty()
+        let has_kern = entry.ttf.has_kern
+        let bytes: [u8] = text
+        let n = bytes.len()
         let pos: u64 = 0
         let prev_orig_gid: u16 = 0
         let prev_ascii: u8 = 0u8
         let has_prev = false
+        let quick = entry.ascii_advances.size == eff_sz && entry.ascii_advances.subpixel == subpixel
+            && !entry.ascii_advances.points.is_empty() && (!has_kern || !entry.ascii_kern.is_empty())
         while pos < n {
-            let b0 = text.byte(pos)
+            let b0 = bytes[pos]
             let is_pa = b0 >= 32u8 && b0 < 127u8
+            if quick && is_pa && (prev_ascii != 0u8 || !has_prev) && !(allow_liga && ttf_ascii_has_liga(entry.ttf, b0)) {
+                let c = (b0 - 32u8).to_u64()
+                let kern = if has_kern && has_prev { entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + c] } else { 0i16 }
+                if kern != -32768i16 {
+                    if kern != 0i16 {
+                        total += ((kern.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() / 1000.0) * eff_sz
+                    }
+                    total += entry.ascii_advances.points[c] + letter_spacing
+                    prev_orig_gid = entry.ttf.ascii_gid[b0.to_u64()]
+                    prev_ascii = b0
+                    has_prev = true
+                    pos += 1u64
+                    continue
+                }
+            }
             let (cp1, next_pos) = if is_pa { (b0.to_u32(), pos + 1) } else { font_next_utf8_cp(text, pos) }
             if !is_pa && is_format_ignorable_cp(cp1) {
                 pos = next_pos
                 continue
             }
-            let g1 = if is_pa { reg.ttfs[idx].ttf.ascii_gid[b0.to_u64()] } else { ttf_cmap_lookup(reg.ttfs[idx].ttf, cp1) }
+            let g1 = if is_pa { entry.ttf.ascii_gid[b0.to_u64()] } else { ttf_cmap_lookup(entry.ttf, cp1) }
             let cur_gid = g1
             let cur_ascii = if is_pa { b0 } else { 0u8 }
             let advance_pos = next_pos
-            if allow_liga && next_pos < n && (!is_pa || ttf_ascii_has_liga(reg.ttfs[idx].ttf, b0)) {
+            if allow_liga && next_pos < n && (!is_pa || ttf_ascii_has_liga(entry.ttf, b0)) {
                 let (cp2, after2) = font_next_utf8_cp(text, next_pos)
-                let g2 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp2)
+                let g2 = ttf_cmap_lookup(entry.ttf, cp2)
                 let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
                     cur_gid = ent.lig_gid
                     cur_ascii = 0u8
                     advance_pos = after2
                 }
             }
             if has_prev && has_kern {
-                let k1000 = font_pair_kern_1000_ro(reg.ttfs[idx], prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
+                let k1000 = font_pair_kern_1000_ro(entry, prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
                 if k1000 != 0.0 {
                     total += (k1000 / 1000.0) * eff_sz
                 }
             }
-            let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_gid) }
-            let advance = if !ligatures.enabled(letter_spacing) {
-                subpixel_advance_pt(reg.ttfs[idx].ttf, cur_gid, eff_sz)
+            let cur_adv = if cur_ascii != 0u8 { entry.ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(entry.ttf, cur_gid) }
+            let advance = if subpixel {
+                subpixel_advance_pt(entry.ttf, cur_gid, em)
             } else {
                 (cur_adv.to_f64() / 1000.0) * eff_sz
             }
@@ -5979,10 +6040,45 @@ pub fn FontRegistry.shape_run_into(
             // The compact pool discards plain TrueType text, so the PDF
             // writer cannot locate spaces later. Store their advances here.
             out_word_spacing = 0.0
+            let subpixel = !ligatures.enabled(letter_spacing) && eff_font_size > 0.0
+            let em = if subpixel { font_subpixel_em(eff_font_size) } else { 0.0 }
             let glyph_count: u64 = 0
+            let bytes: [u8] = text
+            font_set_ascii_advances(mut reg.ttfs[idx], eff_font_size, subpixel)
+            let quick = eff_font_size > 0.0 && (!has_kern || !reg.ttfs[idx].ascii_kern.is_empty())
             while pos < n {
-                let b0 = text.byte(pos)
+                let b0 = bytes[pos]
                 let is_pa = b0 >= 32u8 && b0 < 127u8
+                if quick && is_pa && (prev_ascii != 0u8 || !has_prev) && (b0 != 32u8 || word_spacing == 0.0) {
+                    let entry = reg.ttfs[idx]
+                    let c = (b0 - 32u8).to_u64()
+                    let gid = entry.ascii_subset_gid[b0.to_u64()]
+                    let kern = if has_kern && has_prev { entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + c] } else { 0i16 }
+                    if gid != 0u16 && kern != -32768i16 && !(allow_liga && ttf_ascii_has_liga(entry.ttf, b0)) {
+                        // The slow path below, for a glyph and a pair seen before.
+                        if (kern != 0i16 || subpixel) && !has_any_kern {
+                            for _ in 0..glyph_count { pool.push_kern(0.0f32) }
+                            has_any_kern = true
+                        }
+                        if kern != 0i16 {
+                            let k1000 = (kern.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64()
+                            let last = pool.kern_count - 1u64
+                            pool.set_kern(last, pool.kern_at(last) + k1000.to_f32())
+                            width += (k1000 / 1000.0) * eff_font_size
+                        }
+                        pool.push_gid(gid)
+                        glyph_count += 1u64
+                        if has_any_kern {
+                            pool.push_kern(if subpixel { entry.ascii_advances.correction[c] } else { 0.0f32 })
+                        }
+                        width += entry.ascii_advances.points[c] + letter_spacing
+                        prev_orig_gid = entry.ttf.ascii_gid[b0.to_u64()]
+                        prev_ascii = b0
+                        has_prev = true
+                        pos += 1u64
+                        continue
+                    }
+                }
                 let (cp, next_pos) = if is_pa { (b0.to_u32(), pos + 1) } else { font_next_utf8_cp(text, pos) }
                 if !is_pa && is_format_ignorable_cp(cp) {
                     pos = next_pos
@@ -6044,12 +6140,12 @@ pub fn FontRegistry.shape_run_into(
                 }
                 let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_orig_gid) }
                 let space = if !is_liga && cp == 32u32 { word_spacing } else { 0.0 }
-                let advance = if !ligatures.enabled(letter_spacing) && eff_font_size > 0.0 {
-                    subpixel_advance_pt(reg.ttfs[idx].ttf, cur_orig_gid, eff_font_size)
+                let advance = if subpixel {
+                    subpixel_advance_pt(reg.ttfs[idx].ttf, cur_orig_gid, em)
                 } else {
                     (cur_adv.to_f64() / 1000.0) * eff_font_size
                 }
-                if (!ligatures.enabled(letter_spacing) || space != 0.0) && eff_font_size > 0.0 {
+                if subpixel || (space != 0.0 && eff_font_size > 0.0) {
                     let correction = (advance + space) * 1000.0 / eff_font_size - cur_adv.to_f64()
                     if !has_any_kern {
                         for _ in 0..glyph_count { pool.push_kern(0.0f32) }
