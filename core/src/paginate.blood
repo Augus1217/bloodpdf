@@ -8812,6 +8812,7 @@ priv fn extract_inline_foreground(
                     let tb = make_layout_box(
                         BoxKind.TextLine, b.rect, b.style_id, b.edges_id, b.run_start, b.run_len, [],
                     )
+                    tb.flags = BOX_FLAG_RUNS_ONLY
                     b.run_len = 0u16
                     inlines.push(HoistedBox { box: move tb, clips: anc_clips.clone() })
                 }
@@ -9935,7 +9936,7 @@ priv fn push_row_cell_tasks(
         // Once any cell in the row needs the isolated path (e.g. box-shadow), stop pre-painting
         // later cells so their backgrounds don't paint behind an earlier cell's shadow.
         let can_decorate = c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
-            && (c.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+            && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u8
             && paint_r.w > 0.0 && paint_r.h > 0.0
             && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
             && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
@@ -10094,8 +10095,12 @@ priv fn run_paint_stack(
                     }
                 }
 
-                if visible && !decorated && paint_r.w > 0.0 && paint_r.h > 0.0 {
-                    if !style_pool.styles[sid].box_shadows.is_empty() {
+                let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u8
+                let own_decorations = visible && !decorated && !runs_only
+                let own_background = own_decorations
+                    || (visible && !decorated && style_pool.styles[sid].background_clip == BackgroundClip.Text)
+                if own_background && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    if !runs_only && !style_pool.styles[sid].box_shadows.is_empty() {
                         let sh_cut = if has_extra { extras[b.extra_id.to_u64()].slice_cut_edges } else { 0u8 }
                         let sh_yoff = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_y_offset } else { 0.0 }
                         let sh_th = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_total_h } else { 0.0 }
@@ -10155,7 +10160,7 @@ priv fn run_paint_stack(
                             radii, bg_r, bg_rad, is_collapsed_table,
                         )
                     }
-                    if !style_pool.styles[sid].box_shadows.is_empty() {
+                    if !runs_only && !style_pool.styles[sid].box_shadows.is_empty() {
                         // PNT-06: Inset box-shadow clips strictly to the rounded padding-box!
                         let inset_pad_r = snap_rect_px(inset_background_rect(box_paint_raw, edges.border))
                         let inset_pad_rad = clamp_radii_to_rect(inset_radii(radii, edges.border), inset_pad_r)
@@ -10165,7 +10170,7 @@ priv fn run_paint_stack(
 
                 // TBL-01 & TBL-10: Never paint uncollapsed box borders on table rows/sections (in either
                 // separate or collapse mode) or on a collapsed <table> box itself!
-                if visible && !decorated && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                if own_decorations && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     let st = style_pool.styles[sid]
                     if has_fs_gap {
                         // Paint left, right, bottom borders normally, then split top border around <legend> gap!
@@ -10209,7 +10214,12 @@ priv fn run_paint_stack(
                         paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
                     }
                 }
-                let ov_clip_opt = compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
+                // Hoisted text already sits inside its box's clip.
+                let ov_clip_opt: Option<(Rect, CornerRadii)> = if runs_only {
+                    .None
+                } else {
+                    compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
+                }
                 let clip_overflow = ov_clip_opt.is_some()
                 if pushed_line_baseline {
                     let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
@@ -10421,13 +10431,13 @@ priv fn run_paint_stack(
                     hoisted_clip_count
                     pushed_line_baseline
                     pushed_bg_clip_text
-                    is_collapsed_cell
+                    is_collapsed_cell: is_collapsed_cell && !runs_only
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
                     border_right: style_pool.styles[sid].border_right
                     border_bottom: style_pool.styles[sid].border_bottom
                     border_left: style_pool.styles[sid].border_left
-                    outline: style_pool.styles[sid].outline
+                    outline: if runs_only { OutlineSide.none() } else { style_pool.styles[sid].outline }
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
                 if is_barrier {
