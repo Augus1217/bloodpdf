@@ -1818,6 +1818,92 @@ test "engine SWARM regression suite: :nth overflow, deferred footnote reset sync
     assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "(STREAM-GCPM-FN)")
 }
 
+test "adversarial css selector backtracking nesting grid repeat filter string-set and html text_buf bounds" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // 1. General-sibling & descendant backtracking selector DoS completes linearly, while valid sibling/adjacent chains still match
+    let ps = ""
+    for _ in 0..200 { ps.push("<p>x</p>") }
+    let r_sel = render_html_to_pdf("""
+        <style>
+          :not(*) ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p { color: red; }
+          div ~ p ~ span { color: green; }
+          div + p ~ em { color: blue; }
+        </style>
+        <div>A</div>$ps<span>MATCH-SIB</span><em>MATCH-ADJ</em>
+    """, opts)
+    assert r_sel.page_count >= 1u32
+    assert engine_test_bytes_contains_ascii(r_sel.pdf_bytes.view_of(), "MATCH-SIB")
+    assert engine_test_bytes_contains_ascii(r_sel.pdf_bytes.view_of(), "MATCH-ADJ")
+
+    // Verify exact combinator semantics (including adjacent-before-general sibling `div + p ~ span`)
+    let dom_comb = parse_html("<div></div><b></b><p></p><div></div><p></p><i></i><span>hit</span>")
+    let body_comb = dom_find_body(dom_comb)
+    let kids_comb = dom_comb.node_children(body_comb)
+    let span_id = kids_comb[kids_comb.len() - 1]
+    assert matches_selector(dom_comb, span_id, "div + p ~ span")
+    assert matches_selector(dom_comb, span_id, "div ~ p ~ span")
+    assert !matches_selector(dom_comb, span_id, ":not(*) ~ p ~ span")
+
+    // 2. CSS Nesting `&` exponential expansion bomb is bounded cleanly
+    let nest_css = "a{"
+    for _ in 0..22 { nest_css.push("&&&{") }
+    nest_css.push("color:red;")
+    for _ in 0..22 { nest_css.push("}") }
+    nest_css.push("}")
+    let r_nest = render_html_to_pdf("<style>$nest_css</style><p>NEST-OK</p>", opts)
+    assert r_nest.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_nest.pdf_bytes.view_of(), "NEST-OK")
+
+    // 3. Self-referencing GCPM `string-set` exponential growth is capped cleanly
+    let ss_ps = ""
+    for _ in 0..20 { ss_ps.push("<p>s</p>") }
+    let r_ss = render_html_to_pdf("""
+        <style>
+          @page { @top-center { content: string(x); } }
+          p { string-set: x "a" string(x) string(x) string(x) string(x); }
+        </style>
+        $ss_ps
+    """, opts)
+    assert r_ss.page_count >= 1u32
+    assert r_ss.pdf_bytes.len() < 512_000
+
+    // 4. Chained `filter: drop-shadow(...)` exponential command doubling is capped cleanly
+    let ds = ""
+    for _ in 0..30 { ds.push("drop-shadow(1px 1px 0 #000) ") }
+    let r_ds = render_html_to_pdf("""
+        <style>.b { width: 40pt; height: 20pt; background: #333; filter: $ds; }</style>
+        <div class="b">DS-OK</div>
+    """, opts)
+    assert r_ds.page_count == 1u32
+    assert r_ds.pdf_bytes.len() < 512_000
+    assert engine_test_bytes_contains_ascii(r_ds.pdf_bytes.view_of(), "DS-OK")
+
+    // 5. Nested CSS Grid `repeat()` is rejected per spec and bounded
+    let r_grid = render_html_to_pdf("""
+        <style>
+          .g { display: grid; grid-template-columns: repeat(64, repeat(64, repeat(64, repeat(64, 10px)))); }
+        </style>
+        <div class="g"><div>GRID-OK</div></div>
+    """, opts)
+    assert r_grid.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_grid.pdf_bytes.view_of(), "GRID-OK")
+
+    // 6. Repeated `<body a=b>` and foster-parented `<table>text<br a=b>` keep `text_buf` O(N) instead of O(N^2)
+    let rep_body = "<body>"
+    for _ in 0..4000 { rep_body.push("x<body a=b>") }
+    rep_body.push("</body>")
+    let dom_body = parse_html(rep_body)
+    assert dom_body.text_buf.len() < 50_000
+
+    let rep_foster = "<table>"
+    for _ in 0..4000 { rep_foster.push("x<br a=b>") }
+    rep_foster.push("</table>")
+    let dom_foster = parse_html(rep_foster)
+    assert dom_foster.text_buf.len() < 50_000
+}
+
 
 
 
