@@ -266,6 +266,17 @@ _AF_RELATIONSHIP_MAP: dict[str, int] = {
 }
 
 
+def _normalize_scale(scale: float | int | None) -> float:
+    if scale is None:
+        return 1.0
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        raise TypeError(f"Expected number for scale, got {type(scale).__name__}")
+    f = float(scale)
+    if not math.isfinite(f) or f < 0.1 or f > 2.0:
+        raise ValueError(f"Invalid scale: {scale} (expected a finite number between 0.1 and 2.0)")
+    return f
+
+
 def _normalize_pdf_standard(standard: str | None) -> int:
     if standard is None:
         return 0
@@ -407,6 +418,7 @@ class Engine:
             "bloodpdf_register_attachment",
             "bloodpdf_clear_attachments",
             "bloodpdf_set_document_options",
+            "bloodpdf_set_scale",
         ):
             opt_fn = exports.get(opt_name)
             if isinstance(opt_fn, wasmtime.Func):
@@ -708,6 +720,7 @@ class Engine:
         css: str | Sequence[str] | None = None,
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
+        scale: float = 1.0,
         tagged: bool = False,
         pdf_standard: str | None = None,
         attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
@@ -737,6 +750,7 @@ class Engine:
 
         page_w, page_h = resolve_page_size(page_size)
         m_top, m_right, m_bottom, m_left = parse_margin(margin)
+        eff_scale = _normalize_scale(scale)
         std_code = _normalize_pdf_standard(pdf_standard)
         render_flags = (1 if landscape else 0) | (4 if tagged else 0) | ((std_code & 0xF) << 3)
         per_call_atts = [_normalize_attachment(a) for a in attachments] if attachments else []
@@ -799,6 +813,14 @@ class Engine:
                     )
                     if rc < 0:
                         raise BloodPdfError(f"bloodpdf_set_document_options failed ({rc})", code=rc)
+
+                if eff_scale != 1.0:
+                    if "bloodpdf_set_scale" not in self._funcs:
+                        raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_set_scale")
+                    rc = int(self._funcs["bloodpdf_set_scale"](self._store, handle, eff_scale))
+                    if rc < 0:
+                        err_msg = self._read_error(handle)
+                        raise BloodPdfError(err_msg or f"bloodpdf_set_scale failed ({rc})", code=rc)
 
                 rc = int(
                     self._funcs["bloodpdf_render"](
@@ -873,6 +895,7 @@ class Engine:
         css: str | Sequence[str] | None = None,
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
+        scale: float = 1.0,
         tagged: bool = False,
         pdf_standard: str | None = None,
         attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
@@ -889,6 +912,7 @@ class Engine:
             css=css,
             page_size=page_size,
             landscape=landscape,
+            scale=scale,
             tagged=tagged,
             pdf_standard=pdf_standard,
             attachments=attachments,
@@ -919,6 +943,7 @@ def render_detailed(
     css: str | Sequence[str] | None = None,
     page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
     landscape: bool = False,
+    scale: float = 1.0,
     tagged: bool = False,
     pdf_standard: str | None = None,
     attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
@@ -939,6 +964,7 @@ def render_detailed(
                 css=css,
                 page_size=page_size,
                 landscape=landscape,
+                scale=scale,
                 tagged=tagged,
                 pdf_standard=pdf_standard,
                 attachments=attachments,
@@ -954,6 +980,7 @@ def render_detailed(
         css=css,
         page_size=page_size,
         landscape=landscape,
+        scale=scale,
         tagged=tagged,
         pdf_standard=pdf_standard,
         attachments=attachments,
@@ -972,6 +999,7 @@ def render(
     css: str | Sequence[str] | None = None,
     page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
     landscape: bool = False,
+    scale: float = 1.0,
     tagged: bool = False,
     pdf_standard: str | None = None,
     attachments: Sequence[PdfAttachment | Mapping[str, Any]] | None = None,
@@ -990,6 +1018,7 @@ def render(
         css=css,
         page_size=page_size,
         landscape=landscape,
+        scale=scale,
         tagged=tagged,
         pdf_standard=pdf_standard,
         attachments=attachments,

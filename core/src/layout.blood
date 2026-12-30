@@ -17042,7 +17042,9 @@ priv fn layout_document_impl(
     page_area: Option<(f64, f64)>,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
+    user_scale: f64,
 ) -> LayoutOutput {
+    let base_scale = normalize_print_scale(user_scale)
     let body_id = dom_find_body(dom)
     let runs = TextRunPool.new()
     let unsupported_ligatures = false
@@ -17054,7 +17056,7 @@ priv fn layout_document_impl(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
     )
     state.initial_cb = if page_area is .Some((w, h)) {
-        fixed_page_area(w, h)
+        fixed_page_area(w / base_scale, h / base_scale)
     } else {
         Rect { x: 0.0, y: 0.0, w: content_w, h: content_h }
     }
@@ -17089,13 +17091,15 @@ priv fn layout_document_impl(
     )
     // Blink expands the layout viewport once for horizontal print overflow,
     // then scales the contents back into the original paper margins.
+    let eff_scale = base_scale
     if page_area is .Some((w, h)) {
         let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
         if right > content_w + 0.001 && content_w > 0.0 {
             // Headless Chromium limits the expansion to 150%.
-            let scale = std.f64.max(1.0 / 1.5, content_w / right)
+            let shrink = std.f64.max(1.0 / 1.5, content_w / right)
+            eff_scale = base_scale * shrink
             let next = new_layout_state(move state.dom, move state.styled, move state.ext_images, viewport_w, viewport_h)
-            next.initial_cb = fixed_page_area(w / scale, h / scale)
+            next.initial_cb = fixed_page_area(w / eff_scale, h / eff_scale)
             next.print_reflow = true
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
@@ -17105,18 +17109,20 @@ priv fn layout_document_impl(
             next.warnings = move state.warnings
             state = move next
             root_box = layout_block_box_inner(
-                mut state, mut fonts, body_id, blink_ceil_px_pt(w / scale), blink_ceil_px_pt(h / scale), "", .None,
+                mut state, mut fonts, body_id, blink_ceil_px_pt(w / eff_scale), blink_ceil_px_pt(h / eff_scale), "", .None,
             )
-            let idx = box_extra_ensure(mut root_box, mut state.extras)
-            state.extras[idx].print_scale = scale
             let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
             // The page and expanded layout widths are independently rounded
             // to CSS pixels. A full-width block can occupy the rounded band
             // without overflowing it. A run beyond it can still fit the clip.
-            if new_right > blink_ceil_px_pt(w / scale) + 0.001 && new_right * scale > content_w + 0.001 {
+            if new_right > blink_ceil_px_pt(w / eff_scale) + 0.001 && new_right * eff_scale > blink_ceil_px_pt(w) + 0.001 {
                 state.warnings.push("Content still overflows the printable area after shrink-to-fit")
             }
         }
+    }
+    if eff_scale != 1.0 {
+        let idx = box_extra_ensure(mut root_box, mut state.extras)
+        state.extras[idx].print_scale = eff_scale
     }
     // POS-02 & POS-03: Drain remaining root-level pending_fixed into state.fixed_boxes
     // and root-level pending_abs against the Initial Containing Block (page content viewport).
@@ -17271,6 +17277,7 @@ pub fn layout_document(
         .None,
         [],
         false,
+        1.0,
     )
 }
 
@@ -17318,6 +17325,7 @@ pub fn layout_document_with_pages_and_cache(
         .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         false,
+        options.scale,
     )
 }
 
@@ -17372,6 +17380,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         true,
+        options.scale,
     )
 }
 

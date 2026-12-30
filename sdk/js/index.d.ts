@@ -114,6 +114,8 @@ export interface RenderOptions {
   fonts?: FontInput[];
   pageSize?: PageSizeOption;
   landscape?: boolean;
+  /** Print scale factor between 0.1 and 2.0 (default: 1.0), matching Chrome `Page.printToPDF({ scale })`. */
+  scale?: number;
   /** Compress PDF page content streams with FlateDecode (default: true). Set false for fastest rendering. */
   compress?: boolean;
   /** Include PDF structure tags for assistive technology (default: false). */

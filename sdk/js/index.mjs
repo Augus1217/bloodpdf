@@ -226,6 +226,22 @@ function resolveFontItalic(font) {
 }
 
 /**
+ * Validate and normalize an optional print scale factor (0.1 to 2.0, default 1.0).
+ * @param {number | undefined | null} scale
+ * @returns {number}
+ */
+function normalizeScale(scale) {
+  if (scale === undefined || scale === null) return 1.0;
+  if (typeof scale !== 'number') {
+    throw new TypeError(`Invalid scale: expected number, got ${typeof scale}`);
+  }
+  if (!Number.isFinite(scale) || scale < 0.1 || scale > 2.0) {
+    throw new RangeError(`Invalid scale: ${scale} (expected a finite number between 0.1 and 2.0)`);
+  }
+  return scale;
+}
+
+/**
  * Normalize a PDF standard identifier into the Wasm ABI code (0..7).
  * @param {string | undefined | null} standard
  * @returns {number}
@@ -1413,6 +1429,7 @@ export class BloodPdfEngine {
     const extraCss = preprocessFontsSync(rawExtraCss, activeFontDecoder);
     const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
     const margin = parseMargin(options.margin);
+    const scale = normalizeScale(options.scale);
     const pdfStandardCode = normalizePdfStandard(options.pdfStandard);
     const renderFlags =
       (options.landscape ? 1 : 0) |
@@ -1498,6 +1515,19 @@ export class BloodPdfEngine {
         if (setDoc < 0) {
           throw new BloodPdfError(`bloodpdf_set_document_options failed (${setDoc})`, {
             code: setDoc,
+          });
+        }
+      }
+
+      if (scale !== 1.0) {
+        if (typeof this._e.bloodpdf_set_scale !== 'function') {
+          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_scale');
+        }
+        const setScale = Number(this._e.bloodpdf_set_scale(handle, scale));
+        if (setScale < 0) {
+          const errMsg = this._readError(handle);
+          throw new BloodPdfError(errMsg || `bloodpdf_set_scale failed (${setScale})`, {
+            code: setScale,
           });
         }
       }

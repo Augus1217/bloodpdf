@@ -2933,3 +2933,62 @@ test "page margin boxes inherit ligatures and can override them" {
     assert margin_text_style(page.margin_boxes[0]).ligatures == FontLigatures.None
     assert margin_text_style(page.margin_boxes[1]).ligatures == FontLigatures.Normal
 }
+
+test "gh82 font shorthand in @page rules and margin boxes expands and resets sub-properties" {
+    let sheet = parse_stylesheet("""
+        @page {
+            size: A4;
+            margin: 20mm;
+            @top-left { content: 'Shorthand'; font: 8pt 'IBM Plex Mono'; }
+            @top-right { content: 'Ref LO-2026-00417'; font-family: 'IBM Plex Mono'; font-size: 8pt; color: #6b7280; }
+            @bottom-left {
+                content: 'Reset';
+                font-weight: 700;
+                font-style: italic;
+                font: 9pt 'IBM Plex Sans', sans-serif;
+            }
+            @bottom-right {
+                content: 'InvalidIgnored';
+                font-weight: 700;
+                font-style: italic;
+                font: not-a-valid-shorthand;
+            }
+        }
+        @page styled {
+            font: italic bold 10pt/1.4 'IBM Plex Sans', sans-serif;
+            margin: 2em;
+            @top-center { content: 'Inherited'; }
+        }
+        body { font-family: 'IBM Plex Sans'; }
+    """)
+    let page = resolve_named_page_style(sheet, "", 0, PageKind.Normal, PAGE_A4_WIDTH, PAGE_A4_HEIGHT, 36.0, 36.0, 36.0, 36.0, false)
+    assert page.margin_boxes.len() == 4
+    let tl = page.margin_boxes[0]
+    let tr = page.margin_boxes[1]
+    assert tl.font_family == "IBM Plex Mono"
+    assert tr.font_family == "IBM Plex Mono"
+    assert css_test_approx(tl.font_size, 8.0)
+    assert css_test_approx(tr.font_size, 8.0)
+    assert tl.font_weight == 400 && tl.font_style == FontStyle.Normal
+    // Shorthand resets omitted weight & style
+    let bl = page.margin_boxes[2]
+    assert bl.font_family == "IBM Plex Sans"
+    assert bl.families.len() == 2 && bl.families[1] == "sans-serif"
+    assert css_test_approx(bl.font_size, 9.0)
+    assert bl.font_weight == 400 && bl.font_style == FontStyle.Normal
+    // Invalid font shorthand must not clobber earlier weight & style
+    let br = page.margin_boxes[3]
+    assert br.font_weight == 700 && br.font_style == FontStyle.Italic
+
+    // @page font shorthand updates @page em units and cascades to margin boxes
+    let styled = resolve_named_page_style(sheet, "styled", 0, PageKind.Normal, PAGE_A4_WIDTH, PAGE_A4_HEIGHT, 36.0, 36.0, 36.0, 36.0, false)
+    assert css_test_approx(styled.margin_top, 20.0)
+    assert css_test_approx(styled.margin_left, 20.0)
+    assert styled.margin_boxes.len() == 5
+    let inh = styled.margin_boxes[4]
+    assert inh.font_family == "IBM Plex Sans"
+    assert css_test_approx(inh.font_size, 10.0)
+    assert inh.font_weight == 700
+    assert inh.font_style == FontStyle.Italic
+    assert inh.line_height_is_mult && css_test_approx(inh.line_height, 1.4)
+}

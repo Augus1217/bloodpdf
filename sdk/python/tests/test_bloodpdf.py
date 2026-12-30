@@ -331,6 +331,33 @@ class BloodPdfPythonTests(unittest.TestCase):
             self.assertIn("/Lang (de-DE)", ua_text)
             self.assertNotIn("/EmbeddedFiles", ua_text)
 
+    def test_print_scale_option_and_cli_parity(self) -> None:
+        html = (
+            "<!doctype html><style>"
+            "@page { size: A4; margin: 10mm }"
+            "body { margin: 0; font: 16px Helvetica }"
+            ".bar { width: 100%; height: 20px; background: #c33 }"
+            ".box { width: 400px; height: 40px; background: #36c }"
+            "</style><div class='bar'></div><div class='box'></div><p>Hello</p>"
+        )
+        with bloodpdf.Engine() as engine:
+            r1 = engine.render_detailed(html, scale=1.0)
+            r09 = engine.render_detailed(html, scale=0.9)
+            r_next = engine.render_detailed(html)
+            self.assertValidPdf17(r09.pdf)
+            self.assertEqual(r_next.pdf, r1.pdf)
+            self.assertNotEqual(r09.pdf, r1.pdf)
+            self.assertIn("/MediaBox [0 0 594.96 841.92]", r09.pdf.decode("latin1"))
+
+            cli_pdf = self._render_via_native_cli(html, "--scale", "0.9")
+            self.assertEqual(sha256_hex(r09.pdf), sha256_hex(cli_pdf))
+
+            for bad in (0.05, 2.5, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    engine.render_detailed(html, scale=bad)
+            with self.assertRaises(TypeError):
+                engine.render_detailed(html, scale=True)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

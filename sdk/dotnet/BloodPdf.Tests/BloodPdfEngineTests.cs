@@ -598,4 +598,33 @@ public sealed class BloodPdfEngineTests
         Assert.Contains("/Lang (de-DE)", uaText, StringComparison.Ordinal);
         Assert.DoesNotContain("/EmbeddedFiles", uaText, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void PrintScaleOption_MatchesNativeCliAndValidatesRange()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html =
+            "<!doctype html><style>" +
+            "@page { size: A4; margin: 10mm }" +
+            "body { margin: 0; font: 16px Helvetica }" +
+            ".bar { width: 100%; height: 20px; background: #c33 }" +
+            ".box { width: 400px; height: 40px; background: #36c }" +
+            "</style><div class='bar'></div><div class='box'></div><p>Hello</p>";
+
+        var r1 = engine.RenderDetailed(html, new RenderOptions { Scale = 1.0 });
+        var r09 = engine.RenderDetailed(html, new RenderOptions { Scale = 0.9 });
+        var rNext = engine.RenderDetailed(html);
+
+        AssertValidPdf17(r09.Pdf);
+        Assert.Equal(r1.Pdf, rNext.Pdf);
+        Assert.NotEqual(r1.Pdf, r09.Pdf);
+        Assert.Contains("/MediaBox [0 0 594.96 841.92]", Encoding.Latin1.GetString(r09.Pdf), StringComparison.Ordinal);
+
+        var cliPdf = RenderViaNativeCli(html, "--scale", "0.9");
+        Assert.Equal(Sha256Hex(r09.Pdf), Sha256Hex(cliPdf));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = 0.05 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = 2.5 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = double.NaN }));
+    }
 }

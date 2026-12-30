@@ -29,6 +29,12 @@ public sealed class RenderOptions
     public bool Landscape { get; set; }
 
     /// <summary>
+    /// Optional print scale factor between <c>0.1</c> and <c>2.0</c> (defaults to <c>1.0</c>),
+    /// matching Chrome's <c>Page.printToPDF({ scale })</c>.
+    /// </summary>
+    public double? Scale { get; set; }
+
+    /// <summary>
     /// Include PDF structure tags for assistive technology. Defaults to <see langword="false"/>.
     /// Automatically enabled when <see cref="PdfStandard"/> requires tagging (<c>PdfA2a</c>, <c>PdfA3a</c>, <c>PdfUa1</c>).
     /// </summary>

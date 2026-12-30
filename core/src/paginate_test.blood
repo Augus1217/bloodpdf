@@ -31,11 +31,16 @@ priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
     }
     let _ = next_order
     let sheet = merge_stylesheets(sheets)
+    let scale = normalize_print_scale(options.scale)
     let page0 = resolve_page_geometry(sheet, options, 0u32)
-    let viewport_w = page0.width
-    let viewport_h = page0.height
-    let content_w = std.f64.max(36.0, page0.width - page0.margin_left - page0.margin_right)
-    let content_h = std.f64.max(36.0, page0.height - page0.margin_top - page0.margin_bottom)
+    let viewport_w = page0.width / scale
+    let viewport_h = page0.height / scale
+    let (content_w, content_h) = if scale != 1.0 {
+        resolve_page_content_area(sheet, options, 0u32, "", false)
+    } else {
+        (std.f64.max(36.0, page0.width - page0.margin_left - page0.margin_right),
+         std.f64.max(36.0, page0.height - page0.margin_top - page0.margin_bottom))
+    }
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
     let title = dom.meta.title.clone()
     let fonts = FontRegistry.new()
@@ -3432,4 +3437,83 @@ test "absolute grid child follows a named anchor past cloned padding" {
     let .Some(target) = pt_page_find_text_run(out.pages[1], "Target") else { assert false; return }
     let .Some(label) = pt_page_find_text_run(out.pages[1], "Label") else { assert false; return }
     assert pt_approx(label.y - target.y, 2.0, 0.1)
+}
+
+test "gh82 paginate @top-left font shorthand matches @top-right longhands" {
+    let html = """
+    <style>
+      @page { size: A4; margin: 20mm;
+        @top-left  { content: 'Shorthand'; font: 8pt Courier, monospace; }
+        @top-right { content: 'Ref LO-2026-00417'; font-family: Courier, monospace; font-size: 8pt; color: #6b7280; }
+      }
+      body { font-family: Helvetica, sans-serif; }
+    </style>
+    <p>Margin box font longhand vs shorthand.</p>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let .Some(left) = pt_page_find_text_run(out.pages[0], "Shorthand") else { assert false; return }
+    let .Some(right) = pt_page_find_text_run(out.pages[0], "Ref LO-2026-00417") else { assert false; return }
+    assert left.font_id == right.font_id
+    assert pt_approx(left.font_size, 8.0, 0.01)
+    assert pt_approx(right.font_size, 8.0, 0.01)
+}
+
+test "gh79 print scale lays out content at 1/scale and scales inside unscaled page margins" {
+    let html = """
+    <!doctype html>
+    <style>
+      @page { size: A4; margin: 10mm; @top-left { content: "HDR"; font-size: 8pt; } }
+      body { margin: 0; font: 16px Helvetica }
+      .bar { width: 100%; height: 20px; background: #c33 }
+      .box { width: 400px; height: 40px; background: #36c }
+    </style>
+    <div class="bar"></div>
+    <div class="box"></div>
+    <p>Hello</p>
+    """
+    let opts = RenderOptions.default()
+    opts.scale = 0.9
+    let out = pt_run_paginate(html, opts)
+    assert out.pages.len() == 1u64
+    // Paper stays unscaled A4 (300-DPI quantized 594.96 x 841.92 pt)
+    assert pt_approx(out.pages[0].width, 594.96, 0.05)
+    assert pt_approx(out.pages[0].height, 841.92, 0.05)
+    let saw_scale = false
+    let in_scaled = false
+    let bar_w = 0.0
+    let bar_h = 0.0
+    let box_w = 0.0
+    let box_h = 0.0
+    let hdr_unscaled = false
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.Transform { matrix } => {
+                if pt_approx(matrix.a, 0.9, 0.0001) && pt_approx(matrix.d, 0.9, 0.0001) {
+                    saw_scale = true
+                    in_scaled = true
+                }
+            }
+            DrawCommand.RestoreState => { in_scaled = false }
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(204, 51, 51) && in_scaled {
+                    bar_w = rect.w * 0.9
+                    bar_h = rect.h * 0.9
+                } else if color == Color.rgb(51, 102, 204) && in_scaled {
+                    box_w = rect.w * 0.9
+                    box_h = rect.h * 0.9
+                }
+            }
+            DrawCommand.DrawText { run } => {
+                if run.text == "HDR" && !in_scaled && pt_approx(run.font_size, 8.0, 0.01) {
+                    hdr_unscaled = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw_scale && hdr_unscaled
+    // At 144 DPI (2 px/pt): red bar ~1077 x 27 px (~538.65 x 13.5 pt), blue box 540 x 54 px (270 x 27 pt)
+    assert pt_approx(bar_w, 538.65, 0.5) && pt_approx(bar_h, 13.5, 0.05)
+    assert pt_approx(box_w, 270.0, 0.05) && pt_approx(box_h, 27.0, 0.05)
 }

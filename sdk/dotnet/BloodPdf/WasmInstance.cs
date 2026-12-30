@@ -21,6 +21,7 @@ internal sealed class WasmInstance
     private readonly Func<long, int>? _clearAttachments;
     private readonly Function _setPageTemplates;
     private readonly Function? _setDocumentOptions;
+    private readonly Func<long, double, int>? _setScale;
     private readonly Function _render;
     private readonly Func<long, int> _outputLen;
     private readonly Func<long, int, int, int> _copyOutput;
@@ -62,6 +63,7 @@ internal sealed class WasmInstance
         _clearAttachments = _instance.GetFunction<long, int>("bloodpdf_clear_attachments");
         _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
         _setDocumentOptions = _instance.GetFunction("bloodpdf_set_document_options");
+        _setScale = _instance.GetFunction<long, double, int>("bloodpdf_set_scale");
         _render = RequireFunction("bloodpdf_render");
         _outputLen = RequireFunc<long, int>("bloodpdf_output_len");
         _copyOutput = RequireFunc<long, int, int, int>("bloodpdf_copy_output");
@@ -254,6 +256,20 @@ internal sealed class WasmInstance
                 _handle, dateSlice.Ptr, dateSlice.Len, langSlice.Ptr, langSlice.Len));
             if (setDoc < 0)
                 throw new BloodPdfException($"bloodpdf_set_document_options failed ({setDoc})", setDoc);
+        }
+
+        if (options?.Scale is double scale && scale != 1.0)
+        {
+            if (_setScale is null)
+                throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_scale.");
+            var setScale = _setScale(_handle, scale);
+            if (setScale < 0)
+            {
+                var errMsg = ReadError(_handle);
+                throw new BloodPdfException(
+                    string.IsNullOrEmpty(errMsg) ? $"bloodpdf_set_scale failed ({setScale})" : errMsg,
+                    setScale);
+            }
         }
 
         var rc = Convert.ToInt32(_render.Invoke(

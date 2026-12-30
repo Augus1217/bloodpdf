@@ -267,6 +267,8 @@ public sealed class BloodPdfEngine : IDisposable
     public RenderResult RenderDetailed(string html, RenderOptions? options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(html);
+        if (options?.Scale is double s && (!double.IsFinite(s) || s < 0.1 || s > 2.0))
+            throw new ArgumentOutOfRangeException(nameof(RenderOptions.Scale), s, "Scale must be a finite number between 0.1 and 2.0.");
         var sw = Stopwatch.StartNew();
         return Execute(() =>
         {

@@ -3427,6 +3427,42 @@ async function main() {
     }
   });
 
+  await test('Print scale option (0.1..2.0) scales content inside unscaled A4 margins and resets per render (#79)', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = `<!doctype html>
+        <style>
+          @page { size: A4; margin: 10mm }
+          body { margin: 0; font: 16px Helvetica }
+          .bar { width: 100%; height: 20px; background: #c33 }
+          .box { width: 400px; height: 40px; background: #36c }
+        </style>
+        <div class="bar"></div>
+        <div class="box"></div>
+        <p>Hello</p>`;
+
+      const r1 = engine.renderDetailed(html, { compress: false, scale: 1.0 });
+      const r09 = engine.renderDetailed(html, { compress: false, scale: 0.9 });
+      const rNext = engine.renderDetailed(html, { compress: false });
+
+      assertValidPdf(r1.pdf, 'scale 1.0');
+      assertValidPdf(r09.pdf, 'scale 0.9');
+      assertValidPdf(rNext.pdf, 'scale reset after 0.9');
+      assert.deepEqual(rNext.pdf, r1.pdf, 'scale must reset to 1.0 after render');
+
+      const s09 = latin1.decode(r09.pdf);
+      assert.ok(s09.includes('/MediaBox [0 0 594.96 841.92]'), 'Paper MediaBox must stay unscaled A4');
+      assert.ok(s09.includes('0.9 0 0 0.9 '), 'Content stream must apply 0.9 scale CTM');
+
+      assert.throws(() => engine.renderDetailed(html, { scale: 0.05 }), RangeError);
+      assert.throws(() => engine.renderDetailed(html, { scale: 2.5 }), RangeError);
+      assert.throws(() => engine.renderDetailed(html, { scale: Number.NaN }), RangeError);
+      assert.throws(() => engine.renderDetailed(html, { scale: /** @type {any} */ ('0.9') }), TypeError);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 
