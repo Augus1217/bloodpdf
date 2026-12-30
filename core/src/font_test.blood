@@ -2564,3 +2564,29 @@ test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
     let shaped = font_shape_complex_ttf(ttf, "\u{0627}\u{0627}", false)
     assert shaped.len() == 2
 }
+
+test "font measures unrounded advances at FreeType's 26.6 size like Chrome" {
+    let reg = FontRegistry.new()
+    // upem 2048: 'A' advances 1228 units (599.6/1000 em, 600 when rounded to 1/1000 em)
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "Upem2048", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 12pt = 16px: FreeType's x_scale is exactly 16/2048 px per unit
+    assert font_adv_pt_per_unit(12.0, 2048u16) == 0.005859375
+    let w12 = reg.measure_text(fid, "AAAAAAAAAA", 12.0, 0.0)
+    assert std.f64.abs(w12 - 12280.0 * 0.005859375) < 1.0e-9 // 71.953125pt, not 72pt
+    // 10pt = 13.33px: Skia hands FreeType 853/64 px (13.328125px), x_scale = 27296
+    let k10 = 27296.0 * 0.75 / 4194304.0
+    assert std.f64.abs(font_adv_pt_per_unit(10.0, 2048u16) - k10) < 1.0e-15
+    let w10 = reg.measure_text(fid, "AAAAAAAAAA", 10.0, 0.0)
+    assert std.f64.abs(w10 - 12280.0 * k10) < 1.0e-9
+    assert std.f64.abs(reg.measure_codepoint(fid, 65u32, 10.0) - 1228.0 * k10) < 1.0e-12
+    // the run's width is the measured one
+    let run = reg.shape_run(fid, "AAAAAAAAAA", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(run.width - w10) < 1.0e-6
+    // the PDF /W array keeps 1/1000 em
+    assert ttf_glyph_advance_1000(reg.ttfs[(fid - 14u32).to_u64()].ttf, 1u16) == 600u16
+}
