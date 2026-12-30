@@ -5869,10 +5869,10 @@ priv fn css_build_dom_index_selective_offset(
         else if s == "bdi" { bdi_tag_id = ti.to_u16() }
         else if s == "td" { td_tag_id = ti.to_u16() }
         else if s == "th" { th_tag_id = ti.to_u16() }
-        if s == "valign" || s == "cellpadding" || s == "border" {
+        if s == "valign" || s == "cellpadding" || s == "border" || s == "rules" {
             has_table_pres_attr = true
         }
-        is_pres_attr.push(packed_str_has(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;", s))
+        is_pres_attr.push(packed_str_has(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;", s))
         if by_tag.lookup(s) is .Some(bi) {
             tag_bucket.push(bi)
         } else {
@@ -11060,28 +11060,40 @@ priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_i
     if n.tag_id == dom.bdi_tag_id || css_is_sized_outer_svg(tree, node_id) {
         return true
     }
-    if dom.has_table_pres_attr && (n.tag_id == dom.td_tag_id || n.tag_id == dom.th_tag_id) {
-        let cur = n.parent
-        let steps: u32 = 0
-        while cur != DOM_NONE && steps < 4 {
-            steps += 1
-            let pnode = tree.nodes[cur.to_u64()]
-            if pnode.kind != NodeKind.Element {
-                break
-            }
-            let ptag: view str = tree.tag_pool[pnode.tag_id.to_u64()]
-            if (ptag == "tr" || ptag == "tbody" || ptag == "thead" || ptag == "tfoot") && pnode.data_len > 0 {
-                if tree.node_has_attr(cur, "valign") {
-                    return true
+    if dom.has_table_pres_attr {
+        let tag_s: view str = tree.tag_pool[n.tag_id.to_u64()]
+        if n.tag_id == dom.td_tag_id || n.tag_id == dom.th_tag_id
+            || tag_s == "tr" || tag_s == "tbody" || tag_s == "thead" || tag_s == "tfoot"
+        {
+            let cur = n.parent
+            let steps: u32 = 0
+            while cur != DOM_NONE && steps < 4 {
+                steps += 1
+                let pnode = tree.nodes[cur.to_u64()]
+                if pnode.kind != NodeKind.Element {
+                    break
                 }
-            }
-            if ptag == "table" {
-                if pnode.data_len > 0 && (tree.node_has_attr(cur, "cellpadding") || tree.node_has_attr(cur, "border")) {
-                    return true
+                let ptag: view str = tree.tag_pool[pnode.tag_id.to_u64()]
+                if (n.tag_id == dom.td_tag_id || n.tag_id == dom.th_tag_id)
+                    && (ptag == "tr" || ptag == "tbody" || ptag == "thead" || ptag == "tfoot")
+                    && pnode.data_len > 0
+                {
+                    if tree.node_has_attr(cur, "valign") {
+                        return true
+                    }
                 }
-                break
+                if ptag == "table" {
+                    if pnode.data_len > 0
+                        && (tree.node_has_attr(cur, "cellpadding")
+                            || tree.node_has_attr(cur, "border")
+                            || tree.node_has_attr(cur, "rules"))
+                    {
+                        return true
+                    }
+                    break
+                }
+                cur = pnode.parent
             }
-            cur = pnode.parent
         }
     }
     false
@@ -11146,7 +11158,7 @@ priv fn css_collect_presentational_decls(
         while ai < end && ai < tree.attrs.len() {
             let a = tree.attrs[ai]
             let aname: view str = tree.tag_pool[a.name_id.to_u64()]
-            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;", aname)
+            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;", aname)
             if pid >= 0 {
                 let aval = tree.attr_value(ai)
                 match pid {
@@ -11227,6 +11239,23 @@ priv fn css_collect_presentational_decls(
                     12 => if tag == "hr" {
                         let cv = aval.trim()
                         if !cv.is_empty() { hr_color = cv }
+                    }
+                    13 => if tag == "table" {
+                        // HTML Living Standard §15.3.9: table[rules] presentational hints (GH #91)
+                        let rl = std.text.ascii_lower_str(aval.trim())
+                        if packed_str_has(";all;rows;cols;groups;none;", rl) {
+                            css_push_pres_decl(mut matched, "border-collapse", "collapse", di); di += 1
+                            // Hide outer perimeter unless explicit non-zero border attribute is present
+                            let has_table_border = if tree.node_get_attr(node_id, "border") is .Some(bv) {
+                                let br = bv.trim()
+                                br.is_empty() || (css_parse_f64(if br.ends_with("px") { css_slice(br, 0, br.len() - 2) } else { br }) ?? 0.0) > 0.0
+                            } else {
+                                false
+                            }
+                            if !has_table_border {
+                                css_push_pres_decl(mut matched, "border-style", "hidden", di); di += 1
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -11323,6 +11352,46 @@ priv fn css_collect_presentational_decls(
                         css_push_pres_decl(mut matched, "border-width", "1px", di); di += 1
                         css_push_pres_decl(mut matched, "border-style", "inset", di); di += 1
                         css_push_pres_decl(mut matched, "border-color", "#808080", di); di += 1
+                    }
+                }
+                if tree.node_get_attr(cur, "rules") is .Some(rv) {
+                    let rl = std.text.ascii_lower_str(rv.trim())
+                    if rl == "all" {
+                        css_push_pres_decl(mut matched, "border-width", "1px", di); di += 1
+                        css_push_pres_decl(mut matched, "border-style", "solid", di); di += 1
+                    } else if rl == "cols" {
+                        css_push_pres_decl(mut matched, "border-left-width", "1px", di); di += 1
+                        css_push_pres_decl(mut matched, "border-right-width", "1px", di); di += 1
+                        css_push_pres_decl(mut matched, "border-left-style", "solid", di); di += 1
+                        css_push_pres_decl(mut matched, "border-right-style", "solid", di); di += 1
+                    } else if rl == "none" {
+                        css_push_pres_decl(mut matched, "border-style", "none", di); di += 1
+                    }
+                }
+                break
+            }
+            cur = pnode.parent
+        }
+    } else if tag == "tr" || tag == "tbody" || tag == "thead" || tag == "tfoot" {
+        let cur = node.parent
+        let steps: u32 = 0
+        while cur != DOM_NONE && steps < 3 {
+            steps += 1
+            let pnode = tree.nodes[cur.to_u64()]
+            if pnode.kind != NodeKind.Element {
+                break
+            }
+            let ptag: view str = tree.tag_pool[pnode.tag_id.to_u64()]
+            if ptag == "table" {
+                if tree.node_get_attr(cur, "rules") is .Some(rv) {
+                    let rl = std.text.ascii_lower_str(rv.trim())
+                    if (tag == "tr" && rl == "rows")
+                        || ((tag == "tbody" || tag == "thead" || tag == "tfoot") && rl == "groups")
+                    {
+                        css_push_pres_decl(mut matched, "border-top-width", "1px", di); di += 1
+                        css_push_pres_decl(mut matched, "border-bottom-width", "1px", di); di += 1
+                        css_push_pres_decl(mut matched, "border-top-style", "solid", di); di += 1
+                        css_push_pres_decl(mut matched, "border-bottom-style", "solid", di); di += 1
                     }
                 }
                 break

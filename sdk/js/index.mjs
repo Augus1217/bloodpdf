@@ -392,8 +392,9 @@ async function loadWasmModule(source) {
         const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
         return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
       } catch {
-        const distUrl = new URL('../../dist/bloodpdf.wasm', import.meta.url);
-        const buf = await readFile(fileURLToPath(distUrl));
+        const { dirname, resolve } = await import('node:path');
+        const distPath = resolve(dirname(fileURLToPath(bundledUrl)), '..', '..', 'dist', 'bloodpdf.wasm');
+        const buf = await readFile(distPath);
         const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
         return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
       }

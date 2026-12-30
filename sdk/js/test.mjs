@@ -3463,6 +3463,14 @@ async function main() {
     }
   });
 
+  await test('Bundler hygiene: sdk/js/index.mjs has no static repo-only ../../dist/bloodpdf.wasm URL literal (Turbopack/Vite)', async () => {
+    const sdkSrc = readFileSync(join(repoRoot, 'sdk', 'js', 'index.mjs'), 'utf8');
+    assert.ok(
+      !sdkSrc.includes('../../dist/bloodpdf.wasm'),
+      'index.mjs must not embed a static ../../dist/bloodpdf.wasm URL literal that breaks Turbopack/Vite'
+    );
+  });
+
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);
 }
 
