@@ -7852,6 +7852,16 @@ priv fn emit_rounded_ring_fill(
     cmds.push(DrawCommand.DrawPath { path: move vp })
 }
 
+// Offset from an outer corner to where its two sides stop meeting: along the line
+// through the inner corner, up to the middle of the inner box.
+priv fn border_corner_join(side_w: f64, side_h: f64, inner_w: f64, inner_h: f64) -> (f64, f64) {
+    let kx = if side_w > 0.0 { 1.0 + inner_w * 0.5 / side_w } else { std.f64.INFINITY }
+    let ky = if side_h > 0.0 { 1.0 + inner_h * 0.5 / side_h } else { std.f64.INFINITY }
+    let k = std.f64.min(kx, ky)
+    if k == std.f64.INFINITY { return (0.0, 0.0) }
+    (side_w * k, side_h * k)
+}
+
 priv fn paint_borders_sides(
     mut cmds: Vec<DrawCommand>,
     rect: Rect,
@@ -7934,10 +7944,6 @@ priv fn paint_borders_sides(
         let inner_w = std.f64.max(0.0, rect.w - bl - br)
         let inner_h = std.f64.max(0.0, rect.h - bt - bb)
         let inner_r = Rect { x: rect.x + bl, y: rect.y + bt, w: inner_w, h: inner_h }
-        let tl_y = if r_out.tl_y < 0.0f32 { r_out.tl } else { r_out.tl_y.to_f64() }
-        let tr_y = if r_out.tr_y < 0.0f32 { r_out.tr } else { r_out.tr_y.to_f64() }
-        let br_y = if r_out.br_y < 0.0f32 { r_out.br } else { r_out.br_y.to_f64() }
-        let bl_y = if r_out.bl_y < 0.0f32 { r_out.bl } else { r_out.bl_y.to_f64() }
         let r_in = clamp_radii_to_rect(
             inset_radii(r_out, EdgeValues { top: bt, right: br, bottom: bb, left: bl }),
             inner_r,
@@ -7953,50 +7959,34 @@ priv fn paint_borders_sides(
         cmds.push(DrawCommand.ClipRect { rect, radii: r_out })
         cmds.push(DrawCommand.ClipPath { ops: move ring_ops, fill_rule: FillRule.EvenOdd })
 
-        let rx_tl = std.f64.max(bl, r_out.tl)
-        let ry_tl = std.f64.max(bt, tl_y)
-        let rx_tr = std.f64.max(br, r_out.tr)
-        let ry_tr = std.f64.max(bt, tr_y)
-        let rx_br = std.f64.max(br, r_out.br)
-        let ry_br = std.f64.max(bb, br_y)
-        let rx_bl = std.f64.max(bl, r_out.bl)
-        let ry_bl = std.f64.max(bb, bl_y)
         let x0 = rect.x
         let y0 = rect.y
         let x1 = rect.x + rect.w
         let y1 = rect.y + rect.h
 
-        // Join adjacent sides at the corner centers. The ring clip owns
-        // the inner edge. Ending each fill along that edge as well would
-        // antialias it twice, making thin borders appear too light.
-        let top_pts: [(f64, f64); 4] = [
-            (x0, y0), (x1, y0),
-            (if br > 0.0 { x1 - rx_tr } else { x1 }, y0 + ry_tr),
-            (if bl > 0.0 { x0 + rx_tl } else { x0 }, y0 + ry_tl),
-        ]
+        // Adjacent sides meet on the line from the outer corner through the inner
+        // corner. Follow it past the ring: the ring clip owns the inner edge, and
+        // ending a fill there as well would antialias it twice, making thin
+        // borders appear too light.
+        let (tl_x, tl_y) = border_corner_join(bl, bt, inner_w, inner_h)
+        let (tr_x, tr_y) = border_corner_join(br, bt, inner_w, inner_h)
+        let (br_x, br_y) = border_corner_join(br, bb, inner_w, inner_h)
+        let (bl_x, bl_y) = border_corner_join(bl, bb, inner_w, inner_h)
+        let tl = (x0 + tl_x, y0 + tl_y)
+        let tr = (x1 - tr_x, y0 + tr_y)
+        let brc = (x1 - br_x, y1 - br_y)
+        let blc = (x0 + bl_x, y1 - bl_y)
+
+        let top_pts: [(f64, f64); 4] = [(x0, y0), (x1, y0), tr, tl]
         emit_curved_border_miter_side(mut cmds, border_top, top_pts, rect, r_out, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5)
 
-        let bot_pts: [(f64, f64); 4] = [
-            (x0, y1), (x1, y1),
-            (if br > 0.0 { x1 - rx_br } else { x1 }, y1 - ry_br),
-            (if bl > 0.0 { x0 + rx_bl } else { x0 }, y1 - ry_bl),
-        ]
+        let bot_pts: [(f64, f64); 4] = [(x0, y1), (x1, y1), brc, blc]
         emit_curved_border_miter_side(mut cmds, border_bottom, bot_pts, rect, r_out, x0, y1 - bb * 0.5, x1, y1 - bb * 0.5)
 
-        let left_pts: [(f64, f64); 4] = [
-            (x0, y0),
-            (x0 + rx_tl, if bt > 0.0 { y0 + ry_tl } else { y0 }),
-            (x0 + rx_bl, if bb > 0.0 { y1 - ry_bl } else { y1 }),
-            (x0, y1),
-        ]
+        let left_pts: [(f64, f64); 4] = [(x0, y0), tl, blc, (x0, y1)]
         emit_curved_border_miter_side(mut cmds, border_left, left_pts, rect, r_out, x0 + bl * 0.5, y0, x0 + bl * 0.5, y1)
 
-        let right_pts: [(f64, f64); 4] = [
-            (x1, y0),
-            (x1 - rx_tr, if bt > 0.0 { y0 + ry_tr } else { y0 }),
-            (x1 - rx_br, if bb > 0.0 { y1 - ry_br } else { y1 }),
-            (x1, y1),
-        ]
+        let right_pts: [(f64, f64); 4] = [(x1, y0), tr, brc, (x1, y1)]
         emit_curved_border_miter_side(mut cmds, border_right, right_pts, rect, r_out, x1 - br * 0.5, y0, x1 - br * 0.5, y1)
 
         cmds.push(DrawCommand.RestoreState)
