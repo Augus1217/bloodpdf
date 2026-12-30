@@ -8611,6 +8611,7 @@ priv enum PaintTask {
         hoisted_clips: Vec<(Rect, CornerRadii)> = []
         sub_floats: Vec<HoistedBox> = []
         sub_inlines: Vec<HoistedBox> = []
+        decorated: bool = false // Background and borders are already painted.
     }
     FlushCollapsed
     Exit {
@@ -9844,6 +9845,102 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
     }
 }
 
+// The rectangle and radii that background-clip leaves for a box's background.
+priv fn background_area(
+    st: ComputedStyle,
+    edges: BoxEdges,
+    origin: Rect,
+    paint_r: Rect,
+    radii: CornerRadii,
+    is_collapsed: bool,
+) -> (Rect, CornerRadii) {
+    let clip = st.background_clip
+    if clip != BackgroundClip.BorderBox && clip != BackgroundClip.Text {
+        let r = snap_rect_px(if clip == BackgroundClip.ContentBox { inset_background_rect(origin, edges.padding) } else { origin })
+        let rad = inset_radii(radii, edges.border)
+        return (r, if clip == BackgroundClip.ContentBox { inset_radii(rad, edges.padding) } else { rad })
+    }
+    if radii.is_zero() || is_collapsed {
+        return (paint_r, radii)
+    }
+    let ins = EdgeValues {
+        top: solid_border_inset(st.border_top), bottom: solid_border_inset(st.border_bottom),
+        left: solid_border_inset(st.border_left), right: solid_border_inset(st.border_right)
+    }
+    (inset_background_rect(paint_r, ins), inset_radii(radii, ins))
+}
+
+priv fn paint_background_fill(
+    mut cmds: Vec<DrawCommand>,
+    b: LayoutBox,
+    style_pool: StylePool,
+    extras: [LayoutExtra],
+    box_paint_raw: Rect,
+    edges: BoxEdges,
+    origin: Rect,
+    radii: CornerRadii,
+    bg_r: Rect,
+    bg_rad: CornerRadii,
+    is_collapsed_table: bool,
+) -> () {
+    let st = style_pool.styles[b.style_id.to_u64()]
+    if !st.background_color.is_transparent()
+        && !(st.overflow != Overflow.Visible && !radii.is_zero()
+            && !is_collapsed_table
+            && borders_sides_are_uniform(st.border_top, st.border_right, st.border_bottom, st.border_left)
+            && solid_border_inset(st.border_top) > 0.0
+            && background_covered(b, origin, style_pool)) {
+        cmds.push(DrawCommand.FillRect { rect: bg_r, radii: bg_rad, color: st.background_color })
+    }
+    let extra_id = if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() { b.extra_id } else { BOX_EXTRA_NONE }
+    paint_all_background_layers(mut cmds, st, extra_id, extras, box_paint_raw, edges, radii, bg_r, bg_rad, false)
+}
+
+// Paint the backgrounds and borders of a row's cells before any cell content, so text
+// that overflows a cell stays visible on top of the next one (CSS 2.1 Appendix E).
+priv fn push_row_cell_tasks(
+    mut cmds: Vec<DrawCommand>,
+    mut stack: Vec<PaintTask>,
+    move cells: Vec<LayoutBox>,
+    style_pool: StylePool,
+    edge_pool: EdgePool,
+    extras: [LayoutExtra],
+    depth: u32,
+) -> () {
+    let done: Vec<bool> = Vec.with_capacity<bool>(cells.len())
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let st = style_pool.styles[c.style_id.to_u64()]
+        let paint_r = snap_rect_px(c.rect)
+        // Other cells keep their own paint group or need their text for the background.
+        let decorated = c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
+            && (c.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+            && paint_r.w > 0.0 && paint_r.h > 0.0
+            && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
+            && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
+        if decorated {
+            let collapsed = st.border_collapse == BorderCollapse.Collapse
+            let radii = clamp_radii_to_rect(st.border_radius, paint_r)
+            let edges = edge_pool.edges[c.edges_id.to_u64()]
+            let origin = inset_background_rect(c.rect, edges.border)
+            let (bg_r, bg_rad) = background_area(st, edges, origin, paint_r, radii, collapsed)
+            paint_background_fill(mut cmds, c, style_pool, extras, c.rect, edges, origin, radii, bg_r, bg_rad, false)
+            if !collapsed {
+                paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
+            }
+        }
+        done.push(decorated)
+    }
+    let n = cells.len()
+    let slots = wrap_box_slots(move cells)
+    for ri in 0..n {
+        let i = n - 1u64 - ri
+        if std.mem.take(mut slots[i]) is .Some(c) {
+            stack.push(PaintTask.Enter { box: move c, depth, decorated: done[i] })
+        }
+    }
+}
+
 // Explicit heap-stack iterative painter: O(1) Wasm call stack regardless of DOM nesting depth!
 priv fn run_paint_stack(
     mut cmds: Vec<DrawCommand>,
@@ -9867,7 +9964,7 @@ priv fn run_paint_stack(
         }
         let .Some(task) = task_opt else { break }
         match task {
-            PaintTask.Enter { box: b, depth, hoisted_clips, sub_floats, sub_inlines } => {
+            PaintTask.Enter { box: b, depth, hoisted_clips, sub_floats, sub_inlines, decorated } => {
                 if depth >= MAX_PAGINATE_DEPTH {
                     continue
                 }
@@ -9972,32 +10069,19 @@ priv fn run_paint_stack(
                     }
                 }
 
-                if visible && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                if visible && !decorated && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         let sh_cut = if has_extra { extras[b.extra_id.to_u64()].slice_cut_edges } else { 0u8 }
                         let sh_yoff = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_y_offset } else { 0.0 }
                         let sh_th = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_total_h } else { 0.0 }
                         paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of(), sh_cut, sh_yoff, sh_th)
                     }
-                    let bg_r = paint_r
-                    let bg_rad = radii
-                    if !radii.is_zero() && !is_collapsed_cell && !is_collapsed_table {
-                        let st = style_pool.styles[sid]
-                        let ins = EdgeValues {
-                            top: solid_border_inset(st.border_top), bottom: solid_border_inset(st.border_bottom),
-                            left: solid_border_inset(st.border_left), right: solid_border_inset(st.border_right)
-                        }
-                        bg_r = inset_background_rect(paint_r, ins)
-                        bg_rad = inset_radii(radii, ins)
-                    }
                     let edges = edge_pool.edges[b.edges_id.to_u64()]
                     let origin = inset_background_rect(box_paint_raw, edges.border)
                     let clip = style_pool.styles[sid].background_clip
-                    if clip != BackgroundClip.BorderBox && clip != BackgroundClip.Text {
-                        bg_r = snap_rect_px(if clip == BackgroundClip.ContentBox { inset_background_rect(origin, edges.padding) } else { origin })
-                        bg_rad = inset_radii(radii, edges.border)
-                        if clip == BackgroundClip.ContentBox { bg_rad = inset_radii(bg_rad, edges.padding) }
-                    }
+                    let (bg_r, bg_rad) = background_area(
+                        style_pool.styles[sid], edges, origin, paint_r, radii, is_collapsed_cell || is_collapsed_table,
+                    )
                     if is_table_part {
                         // TBL-03 & TBL-04: Paint inherited <colgroup>/<col>/(unwrapped tbody) layers FIRST,
                         // then this section/row's own background, all clipped per-cell to cell border-radius!
@@ -10041,23 +10125,9 @@ priv fn run_paint_stack(
                             cmds.push(DrawCommand.RestoreState)
                         }
                     } else {
-                        if !style_pool.styles[sid].background_color.is_transparent()
-                            && !(style_pool.styles[sid].overflow != Overflow.Visible && !radii.is_zero()
-                                && !is_collapsed_table
-                                && borders_sides_are_uniform(style_pool.styles[sid].border_top, style_pool.styles[sid].border_right,
-                                    style_pool.styles[sid].border_bottom, style_pool.styles[sid].border_left)
-                                && solid_border_inset(style_pool.styles[sid].border_top) > 0.0
-                                && background_covered(b, origin, style_pool)) {
-                            cmds.push(DrawCommand.FillRect {
-                                rect: bg_r
-                                radii: bg_rad
-                                color: style_pool.styles[sid].background_color
-                            })
-                        }
-                        paint_all_background_layers(
-                            mut cmds, style_pool.styles[sid],
-                            if has_extra { b.extra_id } else { BOX_EXTRA_NONE }, extras.view_of(),
-                            box_paint_raw, edges, radii, bg_r, bg_rad, false,
+                        paint_background_fill(
+                            mut cmds, b, style_pool, extras.view_of(), box_paint_raw, edges, origin,
+                            radii, bg_r, bg_rad, is_collapsed_table,
                         )
                     }
                     if !style_pool.styles[sid].box_shadows.is_empty() {
@@ -10070,7 +10140,7 @@ priv fn run_paint_stack(
 
                 // TBL-01 & TBL-10: Never paint uncollapsed box borders on table rows/sections (in either
                 // separate or collapse mode) or on a collapsed <table> box itself!
-                if visible && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                if visible && !decorated && !is_collapsed_cell && !is_collapsed_table && !is_table_part && paint_r.w > 0.0 && paint_r.h > 0.0 {
                     let st = style_pool.styles[sid]
                     if has_fs_gap {
                         // Paint left, right, bottom borders normally, then split top border around <legend> gap!
@@ -10344,7 +10414,11 @@ priv fn run_paint_stack(
                     if !sub_floats.is_empty() {
                         push_hoisted_reverse_tasks(mut stack, move sub_floats, depth + 1u32)
                     }
-                    push_children_reverse_tasks(mut stack, move kids, depth + 1u32)
+                    if b.kind == BoxKind.TableRow {
+                        push_row_cell_tasks(mut cmds, mut stack, move kids, style_pool, edge_pool, extras.view_of(), depth + 1u32)
+                    } else {
+                        push_children_reverse_tasks(mut stack, move kids, depth + 1u32)
+                    }
                 }
             }
             PaintTask.FlushCollapsed => {
