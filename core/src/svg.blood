@@ -1936,7 +1936,7 @@ priv struct SvgTextChunkItem {
     uy: f64
     advance: f64
     font_size: f64
-    paint: str // Id of the gradient or pattern that fills the text, if one does.
+    paint: str // The id of the gradient or pattern that fills the text, if one does.
     color: Color
     fill_alpha: f64
 }
@@ -2077,55 +2077,71 @@ priv fn svg_emit_text(
             cmds.push(DrawCommand.SaveState)
             cmds.push(DrawCommand.Transform { matrix: item.ctm })
         }
-        let pattern_node: Option<u32> = if item.paint.is_empty() || svg_lookup_grad(dom, mut defs, item.paint).is_some() {
-            .None
-        } else {
-            svg_lookup_pattern(dom, mut defs, item.paint)
-        }
-        if pattern_node is .Some(pattern) {
-            // The tiles are placed by the full matrix, so only the glyphs are clipped in the text's own space.
+        let is_painted = !item.paint.is_empty()
+        let has_stroke = item.run.stroke_color.is_some()
+        if !is_painted || (has_stroke && item.run.paint_order_stroke_first) { cmds.push(DrawCommand.DrawText { run: item.run.clone() }) }
+        if is_painted && item.fill_alpha > 0.0 {
+            let glyphs = item.run.clone()
+            // Only a transparent clip carries the text for assistive technology. A stroke has it already.
+            glyphs.color = if has_stroke { item.color } else { Color.transparent() }
             cmds.push(DrawCommand.SaveState)
-            cmds.push(DrawCommand.ClipText { runs: [item.run.clone()] })
-            if !item.simple { cmds.push(DrawCommand.Transform { matrix: svg_matrix_inverse(item.ctm) ?? Matrix2D.identity() }) }
-            let st = svg_default_state(item.ctm, item.color)
-            st.font_size = item.font_size
-            let area = svg_transform_ops(svg_build_rect_ops(bbox.x, bbox.y, bbox.w, bbox.h, 0.0, 0.0).view_of(), item.ctm)
-            svg_render_pattern_fill(
-                dom, pattern, bbox, area, st, mut defs, styled, vb_w, vb_h, item.fill_alpha, depth, mut reg, mut cmds,
-            )
-            cmds.push(DrawCommand.RestoreState)
-        } else if !item.paint.is_empty() {
-            let ctm = if item.simple { item.ctm } else { Matrix2D.identity() }
-            let area = svg_transform_ops(svg_build_rect_ops(bbox.x, bbox.y, bbox.w, bbox.h, 0.0, 0.0).view_of(), ctm)
-            let linear = svg_resolve_linear_gradient(dom, mut defs, styled, item.paint, bbox, ctm, vb_w, vb_h, item.color)
-            let radial = svg_resolve_radial_gradient(
-                dom, mut defs, styled, item.paint, bbox, svg_ops_bbox(area.view_of()), ctm, vb_w, vb_h, item.color,
-            )
-            // Glyphs can reach outside their line. Only some radial gradients depend on the painted area.
-            let fixed_area = match radial { .Some(g) => g.grad_matrix.is_none(), .None => false }
-            if !fixed_area {
-                let pad = item.font_size
-                area = svg_transform_ops(
-                    svg_build_rect_ops(bbox.x - pad, bbox.y - pad, bbox.w + pad * 2.0, bbox.h + pad * 2.0, 0.0, 0.0).view_of(), ctm,
-                )
-            }
-            let fill = VectorPath.empty()
-            fill.ops = move area
-            fill.fill_gradient = move linear
-            fill.fill_radial_gradient = move radial
-            fill.fill_opacity = item.fill_alpha
-            cmds.push(DrawCommand.SaveState)
-            cmds.push(DrawCommand.ClipText { runs: [item.run.clone()] })
-            cmds.push(DrawCommand.DrawPath { path: move fill })
+            cmds.push(DrawCommand.ClipText { runs: [move glyphs] })
+            svg_paint_text_area(dom, mut defs, styled, vb_w, vb_h, depth, mut reg, item, bbox, mut cmds)
             cmds.push(DrawCommand.RestoreState)
         }
-        if item.paint.is_empty() || item.run.stroke_color.is_some() {
-            cmds.push(DrawCommand.DrawText { run: item.run })
-        }
+        if is_painted && has_stroke && !item.run.paint_order_stroke_first { cmds.push(DrawCommand.DrawText { run: item.run.clone() }) }
         if !item.simple {
             cmds.push(DrawCommand.RestoreState)
         }
     }
+}
+
+// Paints the area around one part of a text with its gradient or pattern, which is laid out over `bbox`.
+priv fn svg_paint_text_area(
+    dom: DomTree,
+    mut defs: SvgDefs,
+    styled: StyledTree,
+    vb_w: f64,
+    vb_h: f64,
+    depth: u32,
+    mut reg: FontRegistry,
+    item: SvgTextChunkItem,
+    bbox: Rect,
+    mut cmds: Vec<DrawCommand>,
+) {
+    // Glyphs can reach outside their line, above all with negative letter spacing.
+    let pad = item.font_size * 0.5
+    let ascent = reg.ascent_pt(item.run.font_id, item.font_size) + pad * 0.5
+    let descent = reg.descent_pt(item.run.font_id, item.font_size) - pad * 0.5
+    let overlap = std.f64.max(0.0, -item.run.letter_spacing / item.scale)
+    let cover = Rect {
+        x: std.f64.min(item.ux, item.ux + item.advance) - pad
+        y: item.uy - ascent
+        w: std.f64.abs(item.advance) + overlap + pad * 2.0
+        h: ascent - descent
+    }
+    let ops = svg_build_rect_ops(cover.x, cover.y, cover.w, cover.h, 0.0, 0.0)
+    if svg_lookup_grad(dom, mut defs, item.paint).is_none() {
+        let .Some(pattern) = svg_lookup_pattern(dom, mut defs, item.paint) else { return }
+        // The tiles are placed by the full matrix, so only the glyphs are clipped in the text's own space.
+        if !item.simple { cmds.push(DrawCommand.Transform { matrix: svg_matrix_inverse(item.ctm) ?? Matrix2D.identity() }) }
+        let st = svg_default_state(item.ctm, item.color)
+        st.font_size = item.font_size
+        svg_render_pattern_fill(
+            dom, pattern, bbox, cover, svg_transform_ops(ops.view_of(), item.ctm), st, mut defs, styled, vb_w, vb_h,
+            item.fill_alpha, depth, mut reg, mut cmds,
+        )
+        return
+    }
+    let ctm = if item.simple { item.ctm } else { Matrix2D.identity() }
+    let fill = VectorPath.empty()
+    fill.ops = svg_transform_ops(ops.view_of(), ctm)
+    fill.fill_gradient = svg_resolve_linear_gradient(dom, mut defs, styled, item.paint, bbox, ctm, vb_w, vb_h, item.color)
+    fill.fill_radial_gradient = svg_resolve_radial_gradient(
+        dom, mut defs, styled, item.paint, bbox, .None, ctm, vb_w, vb_h, item.color,
+    )
+    fill.fill_opacity = item.fill_alpha
+    cmds.push(DrawCommand.DrawPath { path: move fill })
 }
 
 priv fn svg_resolve_linear_gradient(
@@ -2254,7 +2270,7 @@ priv fn svg_resolve_radial_gradient(
     styled: StyledTree,
     grad_id: str,
     ubbox: Rect,
-    tx_bbox: Rect,
+    painted: Option<Rect>, // The painted box, if the gradient may be given as shares of it.
     ctm: Matrix2D,
     vb_w: f64,
     vb_h: f64,
@@ -2351,7 +2367,7 @@ priv fn svg_resolve_radial_gradient(
     let ctm_axis_aligned = std.f64.abs(ctm.b) < 1.0e-6 && std.f64.abs(ctm.c) < 1.0e-6
 
     if !user_space {
-        if gt_axis_aligned && ctm_axis_aligned {
+        if gt_axis_aligned && ctm_axis_aligned && painted.is_some() {
             let tcx = gt.a * cx + gt.e
             let tcy = gt.d * cy + gt.f
             let tfx = gt.a * fx + gt.e
@@ -2374,7 +2390,7 @@ priv fn svg_resolve_radial_gradient(
     }
 
     let m_total = Matrix2D.mul(ctm, gt)
-    if std.f64.abs(m_total.b) < 1.0e-6 && std.f64.abs(m_total.c) < 1.0e-6 {
+    if painted is .Some(tx_bbox) && std.f64.abs(m_total.b) < 1.0e-6 && std.f64.abs(m_total.c) < 1.0e-6 {
         let pc = Matrix2D.apply(m_total, Point { x: cx, y: cy })
         let pf = Matrix2D.apply(m_total, Point { x: fx, y: fy })
         let sx = std.f64.abs(m_total.a)
@@ -2427,6 +2443,7 @@ priv fn svg_render_pattern_fill(
     dom: DomTree,
     pat_nid: u32,
     ubbox: Rect,
+    cover: Rect, // Where tiles are needed.
     tx_ops: Vec<PathOp>,
     st: SvgState,
     mut defs: SvgDefs,
@@ -2516,16 +2533,16 @@ priv fn svg_render_pattern_fill(
     if pw <= 1.0e-6 || ph <= 1.0e-6 { return }
 
     let pat_tx = if !pat_tx_str.is_empty() { parse_svg_transform(pat_tx_str) } else { Matrix2D.identity() }
-    let min_x = ubbox.x
-    let min_y = ubbox.y
-    let max_x = ubbox.x + ubbox.w
-    let max_y = ubbox.y + ubbox.h
+    let min_x = cover.x
+    let min_y = cover.y
+    let max_x = cover.x + cover.w
+    let max_y = cover.y + cover.h
     if !pat_tx_str.is_empty() {
         if svg_matrix_inverse(pat_tx) is .Some(inv) {
-            let (x0, y0) = svg_pt_transform(inv, ubbox.x, ubbox.y)
-            let (x1, y1) = svg_pt_transform(inv, ubbox.x + ubbox.w, ubbox.y)
-            let (x2, y2) = svg_pt_transform(inv, ubbox.x, ubbox.y + ubbox.h)
-            let (x3, y3) = svg_pt_transform(inv, ubbox.x + ubbox.w, ubbox.y + ubbox.h)
+            let (x0, y0) = svg_pt_transform(inv, cover.x, cover.y)
+            let (x1, y1) = svg_pt_transform(inv, cover.x + cover.w, cover.y)
+            let (x2, y2) = svg_pt_transform(inv, cover.x, cover.y + cover.h)
+            let (x3, y3) = svg_pt_transform(inv, cover.x + cover.w, cover.y + cover.h)
             min_x = std.f64.min(std.f64.min(x0, x1), std.f64.min(x2, x3))
             max_x = std.f64.max(std.f64.max(x0, x1), std.f64.max(x2, x3))
             min_y = std.f64.min(std.f64.min(y0, y1), std.f64.min(y2, y3))
@@ -2881,7 +2898,7 @@ priv fn svg_emit_shape(
         .None
     }
     let fill_radial_gradient: Option<RadialGradient> = if allow_fill && fill_gradient.is_none() && st.fill_opacity > 0.0 {
-        svg_resolve_radial_gradient(dom, mut defs, styled, st.fill.gradient_id, ubbox, tx_bbox, st.ctm, vb_w, vb_h, st.color)
+        svg_resolve_radial_gradient(dom, mut defs, styled, st.fill.gradient_id, ubbox, .Some(tx_bbox), st.ctm, vb_w, vb_h, st.color)
     } else {
         .None
     }
@@ -2908,7 +2925,7 @@ priv fn svg_emit_shape(
         .None
     }
     let stroke_radial_gradient: Option<RadialGradient> = if stroke_gradient.is_none() && st.stroke_opacity > 0.0 && scaled_sw > 0.0 {
-        svg_resolve_radial_gradient(dom, mut defs, styled, st.stroke.gradient_id, ubbox, tx_bbox, st.ctm, vb_w, vb_h, st.color)
+        svg_resolve_radial_gradient(dom, mut defs, styled, st.stroke.gradient_id, ubbox, .Some(tx_bbox), st.ctm, vb_w, vb_h, st.color)
     } else {
         .None
     }
@@ -2951,7 +2968,7 @@ priv fn svg_emit_shape(
                 }
             })
         }
-        svg_render_pattern_fill(dom, pat_nid, ubbox, tx_ops, st, mut defs, styled, vb_w, vb_h, fill_alpha, depth, mut reg, mut cmds)
+        svg_render_pattern_fill(dom, pat_nid, ubbox, ubbox, tx_ops, st, mut defs, styled, vb_w, vb_h, fill_alpha, depth, mut reg, mut cmds)
         if !st.paint_order_stroke_first && has_stroke {
             cmds.push(DrawCommand.DrawPath {
                 path: VectorPath {

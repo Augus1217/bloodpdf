@@ -2479,6 +2479,132 @@ priv fn emit_pos_marks_slice(
     }
 }
 
+// The marks with a position of their own, after a run that was placed with `Tm`.
+priv fn push_run_marks(mut s: std.bytes.Bytes, run: TextRun, base_pdf_y: f64) -> () {
+    let st = PdfStreamState.unknown()
+    st.has_pos = true
+    st.tx_m = f64_to_milli(run.x)
+    st.ty_m = f64_to_milli(base_pdf_y)
+    emit_pos_marks_slice(mut st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
+}
+
+// The operators that show the glyphs of a run. In a clip no glyph may change the text rendering mode.
+priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_clip: bool) -> () {
+    let has_kerns = has_nonzero_kern(run.kerns.view_of())
+
+    if use_tt {
+        let use_ws = run.word_spacing != 0.0 && !run.text.is_empty() && run.font_size > 0.0
+        let is_space: Vec<bool> = []
+        if use_ws {
+            for cp in run.text.chars() {
+                is_space.push(cp == 32u32)
+            }
+        }
+        let ws_matches = use_ws && is_space.len() == run.gids.len()
+        let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
+        if has_y_off || (!run.color_glyphs.is_empty() && !is_clip) {
+            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
+            let cur_ts = 0.0
+            let open_tj = false
+            let invisible = false
+            for i in 0..run.gids.len() {
+                let painted = !is_clip && i < run.color_glyphs.len() && run.color_glyphs[i]
+                if painted != invisible {
+                    if open_tj {
+                        s.push_str("] TJ\n")
+                        open_tj = false
+                    }
+                    s.push_str(if painted { "3 Tr\n" } else { "0 Tr\n" })
+                    invisible = painted
+                }
+                let want_ts = if i < run.y_offsets.len() {
+                    run.y_offsets[i].to_f64() * run.font_size / 1000.0
+                } else {
+                    0.0
+                }
+                if std.f64.abs(want_ts - cur_ts) > 0.001 {
+                    if open_tj {
+                        s.push_str("] TJ\n")
+                        open_tj = false
+                    }
+                    push_num(mut s, want_ts)
+                    s.push_str(" Ts\n")
+                    cur_ts = want_ts
+                }
+                if !open_tj {
+                    s.push_str("[<")
+                    open_tj = true
+                } else {
+                    s.push_byte(60u8)
+                }
+                push_hex_u16(mut s, run.gids[i])
+                s.push_byte(62u8)
+                if i + 1 < run.gids.len() {
+                    let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+                    let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
+                    let total_adj = -(kern_1000 + space_1000)
+                    if std.f64.abs(total_adj) > 0.001 {
+                        s.push_byte(32u8)
+                        push_num(mut s, total_adj)
+                        s.push_byte(32u8)
+                    }
+                }
+            }
+            if open_tj {
+                s.push_str("] TJ\n")
+            }
+            if invisible { s.push_str("0 Tr\n") }
+            if std.f64.abs(cur_ts) > 0.001 {
+                s.push_str("0 Ts\n")
+            }
+        } else if has_kerns || ws_matches {
+            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
+            s.push_str("[<")
+            let done: u64 = 0u64
+            for i in 0..(run.gids.len() - 1u64) {
+                let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+                let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
+                let total_adj = -(kern_1000 + space_1000)
+                if std.f64.abs(total_adj) > 0.001 {
+                    push_hex_gids(mut s, run.gids[done..(i + 1u64)])
+                    done = i + 1u64
+                    s.push_str("> ")
+                    push_num(mut s, total_adj)
+                    s.push_str(" <")
+                }
+            }
+            push_hex_gids(mut s, run.gids[done..])
+            s.push_str(">] TJ\n")
+        } else {
+            s.push_byte(60u8) // '<'
+            push_hex_gids(mut s, run.gids.view_of())
+            s.push_str("> Tj\n")
+        }
+    } else if has_kerns {
+        let cps: Vec<u32> = []
+        for ch in run.text.chars() {
+            let cp: u32 = ch
+            cps.push(cp)
+        }
+        s.push_str("[(")
+        for i in 0..cps.len() {
+            push_winansi_char(mut s, cps[i])
+            if i + 1 < cps.len() && i < run.kerns.len() {
+                let adj = -run.kerns[i]
+                if std.f64.abs(adj) > 0.001 {
+                    s.push_str(") ")
+                    push_num(mut s, adj)
+                    s.push_str(" (")
+                }
+            }
+        }
+        s.push_str(")] TJ\n")
+    } else {
+        push_winansi_literal(mut s, run.text)
+        s.push_str(" Tj\n")
+    }
+}
+
 priv fn emit_text_run(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -2619,119 +2745,7 @@ priv fn emit_text_run(
         push_text_pos_tracked(mut st, mut s, run.x, page_h - run.y)
     }
 
-    let has_kerns = has_nonzero_kern(run.kerns.view_of())
-
-    if use_tt {
-        let use_ws = run.word_spacing != 0.0 && !run.text.is_empty() && run.font_size > 0.0
-        let is_space: Vec<bool> = []
-        if use_ws {
-            for cp in run.text.chars() {
-                is_space.push(cp == 32u32)
-            }
-        }
-        let ws_matches = use_ws && is_space.len() == run.gids.len()
-        let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
-        if has_y_off || !run.color_glyphs.is_empty() {
-            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
-            let cur_ts = 0.0
-            let open_tj = false
-            let invisible = false
-            for i in 0..run.gids.len() {
-                let painted = i < run.color_glyphs.len() && run.color_glyphs[i]
-                if painted != invisible {
-                    if open_tj {
-                        s.push_str("] TJ\n")
-                        open_tj = false
-                    }
-                    s.push_str(if painted { "3 Tr\n" } else { "0 Tr\n" })
-                    invisible = painted
-                }
-                let want_ts = if i < run.y_offsets.len() {
-                    run.y_offsets[i].to_f64() * run.font_size / 1000.0
-                } else {
-                    0.0
-                }
-                if std.f64.abs(want_ts - cur_ts) > 0.001 {
-                    if open_tj {
-                        s.push_str("] TJ\n")
-                        open_tj = false
-                    }
-                    push_num(mut s, want_ts)
-                    s.push_str(" Ts\n")
-                    cur_ts = want_ts
-                }
-                if !open_tj {
-                    s.push_str("[<")
-                    open_tj = true
-                } else {
-                    s.push_byte(60u8)
-                }
-                push_hex_u16(mut s, run.gids[i])
-                s.push_byte(62u8)
-                if i + 1 < run.gids.len() {
-                    let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
-                    let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
-                    let total_adj = -(kern_1000 + space_1000)
-                    if std.f64.abs(total_adj) > 0.001 {
-                        s.push_byte(32u8)
-                        push_num(mut s, total_adj)
-                        s.push_byte(32u8)
-                    }
-                }
-            }
-            if open_tj {
-                s.push_str("] TJ\n")
-            }
-            if invisible { s.push_str("0 Tr\n") }
-            if std.f64.abs(cur_ts) > 0.001 {
-                s.push_str("0 Ts\n")
-            }
-        } else if has_kerns || ws_matches {
-            let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
-            s.push_str("[<")
-            let done: u64 = 0u64
-            for i in 0..(run.gids.len() - 1u64) {
-                let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
-                let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
-                let total_adj = -(kern_1000 + space_1000)
-                if std.f64.abs(total_adj) > 0.001 {
-                    push_hex_gids(mut s, run.gids[done..(i + 1u64)])
-                    done = i + 1u64
-                    s.push_str("> ")
-                    push_num(mut s, total_adj)
-                    s.push_str(" <")
-                }
-            }
-            push_hex_gids(mut s, run.gids[done..])
-            s.push_str(">] TJ\n")
-        } else {
-            s.push_byte(60u8) // '<'
-            push_hex_gids(mut s, run.gids.view_of())
-            s.push_str("> Tj\n")
-        }
-    } else if has_kerns {
-        let cps: Vec<u32> = []
-        for ch in run.text.chars() {
-            let cp: u32 = ch
-            cps.push(cp)
-        }
-        s.push_str("[(")
-        for i in 0..cps.len() {
-            push_winansi_char(mut s, cps[i])
-            if i + 1 < cps.len() && i < run.kerns.len() {
-                let adj = -run.kerns[i]
-                if std.f64.abs(adj) > 0.001 {
-                    s.push_str(") ")
-                    push_num(mut s, adj)
-                    s.push_str(" (")
-                }
-            }
-        }
-        s.push_str(")] TJ\n")
-    } else {
-        push_winansi_literal(mut s, run.text)
-        s.push_str(" Tj\n")
-    }
+    push_run_glyphs(mut s, run, use_tt, false)
 
     if run.letter_spacing != 0.0 {
         s.push_str("0 Tc\n")
@@ -2742,11 +2756,7 @@ priv fn emit_text_run(
     if use_tt && run.pos_marks && !run.y_offsets.is_empty() {
         let base_pdf_y = page_h - run.y
         if isolated {
-            let loc_st = PdfStreamState.unknown()
-            loc_st.has_pos = true
-            loc_st.tx_m = f64_to_milli(run.x)
-            loc_st.ty_m = f64_to_milli(base_pdf_y)
-            emit_pos_marks_slice(mut loc_st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
+            push_run_marks(mut s, run, base_pdf_y)
         } else {
             emit_pos_marks_slice(mut st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
         }
@@ -3569,37 +3579,14 @@ priv fn emit_draw_commands_range(
                             is_font_truetype(fonts, run.font_id)
                         }
                         let use_tt = is_tt && !run.gids.is_empty()
-                        let has_kerns = has_nonzero_kern(run.kerns.view_of())
-                        if use_tt {
-                            if has_kerns {
-                                s.push_str("[<")
-                                for gi in 0..run.gids.len() {
-                                    push_hex_u16(mut s, run.gids[gi])
-                                    if gi + 1 < run.gids.len() {
-                                        let k1000 = if gi < run.kerns.len() { run.kerns[gi] } else { 0.0 }
-                                        if std.f64.abs(k1000) > 0.001 {
-                                            s.push_str("> ")
-                                            push_num(mut s, -k1000)
-                                            s.push_str(" <")
-                                        }
-                                    }
-                                }
-                                s.push_str(">] TJ\n")
-                            } else {
-                                s.push_byte(60u8)
-                                for gi in 0..run.gids.len() { push_hex_u16(mut s, run.gids[gi]) }
-                                s.push_str("> Tj\n")
-                            }
-                        } else {
-                            if run.word_spacing != 0.0 {
-                                push_num(mut s, run.word_spacing)
-                                s.push_str(" Tw\n")
-                            }
-                            push_winansi_literal(mut s, run.text)
-                            s.push_str(" Tj\n")
-                            if run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
+                        if !use_tt && run.word_spacing != 0.0 {
+                            push_num(mut s, run.word_spacing)
+                            s.push_str(" Tw\n")
                         }
+                        push_run_glyphs(mut s, run, use_tt, true)
+                        if !use_tt && run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
                         if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+                        if use_tt && run.pos_marks { push_run_marks(mut s, run, page_h - run.y) }
                         if marked { s.push_str("EMC\n") }
                     }
                     s.push_str("0 Tr\nET\n")
