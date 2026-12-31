@@ -8515,6 +8515,34 @@ pub fn compose_style_transforms(st: ComputedStyle, rect: Rect) -> Matrix2D {
     compose_transforms(ops.view_of(), rect, st.transform_origin)
 }
 
+priv fn push_arc_path_ops(mut ops: Vec<PathOp>, cx: f64, cy: f64, rx: f64, ry: f64, a0: f64, a1: f64) -> () {
+    let rmax = std.f64.max(rx, ry)
+    let segs: u64 = if rmax <= 4.0 { 4u64 } else { 8u64 }
+    let da = (a1 - a0) / segs.to_f64()
+    let q = da * 0.25
+    let k = (4.0 / 3.0) * (std.f64.sin(q) / std.f64.cos(q))
+    for i in 0..segs {
+        let t0 = a0 + da * i.to_f64()
+        let t1 = t0 + da
+        let c0 = std.f64.cos(t0)
+        let s0 = std.f64.sin(t0)
+        let c1 = std.f64.cos(t1)
+        let s1 = std.f64.sin(t1)
+        let x0 = cx + rx * c0
+        let y0 = cy + ry * s0
+        let x3 = cx + rx * c1
+        let y3 = cy + ry * s1
+        ops.push(PathOp.CurveTo {
+            x1: x0 - k * rx * s0
+            y1: y0 + k * ry * c0
+            x2: x3 + k * rx * s1
+            y2: y3 - k * ry * c1
+            x: x3
+            y: y3
+        })
+    }
+}
+
 priv fn push_rounded_rect_path_ops(mut ops: Vec<PathOp>, rect: Rect, radii: CornerRadii) -> () {
     let x = rect.x
     let y = rect.y
@@ -8536,39 +8564,22 @@ priv fn push_rounded_rect_path_ops(mut ops: Vec<PathOp>, rect: Rect, radii: Corn
     let tr_y = if radii.tr_y < 0.0f32 { tr_x } else { radii.tr_y.to_f64() }
     let br_y = if radii.br_y < 0.0f32 { br_x } else { radii.br_y.to_f64() }
     let bl_y = if radii.bl_y < 0.0f32 { bl_x } else { radii.bl_y.to_f64() }
-    let k = 0.5522847498
     ops.push(PathOp.MoveTo { x: x + tl_x, y })
     ops.push(PathOp.LineTo { x: x + w - tr_x, y })
     if tr_x > 0.0 || tr_y > 0.0 {
-        ops.push(PathOp.CurveTo {
-            x1: x + w - tr_x * (1.0 - k), y1: y
-            x2: x + w, y2: y + tr_y * (1.0 - k)
-            x: x + w, y: y + tr_y
-        })
+        push_arc_path_ops(mut ops, x + w - tr_x, y + tr_y, tr_x, tr_y, -std.f64.PI * 0.5, 0.0)
     }
     ops.push(PathOp.LineTo { x: x + w, y: y + h - br_y })
     if br_x > 0.0 || br_y > 0.0 {
-        ops.push(PathOp.CurveTo {
-            x1: x + w, y1: y + h - br_y * (1.0 - k)
-            x2: x + w - br_x * (1.0 - k), y2: y + h
-            x: x + w - br_x, y: y + h
-        })
+        push_arc_path_ops(mut ops, x + w - br_x, y + h - br_y, br_x, br_y, 0.0, std.f64.PI * 0.5)
     }
     ops.push(PathOp.LineTo { x: x + bl_x, y: y + h })
     if bl_x > 0.0 || bl_y > 0.0 {
-        ops.push(PathOp.CurveTo {
-            x1: x + bl_x * (1.0 - k), y1: y + h
-            x2: x, y2: y + h - bl_y * (1.0 - k)
-            x: x, y: y + h - bl_y
-        })
+        push_arc_path_ops(mut ops, x + bl_x, y + h - bl_y, bl_x, bl_y, std.f64.PI * 0.5, std.f64.PI)
     }
     ops.push(PathOp.LineTo { x, y: y + tl_y })
     if tl_x > 0.0 || tl_y > 0.0 {
-        ops.push(PathOp.CurveTo {
-            x1: x, y1: y + tl_y * (1.0 - k)
-            x2: x + tl_x * (1.0 - k), y2: y
-            x: x + tl_x, y
-        })
+        push_arc_path_ops(mut ops, x + tl_x, y + tl_y, tl_x, tl_y, std.f64.PI, std.f64.PI * 1.5)
     }
     ops.push(PathOp.Close)
 }
@@ -8647,15 +8658,20 @@ priv fn paint_box_shadows(
             let srad = spread_radii(radii, sh.spread)
             cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: sh.color })
         } else {
-            // Exact 10-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5):
-            // shells span from +2.0*sigma (outer) down to -1.6*sigma (inner) so alpha = 0.5 * base_alpha at spread edge.
+            // 18-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5)
             let sigma = sh.blur * 0.5
             let base_rad = spread_radii(radii, sh.spread)
-            let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
-            let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
+            let z_vals: [f64; 18] = [
+                2.26, 1.96, 1.69, 1.44, 1.20, 0.97, 0.75, 0.53, 0.31,
+                0.09, -0.13, -0.35, -0.58, -0.82, -1.08, -1.37, -1.71, -2.14
+            ]
+            let cdf_vals: [f64; 18] = [
+                0.0158, 0.0322, 0.0571, 0.0918, 0.1379, 0.1949, 0.2611, 0.3372, 0.4207,
+                0.5080, 0.5948, 0.6772, 0.7549, 0.8238, 0.8830, 0.9306, 0.9656, 1.0000
+            ]
             let base_alpha = sh.color.alpha_f64()
             let acc_alpha = 0.0
-            for step in 0..10u64 {
+            for step in 0..18u64 {
                 let target_a = base_alpha * cdf_vals[step]
                 let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
                     (target_a - acc_alpha) / (1.0 - acc_alpha)
@@ -8678,8 +8694,12 @@ priv fn paint_box_shadows(
                             w: sw
                             h: sh_h
                         }
-                        let srad = expand_radii(base_rad, blur_d)
-                        cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: layer_col })
+                        let srad = if base_rad.is_zero() {
+                            CornerRadii.uniform(std.f64.max(0.0, blur_d + sigma * 0.85))
+                        } else {
+                            expand_radii(base_rad, blur_d)
+                        }
+                        cmds.push(DrawCommand.FillRect { rect: sr, radii: clamp_radii_to_rect(srad, sr), color: layer_col })
                     }
                 }
             }
@@ -8749,11 +8769,17 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
         } else {
             let sigma = sh.blur * 0.5
             let base_rad = spread_radii(radii, -sh.spread)
-            let z_vals: [f64; 10] = [2.00, 1.50, 1.10, 0.75, 0.40, 0.05, -0.30, -0.65, -1.05, -1.60]
-            let cdf_vals: [f64; 10] = [0.0228, 0.0668, 0.1357, 0.2266, 0.3446, 0.4801, 0.6179, 0.7422, 0.8531, 0.9452]
+            let z_vals: [f64; 18] = [
+                2.26, 1.96, 1.69, 1.44, 1.20, 0.97, 0.75, 0.53, 0.31,
+                0.09, -0.13, -0.35, -0.58, -0.82, -1.08, -1.37, -1.71, -2.14
+            ]
+            let cdf_vals: [f64; 18] = [
+                0.0158, 0.0322, 0.0571, 0.0918, 0.1379, 0.1949, 0.2611, 0.3372, 0.4207,
+                0.5080, 0.5948, 0.6772, 0.7549, 0.8238, 0.8830, 0.9306, 0.9656, 1.0000
+            ]
             let base_alpha = sh.color.alpha_f64()
             let acc_alpha = 0.0
-            for step in 0..10u64 {
+            for step in 0..18u64 {
                 let target_a = base_alpha * cdf_vals[step]
                 let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
                     (target_a - acc_alpha) / (1.0 - acc_alpha)
@@ -8782,14 +8808,11 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
 }
 
 priv fn push_ellipse_path_ops(mut ops: Vec<PathOp>, cx: f64, cy: f64, rx: f64, ry: f64) -> () {
-    let k = 0.5522847498
-    let kx = rx * k
-    let ky = ry * k
     ops.push(PathOp.MoveTo { x: cx + rx, y: cy })
-    ops.push(PathOp.CurveTo { x1: cx + rx, y1: cy + ky, x2: cx + kx, y2: cy + ry, x: cx, y: cy + ry })
-    ops.push(PathOp.CurveTo { x1: cx - kx, y1: cy + ry, x2: cx - rx, y2: cy + ky, x: cx - rx, y: cy })
-    ops.push(PathOp.CurveTo { x1: cx - rx, y1: cy - ky, x2: cx - kx, y2: cy - ry, x: cx, y: cy - ry })
-    ops.push(PathOp.CurveTo { x1: cx + kx, y1: cy - ry, x2: cx + rx, y2: cy - ky, x: cx + rx, y: cy })
+    push_arc_path_ops(mut ops, cx, cy, rx, ry, 0.0, std.f64.PI * 0.5)
+    push_arc_path_ops(mut ops, cx, cy, rx, ry, std.f64.PI * 0.5, std.f64.PI)
+    push_arc_path_ops(mut ops, cx, cy, rx, ry, std.f64.PI, std.f64.PI * 1.5)
+    push_arc_path_ops(mut ops, cx, cy, rx, ry, std.f64.PI * 1.5, std.f64.PI * 2.0)
     ops.push(PathOp.Close)
 }
 
@@ -9509,19 +9532,29 @@ priv fn emit_border_miter_side(
             emit_filled_poly(mut cmds, inner_pts, side.color)
         }
     } else if !pts.is_empty() {
-        let ops: Vec<PathOp> = Vec.with_capacity<PathOp>(pts.len() + 1u64)
-        ops.push(PathOp.MoveTo { x: pts[0].0, y: pts[0].1 })
-        for i in 1..pts.len() {
-            ops.push(PathOp.LineTo { x: pts[i].0, y: pts[i].1 })
+        let skip_thin_dash_clip = side.color.a == 255u8
+            && side.width < 2.25
+            && (side.style == BorderStyle.Dashed || side.style == BorderStyle.Dotted)
+        if skip_thin_dash_clip {
+            cmds.push(DrawCommand.DrawLine {
+                x1: lx1, y1: ly1, x2: lx2, y2: ly2
+                color: side.color, width: side.width, style: side.style
+            })
+        } else {
+            let ops: Vec<PathOp> = Vec.with_capacity<PathOp>(pts.len() + 1u64)
+            ops.push(PathOp.MoveTo { x: pts[0].0, y: pts[0].1 })
+            for i in 1..pts.len() {
+                ops.push(PathOp.LineTo { x: pts[i].0, y: pts[i].1 })
+            }
+            ops.push(PathOp.Close)
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.ClipPath { ops: move ops, fill_rule: FillRule.NonZero })
+            cmds.push(DrawCommand.DrawLine {
+                x1: lx1, y1: ly1, x2: lx2, y2: ly2
+                color: side.color, width: side.width, style: side.style
+            })
+            cmds.push(DrawCommand.RestoreState)
         }
-        ops.push(PathOp.Close)
-        cmds.push(DrawCommand.SaveState)
-        cmds.push(DrawCommand.ClipPath { ops: move ops, fill_rule: FillRule.NonZero })
-        cmds.push(DrawCommand.DrawLine {
-            x1: lx1, y1: ly1, x2: lx2, y2: ly2
-            color: side.color, width: side.width, style: side.style
-        })
-        cmds.push(DrawCommand.RestoreState)
     } else {
         cmds.push(DrawCommand.DrawLine {
             x1: lx1, y1: ly1, x2: lx2, y2: ly2
@@ -9693,6 +9726,7 @@ priv fn paint_borders_sides(
     border_right_in: BorderSide,
     border_bottom_in: BorderSide,
     border_left_in: BorderSide,
+    prefer_filled_sharp: bool = false,
 ) -> () {
     let border_top = clamp_border_side(border_top_in)
     let border_right = clamp_border_side(border_right_in)
@@ -9756,7 +9790,34 @@ priv fn paint_borders_sides(
             return
         }
         let inset = bw * 0.5
-        if rect.w > bw && rect.h > bw {
+        if prefer_filled_sharp && radii.is_zero() && border_top.style == BorderStyle.Solid && rect.w > bw * 2.0 && rect.h > bw * 2.0 {
+            // Emit even-odd polygon ring (`m l l l h`) instead of `re f` so Poppler does not
+            // integer-snap the border thickness under scale/rotate CSS transforms.
+            let x0 = rect.x
+            let y0 = rect.y
+            let x1 = rect.x + rect.w
+            let y1 = rect.y + rect.h
+            let ix0 = x0 + bw
+            let iy0 = y0 + bw
+            let ix1 = x1 - bw
+            let iy1 = y1 - bw
+            let vp = VectorPath.empty()
+            vp.ops = [
+                PathOp.MoveTo { x: x0, y: y0 }
+                PathOp.LineTo { x: x1, y: y0 }
+                PathOp.LineTo { x: x1, y: y1 }
+                PathOp.LineTo { x: x0, y: y1 }
+                PathOp.Close
+                PathOp.MoveTo { x: ix0, y: iy0 }
+                PathOp.LineTo { x: ix1, y: iy0 }
+                PathOp.LineTo { x: ix1, y: iy1 }
+                PathOp.LineTo { x: ix0, y: iy1 }
+                PathOp.Close
+            ]
+            vp.fill_color = .Some(border_top.color)
+            vp.fill_rule = FillRule.EvenOdd
+            cmds.push(DrawCommand.DrawPath { path: move vp })
+        } else if rect.w > bw && rect.h > bw {
             cmds.push(DrawCommand.StrokeRect {
                 rect: Rect { x: rect.x + inset, y: rect.y + inset, w: rect.w - bw, h: rect.h - bw }
                 radii: shrink_radii(radii, inset)
@@ -10131,6 +10192,9 @@ priv enum PaintTask {
         clip_overflow: bool
         pushed_clip_path: bool
         pushed_transform: bool
+        tx_child_cmd_start: u64 = 0u64
+        tx_child_dx: f64 = 0.0
+        tx_child_dy: f64 = 0.0
         has_persp_3d: bool = false
         persp_cmd_start: u64 = 0u64
         persp_depth: f64 = 0.0
@@ -11497,6 +11561,134 @@ priv fn apply_color_filter_to_cmds(mut cmds: Vec<DrawCommand>, op: FilterOp) -> 
     }
 }
 
+priv fn translate_path_ops(move ops: Vec<PathOp>, dx: f64, dy: f64) -> Vec<PathOp> {
+    for i in 0..ops.len() {
+        match ops[i] {
+            PathOp.MoveTo { x, y } => { ops[i] = PathOp.MoveTo { x: x + dx, y: y + dy } }
+            PathOp.LineTo { x, y } => { ops[i] = PathOp.LineTo { x: x + dx, y: y + dy } }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                ops[i] = PathOp.CurveTo { x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, x: x + dx, y: y + dy }
+            }
+            PathOp.Close => {}
+        }
+    }
+    ops
+}
+
+priv fn translate_linear_grad(move g: LinearGradient, dx: f64, dy: f64) -> LinearGradient {
+    if g.has_coords {
+        g.x1 = g.x1 + dx
+        g.y1 = g.y1 + dy
+        g.x2 = g.x2 + dx
+        g.y2 = g.y2 + dy
+    }
+    g
+}
+
+priv fn translate_radial_grad(move g: RadialGradient, dx: f64, dy: f64) -> RadialGradient {
+    if g.grad_matrix is .Some(m) {
+        g.grad_matrix = .Some(Matrix2D { a: m.a, b: m.b, c: m.c, d: m.d, e: m.e + dx, f: m.f + dy })
+    }
+    g
+}
+
+priv fn translate_draw_commands(move cmds: Vec<DrawCommand>, dx: f64, dy: f64) -> Vec<DrawCommand> {
+    if std.f64.abs(dx) < 1.0e-9 && std.f64.abs(dy) < 1.0e-9 {
+        return cmds
+    }
+    let out: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len())
+    for c in move cmds {
+        match c {
+            DrawCommand.BeginSoftMask { is_alpha, mask_cmds } => {
+                out.push(DrawCommand.BeginSoftMask {
+                    is_alpha
+                    mask_cmds: translate_draw_commands(move mask_cmds, dx, dy)
+                })
+            }
+            DrawCommand.Transform { matrix } => {
+                // Conjugate T(dx,dy) * M * T(-dx,-dy) so inner translated commands evaluate identically.
+                let m = Matrix2D {
+                    a: matrix.a
+                    b: matrix.b
+                    c: matrix.c
+                    d: matrix.d
+                    e: matrix.e + dx - (matrix.a * dx + matrix.c * dy)
+                    f: matrix.f + dy - (matrix.b * dx + matrix.d * dy)
+                }
+                out.push(DrawCommand.Transform { matrix: m })
+            }
+            DrawCommand.ClipRect { rect, radii } => {
+                out.push(DrawCommand.ClipRect { rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii })
+            }
+            DrawCommand.ClipPath { ops, fill_rule } => {
+                out.push(DrawCommand.ClipPath { ops: translate_path_ops(move ops, dx, dy), fill_rule })
+            }
+            DrawCommand.ClipText { runs } => {
+                for ri in 0..runs.len() {
+                    runs[ri].x = runs[ri].x + dx
+                    runs[ri].y = runs[ri].y + dy
+                }
+                out.push(DrawCommand.ClipText { runs: move runs })
+            }
+            DrawCommand.FillRect { rect, radii, color } => {
+                out.push(DrawCommand.FillRect { rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, color })
+            }
+            DrawCommand.StrokeRect { rect, radii, color, width, style } => {
+                out.push(DrawCommand.StrokeRect { rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, color, width, style })
+            }
+            DrawCommand.FillLinearGradient { rect, radii, gradient } => {
+                out.push(DrawCommand.FillLinearGradient {
+                    rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }
+                    radii
+                    gradient: translate_linear_grad(move gradient, dx, dy)
+                })
+            }
+            DrawCommand.FillRadialGradient { rect, radii, gradient } => {
+                out.push(DrawCommand.FillRadialGradient {
+                    rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }
+                    radii
+                    gradient: translate_radial_grad(move gradient, dx, dy)
+                })
+            }
+            DrawCommand.FillConicGradient { rect, radii, gradient } => {
+                out.push(DrawCommand.FillConicGradient {
+                    rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }
+                    radii
+                    gradient: move gradient
+                })
+            }
+            DrawCommand.DrawLine { x1, y1, x2, y2, color, width, style } => {
+                out.push(DrawCommand.DrawLine { x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, color, width, style })
+            }
+            DrawCommand.DrawTextDecoration { x1, y1, x2, y2, color, width, style } => {
+                out.push(DrawCommand.DrawTextDecoration { x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, color, width, style })
+            }
+            DrawCommand.DrawPath { path } => {
+                path.ops = translate_path_ops(move path.ops, dx, dy)
+                let lg_opt = std.mem.take(mut path.fill_gradient)
+                if lg_opt is .Some(lg) {
+                    path.fill_gradient = .Some(translate_linear_grad(lg.clone(), dx, dy))
+                }
+                let rg_opt = std.mem.take(mut path.fill_radial_gradient)
+                if rg_opt is .Some(rg) {
+                    path.fill_radial_gradient = .Some(translate_radial_grad(rg.clone(), dx, dy))
+                }
+                out.push(DrawCommand.DrawPath { path: move path })
+            }
+            DrawCommand.DrawText { run } => {
+                run.x = run.x + dx
+                run.y = run.y + dy
+                out.push(DrawCommand.DrawText { run: move run })
+            }
+            DrawCommand.DrawImage { image_id, rect } => {
+                out.push(DrawCommand.DrawImage { image_id, rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h } })
+            }
+            other => out.push(move other)
+        }
+    }
+    out
+}
+
 pub fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, color: Color, sigma: f64) -> () {
     if sigma <= 0.25 || color.is_transparent() || rect.w <= 0.0 || rect.h <= 0.0 {
         out.push(DrawCommand.FillRect { rect, radii, color })
@@ -11534,8 +11726,9 @@ pub fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: Cor
             let sh = rect.h + d * 2.0
             if sw > 0.0 && sh > 0.0 {
                 let sr = Rect { x: rect.x - d, y: rect.y - d, w: sw, h: sh }
-                let srad = if radii.is_zero() && d > 0.0 {
-                    CornerRadii.uniform(d * 1.15)
+                let srad = if radii.is_zero() {
+                    let rc = d + sigma * 0.85
+                    if rc > 0.25 { CornerRadii.uniform(rc) } else { CornerRadii.zero() }
                 } else {
                     expand_radii(radii, d)
                 }
@@ -11594,7 +11787,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
                     let col = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
-                    if out.len() + 18u64 <= limit {
+                    if src.len() <= 16u64 && out.len() + 18u64 <= limit {
                         emit_gaussian_blur_rect(mut out, rect, radii, col, blur)
                     } else {
                         out.push(DrawCommand.FillRect { rect, radii, color: col })
@@ -11709,6 +11902,7 @@ priv fn persp_3d_project_pt(x: f64, y: f64, ox: f64, oy: f64, depth: f64, rx_deg
 
 priv fn apply_perspective_3d_to_cmds(
     mut cmds: Vec<DrawCommand>,
+    fonts: FontRegistry,
     start_idx: u64,
     depth: f64,
     rx_deg: f64,
@@ -11746,23 +11940,57 @@ priv fn apply_perspective_3d_to_cmds(
                 cmds.push(DrawCommand.DrawPath { path: move vp })
             }
             DrawCommand.DrawText { run } => {
-                // Local affine Jacobian of the 3D perspective projection at the text run's midpoint!
-                let tx = run.x + run.width * 0.5
+                // Per-glyph local affine Jacobian of the 3D perspective projection so glyphs on the
+                // near side expand and glyphs on the far side compress accurately under perspective().
                 let ty = run.y - run.font_size * 0.35
-                let (pcx, pcy) = persp_3d_project_pt(tx, ty, ox, oy, depth, rx_deg, ry_deg)
                 let eps = 1.0
-                let (pxx, pxy) = persp_3d_project_pt(tx + eps, ty, ox, oy, depth, rx_deg, ry_deg)
-                let (pyx, pyy) = persp_3d_project_pt(tx, ty + eps, ox, oy, depth, rx_deg, ry_deg)
-                let a = (pxx - pcx) / eps
-                let b = (pxy - pcy) / eps
-                let c_m = (pyx - pcx) / eps
-                let d = (pyy - pcy) / eps
-                let e = pcx - (a * tx + c_m * ty)
-                let f = pcy - (b * tx + d * ty)
-                cmds.push(DrawCommand.SaveState)
-                cmds.push(DrawCommand.Transform { matrix: Matrix2D { a, b, c: c_m, d, e, f } })
-                cmds.push(DrawCommand.DrawText { run: move run })
-                cmds.push(DrawCommand.RestoreState)
+                if run.gids.len() > 1u64 && run.gids.len() <= 64u64 && run.y_offsets.is_empty() && fonts.is_truetype(run.font_id) {
+                    let gx = run.x
+                    let fs = run.font_size
+                    for gi in 0..run.gids.len() {
+                        let gid = run.gids[gi]
+                        let adv_1000 = if fonts.subset_glyph_ink(run.font_id, gid) is .Some(ink) { ink.adv } else { 500.0 }
+                        let adv_pt = adv_1000 * fs / 1000.0
+                        let kern_pt = if gi < run.kerns.len() { run.kerns[gi] * fs / 1000.0 } else { 0.0 }
+                        let tx = gx + adv_pt * 0.5
+                        let (pcx, pcy) = persp_3d_project_pt(tx, ty, ox, oy, depth, rx_deg, ry_deg)
+                        let (pxx, pxy) = persp_3d_project_pt(tx + eps, ty, ox, oy, depth, rx_deg, ry_deg)
+                        let (pyx, pyy) = persp_3d_project_pt(tx, ty + eps, ox, oy, depth, rx_deg, ry_deg)
+                        let a = (pxx - pcx) / eps
+                        let b = (pxy - pcy) / eps
+                        let c_m = (pyx - pcx) / eps
+                        let d = (pyy - pcy) / eps
+                        let e = pcx - (a * tx + c_m * ty)
+                        let f = pcy - (b * tx + d * ty)
+                        let gr = run.clone()
+                        gr.x = gx
+                        gr.width = adv_pt
+                        gr.gids = [gid]
+                        gr.kerns = []
+                        gr.text = if gi == 0u64 { run.text.clone() } else { "" }
+                        gr.actual_text = gi == 0u64 && run.actual_text
+                        cmds.push(DrawCommand.SaveState)
+                        cmds.push(DrawCommand.Transform { matrix: Matrix2D { a, b, c: c_m, d, e, f } })
+                        cmds.push(DrawCommand.DrawText { run: move gr })
+                        cmds.push(DrawCommand.RestoreState)
+                        gx = gx + adv_pt + kern_pt + run.letter_spacing
+                    }
+                } else {
+                    let tx = run.x + run.width * 0.5
+                    let (pcx, pcy) = persp_3d_project_pt(tx, ty, ox, oy, depth, rx_deg, ry_deg)
+                    let (pxx, pxy) = persp_3d_project_pt(tx + eps, ty, ox, oy, depth, rx_deg, ry_deg)
+                    let (pyx, pyy) = persp_3d_project_pt(tx, ty + eps, ox, oy, depth, rx_deg, ry_deg)
+                    let a = (pxx - pcx) / eps
+                    let b = (pxy - pcy) / eps
+                    let c_m = (pyx - pcx) / eps
+                    let d = (pyy - pcy) / eps
+                    let e = pcx - (a * tx + c_m * ty)
+                    let f = pcy - (b * tx + d * ty)
+                    cmds.push(DrawCommand.SaveState)
+                    cmds.push(DrawCommand.Transform { matrix: Matrix2D { a, b, c: c_m, d, e, f } })
+                    cmds.push(DrawCommand.DrawText { run: move run })
+                    cmds.push(DrawCommand.RestoreState)
+                }
             }
             other => cmds.push(move other)
         }
@@ -12071,6 +12299,7 @@ priv fn run_paint_stack(
     let deferred_collapsed: Vec<(Rect, BorderSide, BorderSide, BorderSide, BorderSide)> = []
     let deferred_collapsed_rows: Vec<DeferredCollapsedRow> = []
     let line_baseline_stack: Vec<f64> = []
+    let line_snap_dy_stack: Vec<f64> = []
     let padded_inline_top_stack: Vec<f64> = []
     let bg_clip_text_depth: u32 = 0u32
     // Clip bounds (in the current local coordinates) in force inside each box being painted:
@@ -12166,6 +12395,8 @@ priv fn run_paint_stack(
                 let persp_oy = 0.0
                 let pushed_transform = false
                 let is_pure_translate = false
+                let tx_child_dx = 0.0
+                let tx_child_dy = 0.0
                 if raw_has_transform {
                     // Blink paints non-inline transformed layers at their local rounded CSS-px size
                     // rather than snapping top/bottom independently (which can drop 1px on fractional pt sizes).
@@ -12177,6 +12408,7 @@ priv fn run_paint_stack(
                     }
                     if extract_perspective_3d(style_pool.styles[sid]) is .Some((pd, prx, pry)) {
                         has_persp_3d = true
+                        tx_child_dx = paint_r.x - box_paint_raw.x
                         persp_cmd_start = cmds.len()
                         persp_depth = pd
                         persp_rx_deg = prx
@@ -12191,6 +12423,10 @@ priv fn run_paint_stack(
                         let mat = compose_style_transforms(style_pool.styles[sid], paint_r)
                         if mat.a == 1.0 && mat.b == 0.0 && mat.c == 0.0 && mat.d == 1.0 {
                             is_pure_translate = true
+                        } else {
+                            // Align child horizontal origin to snapped paint_r.x for non-translate
+                            // transforms (rotate/scale/skew layers start at local 0,0 in Blink).
+                            tx_child_dx = paint_r.x - box_paint_raw.x
                         }
                         // Follow the clip through a translation; give up culling under other transforms.
                         box_clip = if is_pure_translate && paint_clip_active(box_clip) {
@@ -12204,8 +12440,9 @@ priv fn run_paint_stack(
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
                 let clip_edges = edge_pool.edges[b.edges_id.to_u64()]
-                let pushed_clip_path = if paint_r.w > 0.0 && paint_r.h > 0.0 {
-                    emit_clip_path(mut cmds, style_pool.styles[sid].clip_path, paint_r, clip_edges, radii)
+                let pushed_clip_path = if box_paint_raw.w > 0.0 && box_paint_raw.h > 0.0 {
+                    let clip_radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, box_paint_raw)
+                    emit_clip_path(mut cmds, style_pool.styles[sid].clip_path, box_paint_raw, clip_edges, clip_radii)
                 } else {
                     false
                 }
@@ -12216,7 +12453,7 @@ priv fn run_paint_stack(
                 let pushed_padded_inline_top = false
                 if !pushed_transform && b.kind == BoxKind.Inline {
                     let b_pad_e = edge_pool.edges[b.edges_id.to_u64()]
-                    if b_pad_e.padding.top > 0.0 {
+                    if b_pad_e.padding.top > 0.0 || b_pad_e.padding.left > 0.0 || b_pad_e.padding.right > 0.0 {
                         let pad_top_lu = blink_layout_unit_trunc_pt(b_pad_e.padding.top)
                         let bdr_top_lu = blink_layout_unit_trunc_pt(b_pad_e.border.top)
                         padded_inline_top_stack.push(paint_r.y + bdr_top_lu + pad_top_lu)
@@ -12224,7 +12461,9 @@ priv fn run_paint_stack(
                     }
                 }
                 if b.kind == BoxKind.TextLine && b.line_baseline > LINE_NONE {
-                    line_baseline_stack.push(b.rect.y + b.line_baseline)
+                    let l_snap_dy = paint_r.y - b.rect.y
+                    line_baseline_stack.push(paint_r.y + b.line_baseline)
+                    line_snap_dy_stack.push(l_snap_dy)
                     pushed_line_baseline = true
                 }
 
@@ -12446,7 +12685,10 @@ priv fn run_paint_stack(
                             }
                         }
                     } else {
-                        paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
+                        paint_borders_sides(
+                            mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left,
+                            pushed_transform && !is_pure_translate,
+                        )
                     }
                     // F-PNT-2: border-image linear-gradient with CSS 9-slice support.
                     if st.border_image_gradient is .Some(big) {
@@ -12468,6 +12710,7 @@ priv fn run_paint_stack(
                     cmds.push(DrawCommand.ClipRect { rect: clip_rect, radii: clip_radii })
                     box_clip = paint_clip_intersect(box_clip, clip_rect)
                 }
+                let tx_child_cmd_start = cmds.len()
 
                 if visible {
                     if has_extra && (runs_only || !is_split) {
@@ -12477,15 +12720,25 @@ priv fn run_paint_stack(
                         if extras[eidx].image_id is .Some(img_id) {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let img_r = if pushed_transform { cr } else { snap_rect_px(cr) }
-                            // PNT-08: Clip replaced <img> strictly to its content box (border + padding inset)
+                            // PNT-08: Clip replaced <img> to its content box only when rounded or overflowing
+                            // (a redundant sharp ClipRect identical to img_r triggers Poppler subpixel clip truncation).
                             let cbox_r = inset_background_rect(inset_background_rect(paint_r, img_edges.border), img_edges.padding)
                             let cbox_rad = inset_radii(inset_radii(radii, img_edges.border), img_edges.padding)
-                            cmds.push(DrawCommand.SaveState)
-                            cmds.push(DrawCommand.ClipRect { rect: cbox_r, radii: cbox_rad })
+                            let need_img_clip = !cbox_rad.is_zero()
+                                || img_r.x < cbox_r.x - 1.0e-4
+                                || img_r.y < cbox_r.y - 1.0e-4
+                                || img_r.x + img_r.w > cbox_r.x + cbox_r.w + 1.0e-4
+                                || img_r.y + img_r.h > cbox_r.y + cbox_r.h + 1.0e-4
+                            if need_img_clip {
+                                cmds.push(DrawCommand.SaveState)
+                                cmds.push(DrawCommand.ClipRect { rect: cbox_r, radii: cbox_rad })
+                            }
                             if b.tag_id != 0u32 { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
                             cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: img_r })
                             if b.tag_id != 0u32 { cmds.push(DrawCommand.EndFigure) }
-                            cmds.push(DrawCommand.RestoreState)
+                            if need_img_clip {
+                                cmds.push(DrawCommand.RestoreState)
+                            }
                         }
 
                         if !extras[eidx].svg_commands.is_empty() {
@@ -12499,7 +12752,6 @@ priv fn run_paint_stack(
                                 cmds.push(DrawCommand.ClipRect { rect: cbox_r, radii: cbox_rad })
                             }
                             if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
-                            cmds.push(DrawCommand.SaveState)
                             let sx = if pushed_transform && !is_pure_translate {
                                 cr.x
                             } else {
@@ -12510,9 +12762,8 @@ priv fn run_paint_stack(
                             } else {
                                 blink_snap_px_pt(cr.y)
                             }
-                            cmds.push(DrawCommand.Transform {
-                                matrix: Matrix2D.translate(sx, sy)
-                            })
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.Transform { matrix: Matrix2D.translate(sx, sy) })
                             for sc in move svg_cmds {
                                 if text_only && b.tag_id != 0u32 && sc is DrawCommand.DrawText { .. } {
                                     cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id })
@@ -12564,6 +12815,8 @@ priv fn run_paint_stack(
                                     run.y = padded_inline_top_stack[padded_inline_top_stack.len() - 1u64] + asc_pt
                                 } else if run.snap_y {
                                     run.y = blink_snap_px_pt(run.y)
+                                } else if !line_snap_dy_stack.is_empty() {
+                                    run.y = run.y + line_snap_dy_stack[line_snap_dy_stack.len() - 1u64]
                                 } else if b.kind == BoxKind.TextLine {
                                     run.y = run.y + (paint_r.y - b.rect.y)
                                 }
@@ -12627,7 +12880,9 @@ priv fn run_paint_stack(
                                 let rw = run.width
                                 let rfs = run.font_size
                                 let rfid = run.font_id
-                                cmds.push(DrawCommand.DrawText { run: move run })
+                                // CSS Text Decoration 3 / Blink Appendix E: paint underline & overline
+                                // behind glyphs, and line-through above glyphs.
+                                let over_cmds: Vec<DrawCommand> = []
                                 for i in 0..decorations.len() {
                                     let dec_sid = decorations[decorations.len() - 1 - i]
                                     let dec = style_pool.styles[dec_sid.to_u64()]
@@ -12644,7 +12899,7 @@ priv fn run_paint_stack(
                                         && dec.vertical_align_offset.is_auto()
                                     {
                                         let lb = line_baseline_stack[line_baseline_stack.len() - 1u64]
-                                        if !pushed_transform && fonts.is_truetype(dec_fid) {
+                                        if !pushed_transform && fonts.is_truetype(dec_fid) && dec.text_decoration_style != TextDecorationStyle.Wavy {
                                             blink_snap_px_pt(lb)
                                         } else {
                                             lb
@@ -12652,12 +12907,31 @@ priv fn run_paint_stack(
                                     } else {
                                         ry
                                     }
-                                    let dec_cmds = build_text_decoration_commands_geom(
-                                        rx, dec_y, rw, dec_fs, dec.color, dec, fonts.metrics(dec_fid),
-                                    )
-                                    for dc in move dec_cmds {
-                                        cmds.push(move dc)
+                                    if dec.text_underline || dec.text_overline {
+                                        let under_st = dec
+                                        under_st.text_line_through = false
+                                        let u_cmds = build_text_decoration_commands_geom(
+                                            rx, dec_y, rw, dec_fs, dec.color, under_st, fonts.metrics(dec_fid),
+                                        )
+                                        for dc in move u_cmds {
+                                            cmds.push(move dc)
+                                        }
                                     }
+                                    if dec.text_line_through {
+                                        let lt_st = dec
+                                        lt_st.text_underline = false
+                                        lt_st.text_overline = false
+                                        let l_cmds = build_text_decoration_commands_geom(
+                                            rx, dec_y, rw, dec_fs, dec.color, lt_st, fonts.metrics(dec_fid),
+                                        )
+                                        for dc in move l_cmds {
+                                            over_cmds.push(move dc)
+                                        }
+                                    }
+                                }
+                                cmds.push(DrawCommand.DrawText { run: move run })
+                                for dc in move over_cmds {
+                                    cmds.push(move dc)
                                 }
                             } else {
                                 cmds.push(DrawCommand.DrawText { run: move run })
@@ -12763,6 +13037,9 @@ priv fn run_paint_stack(
                     clip_overflow
                     pushed_clip_path
                     pushed_transform
+                    tx_child_cmd_start
+                    tx_child_dx
+                    tx_child_dy
                     has_persp_3d
                     persp_cmd_start
                     persp_depth
@@ -12831,6 +13108,9 @@ priv fn run_paint_stack(
                 clip_overflow,
                 pushed_clip_path,
                 pushed_transform,
+                tx_child_cmd_start,
+                tx_child_dx,
+                tx_child_dy,
                 has_persp_3d,
                 persp_cmd_start,
                 persp_depth,
@@ -12862,6 +13142,7 @@ priv fn run_paint_stack(
                 }
                 if pushed_line_baseline {
                     let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
+                    let _ = try { line_snap_dy_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
                 }
                 if pushed_bg_clip_text && bg_clip_text_depth > 0u32 {
                     bg_clip_text_depth -= 1u32
@@ -12914,6 +13195,22 @@ priv fn run_paint_stack(
                         style: outline.style
                     })
                 }
+                if (std.f64.abs(tx_child_dx) > 1.0e-6 || std.f64.abs(tx_child_dy) > 1.0e-6) && tx_child_cmd_start < cmds.len() {
+                    let sub_rev: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len() - tx_child_cmd_start)
+                    while cmds.len() > tx_child_cmd_start {
+                        let pop_opt: Option<DrawCommand> = try { .Some(cmds.pop()?) } catch { std.NotFound { .. } => .None }
+                        if pop_opt is .Some(c) { sub_rev.push(move c) }
+                    }
+                    let sub_orig: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(sub_rev.len())
+                    while !sub_rev.is_empty() {
+                        let pop_opt: Option<DrawCommand> = try { .Some(sub_rev.pop()?) } catch { std.NotFound { .. } => .None }
+                        if pop_opt is .Some(c) { sub_orig.push(move c) }
+                    }
+                    let sub_tx = translate_draw_commands(move sub_orig, tx_child_dx, tx_child_dy)
+                    for sc in move sub_tx {
+                        cmds.push(move sc)
+                    }
+                }
                 if has_filter {
                     apply_css_filters(mut cmds, filter_cmd_start, style_pool.styles[filter_sid.to_u64()].filters.view_of(), img_color_filtered)
                 }
@@ -12924,7 +13221,7 @@ priv fn run_paint_stack(
                     cmds.push(DrawCommand.RestoreState)
                 }
                 if has_persp_3d {
-                    apply_perspective_3d_to_cmds(mut cmds, persp_cmd_start, persp_depth, persp_rx_deg, persp_ry_deg, persp_ox, persp_oy)
+                    apply_perspective_3d_to_cmds(mut cmds, fonts, persp_cmd_start, persp_depth, persp_rx_deg, persp_ry_deg, persp_ox, persp_oy)
                 }
                 if pushed_blend {
                     cmds.push(DrawCommand.EndBlendGroup)

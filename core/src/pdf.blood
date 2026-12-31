@@ -1554,6 +1554,44 @@ priv fn push_point(mut s: std.bytes.Bytes, x: f64, y: f64) -> () {
     push_num(mut s, y)
 }
 
+priv fn push_elliptical_arc_cubics(
+    mut s: std.bytes.Bytes,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    a0: f64,
+    a1: f64,
+) -> () {
+    let rmax = std.f64.max(rx, ry)
+    let segs: u64 = if rmax <= 3.5 { 1u64 } else if rmax <= 8.0 { 2u64 } else { 4u64 }
+    let da = (a1 - a0) / segs.to_f64()
+    let q = da * 0.25
+    let k = (4.0 / 3.0) * (std.f64.sin(q) / std.f64.cos(q))
+    for i in 0..segs {
+        let t0 = a0 + da * i.to_f64()
+        let t1 = t0 + da
+        let c0 = std.f64.cos(t0)
+        let s0 = std.f64.sin(t0)
+        let c1 = std.f64.cos(t1)
+        let s1 = std.f64.sin(t1)
+        let x0 = cx + rx * c0
+        let y0 = cy + ry * s0
+        let x3 = cx + rx * c1
+        let y3 = cy + ry * s1
+        let x1 = x0 - k * rx * s0
+        let y1 = y0 + k * ry * c0
+        let x2 = x3 + k * rx * s1
+        let y2 = y3 - k * ry * c1
+        push_point(mut s, x1, y1)
+        s.push_byte(32u8)
+        push_point(mut s, x2, y2)
+        s.push_byte(32u8)
+        push_point(mut s, x3, y3)
+        s.push_str(" c\n")
+    }
+}
+
 priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: CornerRadii, page_h: f64) -> () {
     let x = rect.x
     let y_bot = page_h - rect.y - rect.h
@@ -1613,56 +1651,28 @@ priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: Corner
     s.push_str(" l\n")
     // Top-right corner
     if rtr_x > 0.0 && rtr_y > 0.0 {
-        let kx = rtr_x * KAPPA
-        let ky = rtr_y * KAPPA
-        push_point(mut s, x1 - rtr_x + kx, y1)
-        s.push_byte(32u8)
-        push_point(mut s, x1, y1 - rtr_y + ky)
-        s.push_byte(32u8)
-        push_point(mut s, x1, y1 - rtr_y)
-        s.push_str(" c\n")
+        push_elliptical_arc_cubics(mut s, x1 - rtr_x, y1 - rtr_y, rtr_x, rtr_y, std.f64.PI * 0.5, 0.0)
     }
     // Right edge: down to (x1, y0 + rbr_y)
     push_point(mut s, x1, y0 + rbr_y)
     s.push_str(" l\n")
     // Bottom-right corner
     if rbr_x > 0.0 && rbr_y > 0.0 {
-        let kx = rbr_x * KAPPA
-        let ky = rbr_y * KAPPA
-        push_point(mut s, x1, y0 + rbr_y - ky)
-        s.push_byte(32u8)
-        push_point(mut s, x1 - rbr_x + kx, y0)
-        s.push_byte(32u8)
-        push_point(mut s, x1 - rbr_x, y0)
-        s.push_str(" c\n")
+        push_elliptical_arc_cubics(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, rbr_y, 0.0, -std.f64.PI * 0.5)
     }
     // Bottom edge: left to (x0 + rbl_x, y0)
     push_point(mut s, x0 + rbl_x, y0)
     s.push_str(" l\n")
     // Bottom-left corner
     if rbl_x > 0.0 && rbl_y > 0.0 {
-        let kx = rbl_x * KAPPA
-        let ky = rbl_y * KAPPA
-        push_point(mut s, x0 + rbl_x - kx, y0)
-        s.push_byte(32u8)
-        push_point(mut s, x0, y0 + rbl_y - ky)
-        s.push_byte(32u8)
-        push_point(mut s, x0, y0 + rbl_y)
-        s.push_str(" c\n")
+        push_elliptical_arc_cubics(mut s, x0 + rbl_x, y0 + rbl_y, rbl_x, rbl_y, -std.f64.PI * 0.5, -std.f64.PI)
     }
     // Left edge: up to (x0, y1 - rtl_y). At a square corner `h` draws it, since a closing
     // segment without length would leave the corner of a stroke unjoined.
     if rtl_x > 0.0 && rtl_y > 0.0 {
         push_point(mut s, x0, y1 - rtl_y)
         s.push_str(" l\n")
-        let kx = rtl_x * KAPPA
-        let ky = rtl_y * KAPPA
-        push_point(mut s, x0, y1 - rtl_y + ky)
-        s.push_byte(32u8)
-        push_point(mut s, x0 + rtl_x - kx, y1)
-        s.push_byte(32u8)
-        push_point(mut s, x0 + rtl_x, y1)
-        s.push_str(" c\n")
+        push_elliptical_arc_cubics(mut s, x0 + rtl_x, y1 - rtl_y, rtl_x, rtl_y, std.f64.PI, std.f64.PI * 0.5)
     }
     s.push_str("h\n")
 }
@@ -1710,6 +1720,44 @@ priv fn push_bevel_stroke_rect(
         return
     }
     let hw = width * 0.5
+    if radii.is_zero() {
+        // Sharp rectangular bevels: emit Blink/SkPDF exact 4-piece bevel (axis-aligned `re f`
+        // for top & bottom so Poppler pixel-snaps them identically to Chrome, plus 4-vertex
+        // miter trapezoids for right & left so 45° corners have zero seam).
+        let ox0 = rect.x - hw
+        let ox1 = rect.x + rect.w + hw
+        let oy1 = page_h - (rect.y - hw)
+        let oy0 = page_h - (rect.y + rect.h + hw)
+        let ix0 = std.f64.min(ox0 + width, (ox0 + ox1) * 0.5)
+        let ix1 = std.f64.max(ox1 - width, (ox0 + ox1) * 0.5)
+        let iy1 = std.f64.max(oy1 - width, (oy0 + oy1) * 0.5)
+        let iy0 = std.f64.min(oy0 + width, (oy0 + oy1) * 0.5)
+        // Top (`re f`, tl_color)
+        push_rgb_triplet(mut s, tl_color)
+        s.push_str(" rg\n")
+        push_point(mut s, ox0, iy1); s.push_byte(32u8)
+        push_num(mut s, ox1 - ox0); s.push_byte(32u8)
+        push_num(mut s, oy1 - iy1); s.push_str(" re f\n")
+        // Bottom (`re f`, br_color)
+        push_rgb_triplet(mut s, br_color)
+        s.push_str(" rg\n")
+        push_point(mut s, ox0, oy0); s.push_byte(32u8)
+        push_num(mut s, ox1 - ox0); s.push_byte(32u8)
+        push_num(mut s, iy0 - oy0); s.push_str(" re f\n")
+        // Right trapezoid (br_color, 45° top-right miter paints over top)
+        push_point(mut s, ix1, iy1); s.push_str(" m ")
+        push_point(mut s, ix1, oy0); s.push_str(" l ")
+        push_point(mut s, ox1, oy0); s.push_str(" l ")
+        push_point(mut s, ox1, oy1); s.push_str(" l h f\n")
+        // Left trapezoid (tl_color, 45° bottom-left miter paints over bottom)
+        push_rgb_triplet(mut s, tl_color)
+        s.push_str(" rg\n")
+        push_point(mut s, ox0, oy1); s.push_str(" m ")
+        push_point(mut s, ox0, oy0); s.push_str(" l ")
+        push_point(mut s, ix0, iy0); s.push_str(" l ")
+        push_point(mut s, ix0, oy1); s.push_str(" l h f\n")
+        return
+    }
     let pad = 2.0
     let x0 = rect.x - hw - pad
     let x1 = rect.x + rect.w + hw + pad
@@ -2460,16 +2508,60 @@ priv fn emit_text_decoration(
     s.push_str(" RG\n")
 
     match style {
-        TextDecorationStyle.Solid | TextDecorationStyle.Dashed | TextDecorationStyle.Dotted => {
+        TextDecorationStyle.Solid => {
             push_num(mut s, width)
             s.push_str(" w\n")
-            let bs = match style {
-                TextDecorationStyle.Dashed => BorderStyle.Dashed
-                TextDecorationStyle.Dotted => BorderStyle.Dotted
-                _ => BorderStyle.Solid
-            }
-            push_border_dash(mut s, bs, width)
+            push_border_dash(mut s, BorderStyle.Solid, width)
             push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
+        }
+        TextDecorationStyle.Dashed => {
+            if width < 2.25 && std.f64.abs(y1 - y2) < 0.001 {
+                let w_eff = std.f64.max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+                let len = end_x - start_x
+                let dash = w_eff * 3.0
+                let gap = w_eff * 2.0
+                if len > w_eff * 6.0 {
+                    let n = std.f64.floor((len + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
+                    if n >= 2.0 { gap = std.f64.max(w_eff, (len - n * dash) / (n - 1.0)) }
+                }
+                push_rgb_triplet(mut s, color)
+                s.push_str(" rg\n")
+                push_filled_dashed_h(mut s, start_x, end_x, py - w_eff * 0.5, w_eff, dash, gap)
+            } else {
+                push_num(mut s, width)
+                s.push_str(" w\n")
+                push_border_dash(mut s, BorderStyle.Dashed, width)
+                push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
+            }
+        }
+        TextDecorationStyle.Dotted => {
+            if width < 2.25 && std.f64.abs(y1 - y2) < 0.001 {
+                let w_eff = std.f64.max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+                push_rgb_triplet(mut s, color)
+                s.push_str(" rg\n")
+                let step = std.f64.max(0.1, w_eff * 2.0)
+                let pos = start_x
+                let y_bot = py - w_eff * 0.5
+                let count: u32 = 0u32
+                while pos + w_eff * 0.5 <= end_x && count < 4096u32 {
+                    let seg_w = std.f64.min(w_eff, end_x - pos)
+                    push_num(mut s, pos)
+                    s.push_byte(32u8)
+                    push_num(mut s, y_bot)
+                    s.push_byte(32u8)
+                    push_num(mut s, seg_w)
+                    s.push_byte(32u8)
+                    push_num(mut s, w_eff)
+                    s.push_str(" re f\n")
+                    pos = pos + step
+                    count += 1u32
+                }
+            } else {
+                push_num(mut s, width)
+                s.push_str(" w\n")
+                push_border_dash(mut s, BorderStyle.Dotted, width)
+                push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
+            }
         }
         TextDecorationStyle.Double => {
             let stripe = std.f64.max(width, 0.5)
@@ -2480,12 +2572,14 @@ priv fn emit_text_decoration(
             push_stroke_seg(mut s, x1, page_h - y1 - half_sep, x2, page_h - y2 - half_sep)
         }
         TextDecorationStyle.Wavy => {
-            let amp = std.f64.max(width * 1.65, 1.4)
+            // Blink StyledStrokeData rounds wavy decoration stroke width to integer CSS pixels.
+            let w_eff = std.f64.max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+            let amp = std.f64.max(width * 1.56, 1.35)
             let ctrl_amp = amp * 1.3333
-            let half_wl = std.f64.max(width * 3.67, 3.6)
-            // Clip strictly to [start_x, end_x] and anchor phase to global x so adjacent
+            let half_wl = std.f64.max(width * 3.666667, 3.6)
+            // Clip strictly to [start_x, end_x] and anchor phase continuously so adjacent
             // spans under a propagated wavy decoration share one continuous wave phase!
-            let clip_h = (ctrl_amp + width) * 2.5
+            let clip_h = (ctrl_amp + w_eff) * 2.5
             push_num(mut s, start_x)
             s.push_byte(32u8)
             push_num(mut s, py - clip_h * 0.5)
@@ -2494,10 +2588,11 @@ priv fn emit_text_decoration(
             s.push_byte(32u8)
             push_num(mut s, clip_h)
             s.push_str(" re W n\n")
-            push_num(mut s, width)
+            push_num(mut s, w_eff)
             s.push_str(" w\n1 J 1 j [] 0 d\n")
-            let k0 = std.f64.floor(start_x / half_wl).to_i64()
-            let cx = k0.to_f64() * half_wl
+            let phase_off = 0.05
+            let k0 = std.f64.floor((start_x - phase_off) / half_wl).to_i64()
+            let cx = k0.to_f64() * half_wl + phase_off
             let up = (k0 & 1i64) == 0i64
             push_point(mut s, cx, py)
             s.push_str(" m\n")
@@ -3600,6 +3695,72 @@ priv fn emit_vector_path(
     let do_solid_stroke = !has_stroke_grad && has_solid_stroke
 
     if do_fill || do_solid_stroke {
+        // Thin axis-aligned butt-capped dashed 2-point line: emit a single multi-subpath filled
+        // dash polygon (`m l l l h ... f`) matching SkPDF/Chrome (avoids Poppler's 1px stroke-snap
+        // collapsing a 0.75pt dashed SVG <line> to a single device pixel row).
+        let emitted_filled_dash_line = false
+        if !do_fill && do_solid_stroke && !path.dash_array.is_empty() && path.line_cap == LineCap.Butt
+            && path.stroke_width > 0.0 && path.stroke_width <= 1.5 && path.ops.len() == 2u64
+        {
+            if path.stroke_color is .Some(sc) {
+                if path.ops[0] is PathOp.MoveTo { x: x0, y: y0 } {
+                    if path.ops[1] is PathOp.LineTo { x: x1, y: y1 } {
+                        let is_h = std.f64.abs(y1 - y0) < 1.0e-4 && std.f64.abs(x1 - x0) > 1.0e-4
+                        let is_v = std.f64.abs(x1 - x0) < 1.0e-4 && std.f64.abs(y1 - y0) > 1.0e-4
+                        if is_h || is_v {
+                            let pat_len = 0.0
+                            for di in 0..path.dash_array.len() { pat_len += std.f64.max(0.0, path.dash_array[di]) }
+                            if pat_len > 1.0e-4 {
+                                let total_len = if is_h { std.f64.abs(x1 - x0) } else { std.f64.abs(y1 - y0) }
+                                let dir = if is_h { if x1 >= x0 { 1.0 } else { -1.0 } } else { if y1 >= y0 { 1.0 } else { -1.0 } }
+                                let off = path.dash_offset % pat_len
+                                if off < 0.0 { off += pat_len }
+                                let n_pat = path.dash_array.len()
+                                let n_cycle = if (n_pat & 1u64) == 1u64 { n_pat * 2u64 } else { n_pat }
+                                let sw = path.stroke_width
+                                let stroke_alpha = sc.alpha_f64() * path.stroke_opacity
+                                s.push_str("q\n")
+                                if stroke_alpha < 0.999 {
+                                    push_gs_op(mut s, get_or_add_gs(mut w, mut tr, stroke_alpha, stroke_alpha))
+                                }
+                                push_rgb_triplet(mut s, sc)
+                                s.push_str(" rg\n")
+                                let pos = -off
+                                let idx: u64 = 0u64
+                                let emitted_any = false
+                                while pos < total_len {
+                                    let seg = std.f64.max(0.0, path.dash_array[idx % n_pat])
+                                    let is_on = (idx & 1u64) == 0u64
+                                    let s0 = std.f64.max(0.0, pos)
+                                    let s1 = std.f64.min(total_len, pos + seg)
+                                    if is_on && s1 > s0 + 1.0e-4 {
+                                        let rx0 = if is_h { std.f64.min(x0 + dir * s0, x0 + dir * s1) } else { x0 - sw * 0.5 }
+                                        let rx1 = if is_h { std.f64.max(x0 + dir * s0, x0 + dir * s1) } else { x0 + sw * 0.5 }
+                                        let ry0 = if is_h { y0 - sw * 0.5 } else { std.f64.min(y0 + dir * s0, y0 + dir * s1) }
+                                        let ry1 = if is_h { y0 + sw * 0.5 } else { std.f64.max(y0 + dir * s0, y0 + dir * s1) }
+                                        let py0 = page_h - ry0
+                                        let py1 = page_h - ry1
+                                        push_point(mut s, rx0, py0); s.push_str(" m\n")
+                                        push_point(mut s, rx1, py0); s.push_str(" l\n")
+                                        push_point(mut s, rx1, py1); s.push_str(" l\n")
+                                        push_point(mut s, rx0, py1); s.push_str(" l\nh\n")
+                                        emitted_any = true
+                                    }
+                                    pos += seg
+                                    idx += 1u64
+                                    if idx > 4096u64 { break }
+                                    if idx % n_cycle == 0u64 && seg == 0.0 && pat_len <= 0.0 { break }
+                                }
+                                if emitted_any { s.push_str("f\n") }
+                                s.push_str("Q\n")
+                                emitted_filled_dash_line = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !emitted_filled_dash_line {
         s.push_str("q\n")
         let fill_alpha = match eff_fill_color {
             .Some(c) => c.alpha_f64() * path.fill_opacity
@@ -3642,6 +3803,7 @@ priv fn emit_vector_path(
             s.push_str("S\n")
         }
         s.push_str("Q\n")
+        }
     }
 
     // Handle linear / radial gradient stroke via PDF Type 2 Shading Pattern (/Pattern CS /Pn SCN)
@@ -4225,7 +4387,96 @@ priv fn emit_draw_commands_range(
                     } else {
                         false
                     }
-                    if !tr.tagged && any_tt && group_depth < 8u32 {
+                    // Fast path matching Chrome/SkPDF: when ClipText is immediately followed by a
+                    // single FillLinearGradient + RestoreState, paint the hinted glyphs directly
+                    // using a PDF Type 2 Shading Pattern (`/Pattern cs /Pn scn`) instead of a
+                    // Form XObject /SMask (avoids Poppler's 1px /SMask glyph baseline offset).
+                    let emitted_pattern_text = false
+                    if any_tt && i + 2u64 < end_idx && (cmds[i + 2u64] is DrawCommand.RestoreState) {
+                        if cmds[i + 1u64] is DrawCommand.FillLinearGradient { rect: lg_rect, radii: lg_radii, gradient: lg_grad } {
+                            if lg_grad.has_coords && lg_rect.w > 0.0 && lg_rect.h > 0.0 && lg_grad.stops.len() >= 2 {
+                                if emit_linear_gradient_shading(mut w, mut tr, lg_rect, page_h, lg_grad) is .Some(res) {
+                                    let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
+                                    let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, .None)
+                                    s.push_str("q\n")
+                                    if !lg_radii.is_zero() {
+                                        push_rounded_rect_path(mut s, lg_rect, lg_radii, page_h)
+                                        s.push_str("W n\n")
+                                    }
+                                    push_gs_opt(mut s, res.gs_idx)
+                                    s.push_str("/Pattern cs\n/P")
+                                    s.push_u64(pat_idx.to_u64())
+                                    s.push_str(" scn\nBT\n")
+                                    let marked = tr.tagged && !tr.in_figure
+                                    for ri in 0..runs.len() {
+                                        let run = runs[ri]
+                                        if run.text.is_empty() && run.gids.is_empty() { continue }
+                                        if marked {
+                                            let owner = if run.color.is_transparent() { run.tag_id } else { 0u32 }
+                                            begin_mark(mut tr, mut s, owner)
+                                        }
+                                        s.push_str("/F")
+                                        s.push_u64(run.font_id.to_u64())
+                                        s.push_byte(32u8)
+                                        push_num(mut s, run.font_size)
+                                        s.push_str(" Tf\n")
+                                        if run.letter_spacing != 0.0 {
+                                            push_num_6(mut s, run.letter_spacing)
+                                            s.push_str(" Tc\n")
+                                        }
+                                        s.push_str("1 0 0 1 ")
+                                        push_point(mut s, run.x, page_h - run.y)
+                                        s.push_str(" Tm\n")
+                                        let is_tt = if tt_end_id > 0u32 {
+                                            run.font_id >= 14u32 && run.font_id < tt_end_id
+                                        } else {
+                                            is_font_truetype(fonts, run.font_id)
+                                        }
+                                        let use_tt = is_tt && !run.gids.is_empty()
+                                        let has_kerns = has_nonzero_kern(run.kerns.view_of())
+                                        if use_tt {
+                                            if has_kerns {
+                                                s.push_str("[<")
+                                                for gi in 0..run.gids.len() {
+                                                    push_hex_u16(mut s, run.gids[gi])
+                                                    if gi + 1 < run.gids.len() {
+                                                        let k1000 = if gi < run.kerns.len() { run.kerns[gi] } else { 0.0 }
+                                                        if std.f64.abs(k1000) > 0.001 {
+                                                            s.push_str("> ")
+                                                            push_num(mut s, -k1000)
+                                                            s.push_str(" <")
+                                                        }
+                                                    }
+                                                }
+                                                s.push_str(">] TJ\n")
+                                            } else {
+                                                s.push_byte(60u8)
+                                                for gi in 0..run.gids.len() { push_hex_u16(mut s, run.gids[gi]) }
+                                                s.push_str("> Tj\n")
+                                            }
+                                        } else {
+                                            if run.word_spacing != 0.0 {
+                                                push_num(mut s, run.word_spacing)
+                                                s.push_str(" Tw\n")
+                                            }
+                                            push_winansi_literal(mut s, run.text)
+                                            s.push_str(" Tj\n")
+                                            if run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
+                                        }
+                                        if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+                                        if marked { s.push_str("EMC\n") }
+                                    }
+                                    s.push_str("ET\nQ\n")
+                                    i = i + 1u64
+                                    st = PdfStreamState.unknown()
+                                    emitted_pattern_text = true
+                                }
+                            }
+                        }
+                    }
+                    if emitted_pattern_text {
+                        // Already emitted direct pattern-filled text and consumed FillLinearGradient.
+                    } else if !tr.tagged && any_tt && group_depth < 8u32 {
                         // Match Blink/SkPDF: untagged TrueType text clipping uses an Alpha /SMask
                         // Form XObject with hinted 0 Tr glyphs rather than unhinted 7 Tr outlines.
                         let mask_cmds: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(runs.len())
@@ -4362,11 +4613,27 @@ priv fn emit_draw_commands_range(
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[0].color, page_h)
                     } else if emit_linear_gradient_shading(mut w, mut tr, rect, page_h, gradient) is .Some(res) {
                         end_text_if_open(mut st, mut s)
-                        s.push_str("q\n")
-                        push_rounded_rect_path(mut s, rect, radii, page_h)
-                        s.push_str("W n\n")
-                        push_gs_opt(mut s, res.gs_idx)
-                        push_sh_end(mut s, res.sh_idx)
+                        if !radii.is_zero() {
+                            // Match Chrome/SkPDF: fill rounded gradient paths with a Type 2 Shading
+                            // Pattern (`/Pattern cs /Pn scn ... f`) instead of `W n /SH sh` so
+                            // Poppler antialiases the rounded boundary identically to normal fills.
+                            let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
+                            let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, .None)
+                            s.push_str("q\n")
+                            push_gs_opt(mut s, res.gs_idx)
+                            s.push_str("/Pattern cs\n/P")
+                            s.push_u64(pat_idx.to_u64())
+                            s.push_str(" scn\n")
+                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            s.push_str("f\nQ\n")
+                            st = PdfStreamState.unknown()
+                        } else {
+                            s.push_str("q\n")
+                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            s.push_str("W n\n")
+                            push_gs_opt(mut s, res.gs_idx)
+                            push_sh_end(mut s, res.sh_idx)
+                        }
                     }
                 }
             }
