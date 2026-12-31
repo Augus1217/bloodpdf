@@ -317,7 +317,7 @@ priv struct LayoutState {
     last_dec_style: Option<(u32, u32)> = .None
     // Found when they are first needed.
     has_height_readers: bool = false
-    height_readers: ContainerHeightReaders = ContainerHeightReaders {}
+    reads_container_height: bool = false
     // Inside a column's item that fits its content, where an image has no height to be a percentage of.
     in_fitted_item: bool = false
     // A flex or grid container that knows its height while percentages in it have nothing to count from.
@@ -326,7 +326,8 @@ priv struct LayoutState {
     in_cut_item: bool = false
     // What was measured by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
-    measured: Map<u32, Measured> = Map.new<u32, Measured>()
+    measured: Map<u32, u32> = Map.new<u32, u32>()
+    measurements: Vec<Measured> = []
     // How many items around this one are laid out twice for the container queries in them.
     twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
@@ -17066,7 +17067,7 @@ priv const MAX_TWICE_DEPTH: u32 = 6u32
 priv fn queries_need_height(mut state: LayoutState, node_id: u32) -> bool {
     if state.styled.container_sheet.is_none() || state.twice_depth >= MAX_TWICE_DEPTH { return false }
     ensure_height_readers(mut state)
-    (state.height_readers.has_units || !state.height_readers.names.is_empty()) && gives_container_height(state, node_id, 0u32)
+    state.reads_container_height && gives_container_height(state, node_id, 0u32)
 }
 
 priv fn flex_cross_offset(
@@ -17225,69 +17226,50 @@ priv struct ColumnItemHeight {
     content: f64
 }
 
-// What in the document can read the height of a container.
-priv struct ContainerHeightReaders {
-    // The names in queries that ask for more than a width. An empty name reads the nearest container.
-    names: Vec<str> = []
-    has_units: bool = false
-}
-
 priv fn has_container_height_unit(css: str) -> bool {
     let v = std.text.ascii_lower_str(css)
     v.contains("cqh") || v.contains("cqb") || v.contains("cqm")
 }
 
+// Whether anything can read the height of a container: a query that isn't only about its width, or a unit such as `cqh`.
 @inline(never)
-priv fn find_container_height_readers(state: LayoutState) -> ContainerHeightReaders {
-    let out = ContainerHeightReaders {}
-    let .Some(sheet) = state.styled.container_sheet else { return move out }
+priv fn has_container_height_readers(state: LayoutState) -> bool {
+    let .Some(sheet) = state.styled.container_sheet else { return false }
     for rule in sheet.rules {
-        for (name, cond) in rule.container_queries {
+        for (_, cond) in rule.container_queries {
             let c = std.text.ascii_lower_str(cond)
-            let is_width = !c.contains("height") && !c.contains("block") && !c.contains("ratio") && !c.contains("orientation")
-            let known = for n in out.names { if n == name { break true } } else { false }
-            if !is_width && !known { out.names.push(name.clone()) }
+            if c.contains("height") || c.contains("block") || c.contains("ratio") || c.contains("orientation") { return true }
         }
-        for d in rule.declarations { if !out.has_units { out.has_units = has_container_height_unit(d.value) } }
+        for d in rule.declarations { if has_container_height_unit(d.value) { return true } }
     }
     for i in 0..state.dom.nodes.len() {
-        if out.has_units { break }
-        if state.dom.nodes[i].kind != NodeKind.Element { continue }
-        if state.dom.node_get_attr(i.to_u32(), "style") is .Some(style) { out.has_units = has_container_height_unit(style) }
+        if state.dom.nodes[i].kind == NodeKind.Element && state.dom.node_get_attr(i.to_u32(), "style") is .Some(style)
+            && has_container_height_unit(style) { return true }
     }
-    out
+    false
 }
 
 priv fn ensure_height_readers(mut state: LayoutState) {
     if state.has_height_readers { return }
     state.has_height_readers = true
-    state.height_readers = find_container_height_readers(state)
+    state.reads_container_height = has_container_height_readers(state)
 }
 
-// The sizes of a container that its content can read. A query reads the nearest container with its name,
-// and a unit such as `cqh` the nearest one with `container-type: size`.
-priv fn container_size(active: [ActiveContainer], i: u64, readers: ContainerHeightReaders) -> (f64, f64) {
-    let c = active[i]
-    if !c.is_size { return (c.width_pt, 0.0) }
-    let reads_h = readers.has_units && for j in i + 1..active.len() { if active[j].is_size { break false } } else { true }
-    for name in readers.names {
-        if reads_h { break }
-        reads_h = css_container_name_matches(c.name, name)
-            && for j in i + 1..active.len() { if active[j].is_size && css_container_name_matches(active[j].name, name) { break false } } else { true }
-    }
-    (c.width_pt, if reads_h { c.height_pt } else { 0.0 })
+// The sizes of a container that its content can read.
+priv fn container_size(c: ActiveContainer, reads_height: bool) -> (f64, f64) {
+    (c.width_pt, if c.is_size && reads_height { c.height_pt } else { 0.0 })
 }
 
 priv fn container_sizes(state: LayoutState) -> Vec<(f64, f64)> {
     let out: Vec<(f64, f64)> = []
-    for i in 0..state.active_containers.len() { out.push(container_size(state.active_containers.view_of(), i, state.height_readers)) }
+    for c in state.active_containers { out.push(container_size(c, state.reads_container_height)) }
     out
 }
 
-priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], readers: ContainerHeightReaders) -> bool {
+priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], reads_height: bool) -> bool {
     if sizes.len() != active.len() { return false }
     for i in 0..sizes.len() {
-        let (w, h) = container_size(active, i, readers)
+        let (w, h) = container_size(active[i], reads_height)
         if sizes[i].0 != w || sizes[i].1 != h { return false }
     }
     true
@@ -17295,10 +17277,10 @@ priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], readers:
 
 @inline(never)
 priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool) -> Option<(f64, f64)> {
-    let .Some(known) = state.measured.lookup(node_id) else { return .None }
-    for m in known.heights {
+    let .Some(idx) = state.measured.lookup(node_id) else { return .None }
+    for m in state.measurements[idx.to_u64()].heights {
         if m.sid == sid && m.cw == cw && m.avail_h == avail_h && m.fits == fits && m.in_fitted_item == state.in_fitted_item && m.line_clamp == state.line_clamp_remaining
-            && same_containers(m.containers.view_of(), state.active_containers.view_of(), state.height_readers)
+            && same_containers(m.containers.view_of(), state.active_containers.view_of(), state.reads_container_height)
         {
             return .Some((m.height, m.content))
         }
@@ -17307,10 +17289,18 @@ priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64,
 }
 
 @inline(never)
+priv fn measurement_of(mut state: LayoutState, node_id: u32) -> u64 {
+    if state.measured.lookup(node_id) is .Some(idx) { return idx.to_u64() }
+    let idx = state.measurements.len()
+    state.measurements.push(Measured {})
+    state.measured.insert(node_id, idx.to_u32())
+    idx
+}
+
+@inline(never)
 priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool, height: f64, content: f64) {
-    let known = state.measured.remove(node_id) ?? Measured {}
-    known.heights.push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height, content })
-    state.measured.insert(node_id, move known)
+    let idx = measurement_of(mut state, node_id)
+    state.measurements[idx].heights.push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height, content })
 }
 
 @inline(never)
@@ -17366,19 +17356,15 @@ priv fn layout_again(
 }
 
 // Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
-priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
+@inline(never)
+priv fn put_tail<T: std.Storable + std.Clone>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
     let added = v.len() - tail
     if added > 0u64 || from < to {
-        let head = std.mem.take(mut v)
-        let new: Vec<T> = []
-        let rest: Vec<T> = []
-        let i: u64 = 0
-        for x in move head {
-            if i < from { v.push(move x) } else if i >= tail { new.push(move x) } else if i >= to { rest.push(move x) }
-            i += 1u64
+        let old = std.mem.take(mut v)
+        for k in 0..from + added + tail - to {
+            let i = if k < from { k } else if k < from + added { tail + k - from } else { to + k - from - added }
+            v.push(old[i].clone())
         }
-        for x in move new { v.push(move x) }
-        for x in move rest { v.push(move x) }
     }
     added.to_i64() - (to - from).to_i64()
 }
@@ -17387,11 +17373,27 @@ priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) 
 priv fn leave_flex_box(mut state: LayoutState) {
     state.flex_depth -= 1u32
     if state.flex_depth != 0u32 { return }
-    if !state.measured.is_empty() { state.measured = Map.new() }
+    if !state.measured.is_empty() {
+        state.measured = Map.new()
+        state.measurements = []
+    }
 }
 
 priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool {
     flex_align_stretches(resolve_item_align(align_items, s.align_self)) && !s.margin_left.is_auto() && !s.margin_right.is_auto()
+}
+
+// The width of a column's item: that of the column (FLX-02: within min-width and max-width), or of its content.
+@inline(never)
+priv fn column_item_width(state: LayoutState, fonts: FontRegistry, node_id: u32, s: ComputedStyle, cw: f64, stretches: bool) -> f64 {
+    let (pad, border, margin) = (resolve_padding(s, cw), resolve_border(s), resolve_margin(s, cw))
+    let around = pad.left + pad.right + border.left + border.right
+    let room = if stretches {
+        cw - margin.left - margin.right
+    } else {
+        std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - std.f64.max(0.0, margin.left) - std.f64.max(0.0, margin.right)
+    }
+    clamp_content_width_node(state, fonts, node_id, s, std.f64.max(0.0, room - around), cw, pad, border, margin) + around
 }
 
 // Kept out of the caller, whose stack frame every nested column repeats.
@@ -17426,14 +17428,7 @@ priv fn measure_column_item(
     state.in_fitted_item = saved_in_fitted || fits
     // The same width as in the final layout. An item with a ratio that isn't stretched finds its own.
     let forced_w: Option<f64> = if fits && st.width.is_auto() && (stretches || !(state.dom.node_tag_is(node_id, "img") || svg_has_only_ratio(state, node_id, st))) {
-        let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
-        let around = pad.left + pad.right + border.left + border.right
-        let room = if stretches {
-            cw - margin.left - margin.right
-        } else {
-            std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - std.f64.max(0.0, margin.left) - std.f64.max(0.0, margin.right)
-        }
-        .Some(clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, room - around), cw, pad, border, margin) + around)
+        .Some(column_item_width(state, fonts, node_id, st, cw, stretches))
     } else {
         .None
     }
@@ -18191,15 +18186,10 @@ priv fn layout_flex_box_impl(
                     let ipad = resolve_padding(its, cw)
                     let ibdr = resolve_border(its)
                     let ihc = ipad.left + ipad.right + ibdr.left + ibdr.right
-                    if flex_align_stretches(eff_align) && single_line_uses_container_cross
-                        && !its.margin_left.is_auto() && !its.margin_right.is_auto()
-                    {
-                        // FLX-02: clamp stretched column flex item width to min-width / max-width
-                        let raw_cw = std.f64.max(0.0, cw - cm.left - cm.right - ihc)
-                        .Some(clamp_content_width_node(state, fonts, it.node_id, its, raw_cw, cw, ipad, ibdr, cm) + ihc)
-                    } else if state.dom.node_tag_is(it.node_id, "img") || svg_has_only_ratio(state, it.node_id, its) {
+                    let stretches = flex_align_stretches(eff_align) && single_line_uses_container_cross && !its.margin_left.is_auto() && !its.margin_right.is_auto()
+                    if !stretches && (state.dom.node_tag_is(it.node_id, "img") || svg_has_only_ratio(state, it.node_id, its)) {
                         .None
-                    } else if its.aspect_ratio > 0.001 {
+                    } else if !stretches && its.aspect_ratio > 0.001 {
                         let raw_h = if its.box_sizing == BoxSizing.BorderBox {
                             it.target_main
                         } else {
@@ -18208,11 +18198,7 @@ priv fn layout_flex_box_impl(
                         let ar_cw = aspect_ratio_content_w(its, raw_h, ipad, ibdr)
                         .Some(clamp_content_width_node(state, fonts, it.node_id, its, ar_cw, cw, ipad, ibdr, cm) + ihc)
                     } else {
-                        let iw = measure_node_intrinsic(state, fonts, it.node_id, 0u32)
-                        let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
-                        let raw_w = std.f64.min(std.f64.max(0.0, iw.max_w - hm), std.f64.max(0.0, cw - hm))
-                        let clamped_c = clamp_content_width_node(state, fonts, it.node_id, its, std.f64.max(0.0, raw_w - ihc), cw, ipad, ibdr, cm)
-                        .Some(clamped_c + ihc)
+                        .Some(column_item_width(state, fonts, it.node_id, its, cw, stretches))
                     }
                 } else {
                     .None
@@ -20423,8 +20409,8 @@ priv fn layout_grid_box_impl(
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
 
     // Rows from an earlier layout of the same content. The grid can be a container itself, so look before entering it.
-    let known_grid: Option<GridRows> = if state.in_fitted_item && state.measured.lookup(node_id) is .Some(m) && m.rows is .Some(g) && std.f64.abs(g.width - cw) < 0.01
-        && same_containers(g.containers.view_of(), state.active_containers.view_of(), state.height_readers) { .Some(g.clone()) } else { .None }
+    let known_grid: Option<GridRows> = if state.in_fitted_item && state.measured.lookup(node_id) is .Some(m) && state.measurements[m.to_u64()].rows is .Some(g) && std.f64.abs(g.width - cw) < 0.01
+        && same_containers(g.containers.view_of(), state.active_containers.view_of(), state.reads_container_height) { .Some(g.clone()) } else { .None }
     let containers_around = if state.in_fitted_item { container_sizes(state) } else { [] }
     // A forced height (from inset: 0 / flex: 1), explicit CSS height, or aspect-ratio gives a definite content height.
     let counts_from_measured = false
@@ -20788,16 +20774,87 @@ priv fn layout_grid_box_impl(
         }
     }
 
+    // R2-GRD-16: Collapse unoccupied auto-fit rows
+    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    if has_row_auto_fit {
+        let row_used: Vec<bool> = Vec.filled<bool>(num_rows, false)
+        for pi in 0..placed.len() {
+            for dr in 0..placed[pi].row_span {
+                if placed[pi].row + dr < num_rows {
+                    row_used[placed[pi].row + dr] = true
+                }
+            }
+        }
+        for r in 0..num_rows {
+            let is_af = if r >= row_offset && (r - row_offset) < row_is_autofit_tpl.len() {
+                row_is_autofit_tpl[r - row_offset]
+            } else {
+                false
+            }
+            if is_af && !row_used[r] {
+                row_collapsed[r] = true
+            }
+        }
+    }
+    let active_rows: u64 = 0
+    for r in 0..num_rows {
+        if !row_collapsed[r] { active_rows = active_rows + 1u64 }
+    }
+
+    // CSS Grid §11 Track Sizing Algorithm for Rows (GRD-02, GRD-05, R2-GRD-10, R2-GRD-11, R2-GRD-12, R2-GRD-16)
+    let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_gl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_gl_inf: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
+    let row_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
+    let row_is_fit: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_fit_limit: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_is_fr: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_is_auto: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let has_def_ch = definite_ch.is_some()
+
+    // Step 1: Initialize Row Track Sizes
+    for r in 0..num_rows {
+        let tr_opt = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
+        if tr_opt is .Some(tr) {
+            let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
+            vpush_track_kind(mut row_min_kinds, min_k)
+            vpush_track_kind(mut row_max_kinds, max_k)
+            row_is_fit[r] = is_fit
+            if row_collapsed[r] { continue }
+            let b_sz = grid_eval_breadth(min_k, min_v, min_pct, definite_ch) ?? 0.0
+            row_h[r] = b_sz
+            if is_fit {
+                // CSS Grid §7.2.1: unresolved % in fit-content(%) on auto-height row behaves as unclamped auto.
+                row_fit_limit[r] = grid_eval_breadth(max_k, max_v, max_pct, definite_ch) ?? 1.0e9
+                row_gl_inf[r] = true
+            } else if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(mx) {
+                row_gl[r] = std.f64.max(b_sz, mx)
+            } else if max_k == TrackBreadthKind.Fr {
+                row_is_fr[r] = true
+                row_fr_vals[r] = std.f64.max(0.0, max_v)
+                row_gl_inf[r] = true
+            } else {
+                row_gl_inf[r] = true
+                if max_k == TrackBreadthKind.Auto { row_is_auto[r] = true }
+            }
+        } else {
+            vpush_track_kind(mut row_min_kinds, TrackBreadthKind.Auto)
+            vpush_track_kind(mut row_max_kinds, TrackBreadthKind.Auto)
+            if !row_collapsed[r] {
+                row_gl_inf[r] = true
+                row_is_auto[r] = true
+            }
+        }
+    }
+
     // Percentages in an item count from its rows, once they are known.
     let keeps_rows = state.in_fitted_item && (child_avail_h < 0.0 || known_grid.is_some())
     let known_rows: Vec<f64> = if keeps_rows && known_grid is .Some(g) && g.heights.len() == num_rows && !(has_row_auto_fit && definite_ch.is_some()) { g.heights.clone() } else { [] }
     let has_known_rows = !known_rows.is_empty()
     if has_known_rows && definite_ch is .Some(dch) {
         // Size them again for the height of the grid: from the minimum of their items up to the height they had.
-        let no_rows: Vec<bool> = Vec.filled<bool>(num_rows, false)
-        let known_is_auto = no_rows.clone()
-        let known_is_fr = no_rows.clone()
-        let known_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
         let known_gl = move known_rows
         known_rows = Vec.filled<f64>(num_rows, 0.0)
         for p in placed {
@@ -20805,26 +20862,19 @@ priv fn layout_grid_box_impl(
             for r in p.row..std.num.min(num_rows, p.row + p.row_span) { known_rows[r] = std.f64.max(known_rows[r], least ?? known_gl[r]) }
         }
         for r in 0..num_rows {
-            if grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of()) is .Some(tr) {
-                let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
-                if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(most) {
-                    known_gl[r] = if is_fit { std.f64.min(known_gl[r], most) } else { most }
-                    known_rows[r] = std.f64.min(known_rows[r], most)
-                }
-                if grid_eval_breadth(min_k, min_v, min_pct, definite_ch) is .Some(least) { known_rows[r] = least }
-                known_is_auto[r] = !is_fit && max_k == TrackBreadthKind.Auto
-                known_is_fr[r] = !is_fit && max_k == TrackBreadthKind.Fr
-                if known_is_fr[r] { known_fr_vals[r] = std.f64.max(0.0, max_v) }
-            } else {
-                known_is_auto[r] = true
+            if row_is_fit[r] {
+                known_gl[r] = std.f64.min(known_gl[r], row_fit_limit[r])
+            } else if !row_gl_inf[r] {
+                known_gl[r] = row_gl[r]
             }
+            known_rows[r] = if grid_breadth_is_definite(row_min_kinds[r], true) { row_h[r] } else { std.f64.min(known_rows[r], known_gl[r]) }
             known_gl[r] = std.f64.max(known_gl[r], known_rows[r])
         }
         let gaps = s_row_gap * (num_rows.to_f64() - 1.0)
-        grid_maximize_tracks(mut known_rows, known_gl.view_of(), known_is_fr.view_of(), no_rows.view_of(), dch, gaps)
-        grid_expand_fr_tracks(mut known_rows, known_is_fr.view_of(), known_fr_vals.view_of(), no_rows.view_of(), dch, gaps)
+        grid_maximize_tracks(mut known_rows, known_gl.view_of(), row_is_fr.view_of(), row_collapsed.view_of(), dch, gaps)
+        grid_expand_fr_tracks(mut known_rows, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, gaps)
         if s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch {
-            grid_stretch_auto_rows(mut known_rows, known_is_auto.view_of(), no_rows.view_of(), dch, gaps)
+            grid_stretch_auto_rows(mut known_rows, row_is_auto.view_of(), row_collapsed.view_of(), dch, gaps)
         }
     }
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
@@ -20927,81 +20977,6 @@ priv fn layout_grid_box_impl(
             laid
         }
         item_boxes.push(.Some(move b))
-    }
-
-    // R2-GRD-16: Collapse unoccupied auto-fit rows
-    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    if has_row_auto_fit {
-        let row_used: Vec<bool> = Vec.filled<bool>(num_rows, false)
-        for pi in 0..placed.len() {
-            for dr in 0..placed[pi].row_span {
-                if placed[pi].row + dr < num_rows {
-                    row_used[placed[pi].row + dr] = true
-                }
-            }
-        }
-        for r in 0..num_rows {
-            let is_af = if r >= row_offset && (r - row_offset) < row_is_autofit_tpl.len() {
-                row_is_autofit_tpl[r - row_offset]
-            } else {
-                false
-            }
-            if is_af && !row_used[r] {
-                row_collapsed[r] = true
-            }
-        }
-    }
-    let active_rows: u64 = 0
-    for r in 0..num_rows {
-        if !row_collapsed[r] { active_rows = active_rows + 1u64 }
-    }
-
-    // CSS Grid §11 Track Sizing Algorithm for Rows (GRD-02, GRD-05, R2-GRD-10, R2-GRD-11, R2-GRD-12, R2-GRD-16)
-    let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_gl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_gl_inf: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
-    let row_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
-    let row_is_fit: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_fit_limit: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_is_fr: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_is_auto: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let has_def_ch = definite_ch.is_some()
-
-    // Step 1: Initialize Row Track Sizes
-    for r in 0..num_rows {
-        let tr_opt = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
-        if tr_opt is .Some(tr) {
-            let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
-            vpush_track_kind(mut row_min_kinds, min_k)
-            vpush_track_kind(mut row_max_kinds, max_k)
-            row_is_fit[r] = is_fit
-            if row_collapsed[r] { continue }
-            let b_sz = grid_eval_breadth(min_k, min_v, min_pct, definite_ch) ?? 0.0
-            row_h[r] = b_sz
-            if is_fit {
-                // CSS Grid §7.2.1: unresolved % in fit-content(%) on auto-height row behaves as unclamped auto.
-                row_fit_limit[r] = grid_eval_breadth(max_k, max_v, max_pct, definite_ch) ?? 1.0e9
-                row_gl_inf[r] = true
-            } else if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(mx) {
-                row_gl[r] = std.f64.max(b_sz, mx)
-            } else if max_k == TrackBreadthKind.Fr {
-                row_is_fr[r] = true
-                row_fr_vals[r] = std.f64.max(0.0, max_v)
-                row_gl_inf[r] = true
-            } else {
-                row_gl_inf[r] = true
-                if max_k == TrackBreadthKind.Auto { row_is_auto[r] = true }
-            }
-        } else {
-            vpush_track_kind(mut row_min_kinds, TrackBreadthKind.Auto)
-            vpush_track_kind(mut row_max_kinds, TrackBreadthKind.Auto)
-            if !row_collapsed[r] {
-                row_gl_inf[r] = true
-                row_is_auto[r] = true
-            }
-        }
     }
 
     // R2-GRD-12: Compute per-row baseline metrics for single-row baseline-aligned items
@@ -21263,9 +21238,8 @@ priv fn layout_grid_box_impl(
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
     }
     if keeps_rows && !has_known_rows && definite_ch.is_none() {
-        let known = state.measured.remove(node_id) ?? Measured {}
-        known.rows = .Some(GridRows { width: cw, containers: move containers_around, heights: row_h.clone(), total: total_gh })
-        state.measured.insert(node_id, move known)
+        let idx = measurement_of(mut state, node_id)
+        state.measurements[idx].rows = .Some(GridRows { width: cw, containers: move containers_around, heights: row_h.clone(), total: total_gh })
     }
     let raw_free_gh = if definite_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)
