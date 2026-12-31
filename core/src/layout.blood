@@ -215,6 +215,12 @@ priv fn style_has_any_background(s: ComputedStyle) -> bool {
     false
 }
 
+// What was counted before a child was laid out.
+priv struct Counted {
+    counters: Vec<CounterEntry> = []
+    footnotes: u32 = 0u32
+}
+
 priv struct GridRows {
     width: f64
     heights: Vec<f64>
@@ -15196,13 +15202,14 @@ priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f
 @inline(never)
 priv fn layout_again(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, avail_w: f64, avail_h: f64, href: str,
-    outer_w: f64, outer_h: f64, counters: [CounterEntry],
+    outer_w: f64, outer_h: f64, before: Counted,
 ) -> LayoutBox {
-    let start: Vec<CounterEntry> = []
-    for c in counters { start.push(c.clone()) }
-    let counted = std.mem.replace(mut state.counters, move start)
+    let counted = std.mem.replace(mut state.counters, before.counters.clone())
+    let footnotes = state.footnote_counter
+    state.footnote_counter = before.footnotes
     let b = layout_element_sized(mut state, mut fonts, node_id, avail_w, avail_h, href, .Some(outer_w), .Some(outer_h))
     state.counters = move counted
+    state.footnote_counter = footnotes
     b
 }
 
@@ -15743,7 +15750,7 @@ priv fn layout_flex_box_impl(
             || s_align_content == AlignContent.Stretch)
 
     let all_line_boxes: Vec<Vec<Option<LayoutBox>>> = Vec.with_capacity<Vec<Option<LayoutBox>>>(n_lines)
-    let counters_before: Vec<Vec<CounterEntry>> = Vec.filled<Vec<CounterEntry>>(items.len(), [])
+    let counted_before: Vec<Counted> = Vec.filled<Counted>(items.len(), Counted {})
     let line_cross_sizes: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_max_baselines: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_final_mains: Vec<f64> = Vec.with_capacity<f64>(n_lines)
@@ -15878,7 +15885,7 @@ priv fn layout_flex_box_impl(
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
 
-            counters_before[i] = state.counters.clone()
+            counted_before[i] = Counted { counters: state.counters.clone(), footnotes: state.footnote_counter }
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
@@ -16251,7 +16258,7 @@ priv fn layout_flex_box_impl(
                     if target_h > b.rect.h + 0.01 && !it.is_anon_text && !it.is_pseudo
                         && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32))
                     {
-                        b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, it.target_main, target_h, counters_before[info_idx].view_of())
+                        b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, it.target_main, target_h, counted_before[info_idx])
                     } else if target_h > b.rect.h + 0.01 {
                         stretch_box_height(mut state, mut fonts, mut b, target_h)
                     }
@@ -16284,7 +16291,7 @@ priv fn layout_flex_box_impl(
                             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
                             b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
                         } else {
-                            b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, target_w, cur_h, counters_before[info_idx].view_of())
+                            b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, target_w, cur_h, counted_before[info_idx])
                         }
                     }
                 }
@@ -16302,7 +16309,7 @@ priv fn layout_flex_box_impl(
             }
             // The height counts the place of the item before a relative offset.
             max_y = std.f64.max(max_y, b.rect.y + b.rect.h + box_margin(b, state.edges).bottom)
-            apply_relative_offset(mut state, mut b, cw, if is_row { definite_ch ?? -1.0 } else { child_avail_h }, is_rtl)
+            apply_relative_offset(mut state, mut b, cw, child_avail_h, is_rtl)
             children_boxes.push(move b)
         }
 
@@ -17682,10 +17689,10 @@ priv fn layout_grid_box_impl(
     let known_rows: Vec<f64> = if keeps_rows && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 && g.heights.len() == num_rows { g.heights.clone() } else { [] }
     let has_known_rows = !known_rows.is_empty()
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
-    let counters_before: Vec<Vec<CounterEntry>> = []
+    let counted_before: Vec<Counted> = []
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     for i in 0..placed.len() {
-        counters_before.push(state.counters.clone())
+        counted_before.push(Counted { counters: state.counters.clone(), footnotes: state.footnote_counter })
         let p = placed[i]
         let span_w = 0.0
         let active_span_cnt: u64 = 0
@@ -18185,7 +18192,7 @@ priv fn layout_grid_box_impl(
                     }
                     state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
                 }
-                b = layout_again(mut state, mut fonts, p.node_id, span_w, span_h, href, b.rect.w, target_h, counters_before[i].view_of())
+                b = layout_again(mut state, mut fonts, p.node_id, span_w, span_h, href, b.rect.w, target_h, counted_before[i])
                 if is_subgrid_c || is_subgrid_r {
                     state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
                 }
@@ -18221,7 +18228,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        apply_relative_offset(mut state, mut b, cw, if has_known_rows { span_h } else { definite_ch ?? -1.0 }, s_is_rtl)
+        apply_relative_offset(mut state, mut b, cw, if has_known_rows { span_h } else { child_avail_h }, s_is_rtl)
         children_boxes.push(move b)
     }
 
