@@ -3134,8 +3134,8 @@ function buildBlinkAuditTests() {
   .lay-unlay { background: #7c3aed; }
   @layer theme { .lay-unlay { background: #dc2626; } }
   .all-rev-wrap { color: #b91c1c; font-weight: 700; }
-  /* Restore bundled font + 1px border width after all:revert because all:revert bypasses the parity harness's @layer font injection and triggers Chrome macOS ArialMT OS fallback (while still testing all:revert on background, border-style/color, padding, color, font-weight/size, line-height, display). */
-  .all-rev-btn { background: #dc2626; border: 3px solid #dc2626; padding: 10px; all: revert; font-family: "IBM Plex Sans", sans-serif; border-width: 1px; }
+  /* Restore bundled font after all:revert because all:revert bypasses the parity harness's @layer font injection and triggers Chrome macOS ArialMT OS fallback (while still testing all:revert on background, border, padding, color, font-weight/size, line-height, display). */
+  .all-rev-btn { background: #dc2626; border: 3px solid #dc2626; padding: 10px; all: revert; font-family: "IBM Plex Sans", sans-serif; }
   .all-unset-btn { background: #dc2626; border: 3px solid #dc2626; padding: 10px; all: unset; }
 
   /* 2. Selectors L4 + CSS Nesting */
