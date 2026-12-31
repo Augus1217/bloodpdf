@@ -139,6 +139,12 @@ pub fn cmd_begin_soft_mask(mut cmds: Vec<DrawCommand>, is_alpha: bool, move mask
     cmd_push(mut cmds, DrawCommand.BeginSoftMask { is_alpha, mask_cmds: move mask_cmds })
 }
 
+// SVG masks, and the shadows of text in them, start by saving the state. The other soft masks only hold the lines
+// of text with a clipped background.
+pub fn is_svg_mask(mask_cmds: [DrawCommand]) -> bool {
+    !mask_cmds.is_empty() && mask_cmds[0] is DrawCommand.SaveState
+}
+
 pub fn cmd_end_soft_mask(mut cmds: Vec<DrawCommand>) -> () {
     cmd_push(mut cmds, DrawCommand.EndSoftMask)
 }
@@ -11965,7 +11971,7 @@ pub fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: Cor
 // The shadow of text in a mask: an area that shows through the letters, so that the text isn't there twice.
 priv fn cmd_masked_text_shadow(mut out: Vec<DrawCommand>, run: TextRun, color: Color) -> () {
     let fs = run.font_size
-    cmd_begin_soft_mask(mut out, true, [DrawCommand.DrawText { run: run.clone() }])
+    cmd_begin_soft_mask(mut out, true, [DrawCommand.SaveState, DrawCommand.DrawText { run: run.clone() }, DrawCommand.RestoreState])
     cmd_fill_rect_sharp(mut out, Rect { x: run.x - fs, y: run.y - fs * 2.0, w: run.width + fs * 2.0, h: fs * 3.0 }, color)
     cmd_end_soft_mask(mut out)
 }
@@ -12009,12 +12015,16 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 }
             }
             DrawCommand.BeginSoftMask { is_alpha, mask_cmds } => {
-                mask_depth += 1u32
-                cmd_begin_soft_mask(mut out, is_alpha, mask_cmds.clone())
+                if mask_depth > 0u32 || is_svg_mask(mask_cmds.view_of()) {
+                    mask_depth += 1u32
+                    cmd_begin_soft_mask(mut out, is_alpha, mask_cmds.clone())
+                }
             }
             DrawCommand.EndSoftMask => {
-                mask_depth -= 1u32
-                cmd_end_soft_mask(mut out)
+                if mask_depth > 0u32 {
+                    mask_depth -= 1u32
+                    cmd_end_soft_mask(mut out)
+                }
             }
             DrawCommand.Transform { matrix } => { if out.len() < limit { cmd_transform(mut out, matrix) } }
             DrawCommand.ClipRect { rect, radii } => {
