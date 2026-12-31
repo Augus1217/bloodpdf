@@ -15292,7 +15292,8 @@ priv fn layout_flex_box_impl(
     // doubling again at each nested column.
     // With a `min-height` that reaches its `max-height` the column has a height to share.
     let has_one_height = !is_row && s.min_height.resolve_opt(avail_h) is .Some(mn) && s.max_height.resolve_opt(avail_h) is .Some(mx) && mn >= mx
-    let natural_column = !is_row && !constrained_column && (s.min_height.resolve_opt(avail_h) ?? 0.0) <= 0.0
+    let has_min_height = (s.min_height.resolve_opt(avail_h) ?? 0.0) > 0.0
+    let natural_column = !is_row && !constrained_column && !has_min_height
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -15945,19 +15946,22 @@ priv fn layout_flex_box_impl(
                 let content = std.f64.max(it.content_main, it.shrinks_from)
                 let has_content_height = content >= 1.0e9 || (content > it.declared_min + 0.001 && std.f64.abs(it.target_main - content) <= 0.001)
                 let has_limit_height = it.shrinks_from >= 0.0 || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
-                let item_box = if has_content_height {
+                // In a column with a `min-height`, percentages in a grid count from the height it gets, whether that is
+                // more than its content or not.
+                let is_definite_grid = has_min_height && it.shrinks_from < 0.0 && (its.display == Display.Grid || its.display == Display.InlineGrid)
+                let item_box = if has_content_height && !is_definite_grid {
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
                     let fitted = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
                     state.in_fitted_item = saved_in_fitted
                     fitted
-                } else if has_def_main || has_limit_height {
+                } else if has_content_height || has_def_main || has_limit_height {
                     let ip = resolve_padding(its, cw)
                     let ib = resolve_border(its)
                     let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
-                    if has_limit_height {
+                    if has_limit_height && !has_content_height {
                         layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < content - 0.001)
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
@@ -18092,17 +18096,6 @@ priv fn layout_grid_box_impl(
         let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
         let a_stretches = grid_align_stretches(eff_align, is_rep)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
-        // A percentage height that had nothing to count from counts from the row, now that it is known.
-        let counts_from_row = state.in_fitted_item && child_avail_h < 0.0 && !p.is_anon_text && !p.is_pseudo
-        let has_pct_image = counts_from_row && is_rep && !want_stretch && for l in [ps.height, ps.min_height, ps.max_height] { if l.resolve_opt(-1.0).is_none() && l.resolve_opt(span_h).is_some() { break true } } else { false }
-        let eff_js = if ps.justify_self != JustifyItems.Auto { ps.justify_self } else { s_justify_items }
-        let has_stretched_w = ps.width.is_auto() && !ml_auto && !mr_auto && grid_justify_stretches(eff_js, is_rep)
-        let pct_h: Option<f64> = if counts_from_row && !is_rep && ps.height.resolve_opt(-1.0).is_none() && ps.height.resolve_opt(span_h) is .Some(h) {
-            let (ipad, ibdr) = (resolve_padding(ps, span_w), resolve_border(ps))
-            .Some(clamp_content_height(ps, to_content_h(ps, h, ipad, ibdr), span_h, ipad, ibdr) + ipad.top + ipad.bottom + ibdr.top + ibdr.bottom)
-        } else {
-            .None
-        }
         if want_stretch || is_subgrid_r {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
@@ -18159,15 +18152,6 @@ priv fn layout_grid_box_impl(
                 stretch_box_height(mut state, mut fonts, mut b, target_h)
             }
         }
-        if has_pct_image {
-            b = layout_element(mut state, mut fonts, p.node_id, span_w, span_h, href, if has_stretched_w { .Some(b.rect.w) } else { .None })
-        } else if pct_h is .Some(h) {
-            if h < b.rect.h - 0.01 || b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32) {
-                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, .Some(b.rect.w), .Some(h))
-            } else if h > b.rect.h + 0.01 {
-                stretch_box_height(mut state, mut fonts, mut b, h)
-            }
-        }
         // GRD-08 + R2-GRD-12 + R2-GRD-15: margin: auto overrides align-self / justify-self; baseline & margin-box center
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
             std.f64.max(bm.top, row_max_bl[p.row] - item_baselines[i])
@@ -18196,7 +18180,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        apply_relative_offset(mut state, mut b, cw, if counts_from_row { span_h } else { definite_ch ?? -1.0 }, s_is_rtl)
+        apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
         children_boxes.push(move b)
     }
 
