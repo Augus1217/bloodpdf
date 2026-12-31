@@ -1941,7 +1941,8 @@ priv fn css_gradient_drop_interpolation(first: str) -> (Vec<str>, bool) {
 priv fn css_resample_gradient_stops_in_space(move stops: Vec<GradientStop>, cs_id: i32, hue_mode: u8) -> Vec<GradientStop> {
     if cs_id <= 0 || stops.len() < 2 { return stops }
     let out: Vec<GradientStop> = []
-    let steps: u64 = 16
+    // 48 steps is divisible by 6 and 12 so exact 60deg HSL/HWB hexagon vertices are sampled without corner-cutting.
+    let steps: u64 = 48
     for i in 0..(stops.len() - 1) {
         let s0 = stops[i]
         let s1 = stops[i + 1]
@@ -11888,16 +11889,38 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         188 | 189 => {
             if v_lower == "none" {
                 style.border_image_gradient = .None
+                style.border_image_slice = 100.0
+                style.border_image_slice_is_pct = true
                 true
             } else {
-                for tok in css_split_ws_tokens(val) {
-                    if css_parse_linear_gradient_with_current(tok, style.color, ctx) is .Some(lg) {
+                let found_grad = false
+                let slice_val = 100.0
+                let slice_pct = true
+                let toks = css_split_ws_tokens(val)
+                for ti in 0..toks.len() {
+                    let tok = toks[ti]
+                    if !found_grad && css_parse_linear_gradient_with_current(tok, style.color, ctx) is .Some(lg) {
                         style.border_image_gradient = .Some(lg)
-                        break true
+                        found_grad = true
+                    } else if found_grad && tok != "fill" && tok != "/" {
+                        let tl = tok.trim()
+                        if tl.ends_with("%") {
+                            if css_parse_f64(css_slice(tl, 0, tl.len() - 1)) is .Some(p) {
+                                slice_val = std.f64.clamp(p, 0.0, 100.0)
+                                slice_pct = true
+                            }
+                        } else if css_parse_f64(tl) is .Some(n) {
+                            slice_val = std.f64.max(0.0, n)
+                            slice_pct = false
+                        }
+                        break
                     }
-                } else {
-                    false
                 }
+                if found_grad {
+                    style.border_image_slice = slice_val
+                    style.border_image_slice_is_pct = slice_pct
+                }
+                found_grad
             }
         }
         190 => {

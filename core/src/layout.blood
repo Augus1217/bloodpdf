@@ -4135,6 +4135,7 @@ priv fn layout_img_element(
 
     let src = state.dom.node_get_attr(node_id, "src") ?? ""
     let img_id_opt: Option<u32> = .None
+    let img_color_filtered = false
     let svg_dom_opt: Option<(DomTree, u32)> = .None
     let svg_ar_opt: Option<f64> = .None
     let nat_w = 0.0
@@ -4146,7 +4147,32 @@ priv fn layout_img_element(
             LayoutImageSource.Raster { raster } => {
                 nat_w = raster.width * 0.75
                 nat_h = raster.height * 0.75
-                img_id_opt = .Some(raster.id)
+                let final_id = raster.id
+                if has_css_color_filter(s.filters.view_of()) {
+                    let src_img_opt: Option<DecodedImage> = for ii in 0..state.images.len() {
+                        if state.images[ii].id == raster.id {
+                            let cand = state.images[ii]
+                            if registered_image_slot(state.ext_images.named.view_of(), cand) is .Some(slot) {
+                                break .Some(state.ext_images.named[slot].image.clone())
+                            } else {
+                                break .Some(cand.clone())
+                            }
+                        }
+                    } else { .None }
+                    if src_img_opt is .Some(src_img) {
+                        let max_id = 0u32
+                        for ii in 0..state.images.len() {
+                            if state.images[ii].id > max_id { max_id = state.images[ii].id }
+                        }
+                        let new_id = max_id + 1u32
+                        if apply_css_color_filters_to_decoded_image(src_img, s.filters.view_of(), new_id) is .Some(filtered) {
+                            state.images.push(move filtered)
+                            final_id = new_id
+                            img_color_filtered = true
+                        }
+                    }
+                }
+                img_id_opt = .Some(final_id)
                 img_loaded = true
             }
             LayoutImageSource.Svg { source } => {
@@ -4302,6 +4328,7 @@ priv fn layout_img_element(
     if img_id_opt.is_some() || !svg_cmds.is_empty() {
         let eidx = box_extra_ensure(mut b, mut state.extras)
         state.extras[eidx].image_id = img_id_opt
+        state.extras[eidx].img_color_filtered = img_color_filtered
         state.extras[eidx].svg_commands = move svg_cmds
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
@@ -10133,13 +10160,15 @@ priv fn emit_inline_text_run(
     let inflow_text_x = run_start_x + (if geom.has_chrome { geom.pad_l } else { 0.0 })
     let draw_x = run_start_x + geom.rel_dx
     let text_x = inflow_text_x + geom.rel_dx
-    let text_y = ctx.baseline_y + compute_span_y_offset(
+    let va_off = compute_span_y_offset(
         fonts.is_truetype(run_font), run_props, span_ascent, span_descent,
         geom.lh, geom.css_lh, geom.parent_fs, geom.parent_asc, geom.parent_desc, geom.parent_xh, ctx
-    ) + geom.rel_dy
-    let do_snap = !(ctx.line_has_sub_sup
-        || run_props.vertical_align == VerticalAlign.Super
-        || run_props.vertical_align == VerticalAlign.Sub)
+    )
+    let text_y = ctx.baseline_y + va_off + geom.rel_dy
+    let has_va_shift = std.f64.abs(va_off) > 0.001
+        || run_props.vertical_align != VerticalAlign.Baseline
+        || !run_props.vertical_align_offset.is_auto()
+    let do_snap = has_va_shift || !ctx.line_has_sub_sup
     let r_idx: u32 = if run_props.emoji_gid != 0 {
         let shaped = shape_emoji_run(mut fonts, run_font, run_props, txt, text_x, text_y)
         shaped.snap_y = do_snap

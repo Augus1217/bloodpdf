@@ -9925,10 +9925,32 @@ priv fn paint_borders_sides(
         }
         return
     }
-    let top_pts: [(f64, f64); 4] = [(x0, y0), (x1, y0), (x1 - br, y0 + bt), (x0 + bl, y0 + bt)]
-    emit_border_miter_side(mut cmds, border_top, top_pts, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5, true)
-    let bot_pts: [(f64, f64); 4] = [(x0, y1), (x1, y1), (x1 - br, y1 - bb), (x0 + bl, y1 - bb)]
-    emit_border_miter_side(mut cmds, border_bottom, bot_pts, x0, y1 - bb * 0.5, x1, y1 - bb * 0.5, false)
+    let left_covers = bl <= 0.0 || (border_left.style == BorderStyle.Solid && border_left.color.a == 255u8)
+    let right_covers = br <= 0.0 || (border_right.style == BorderStyle.Solid && border_right.color.a == 255u8)
+    let lr_opaque = left_covers && right_covers
+    if bt > 0.0 && border_top.style == BorderStyle.Solid && border_top.color.a == 255u8 && lr_opaque {
+        cmds.push(DrawCommand.FillRect {
+            rect: Rect { x: x0, y: y0, w: rect.w, h: std.f64.min(bt, rect.h) }
+            radii: CornerRadii.zero()
+            color: border_top.color
+        })
+    } else {
+        let top_pts: [(f64, f64); 4] = [(x0, y0), (x1, y0), (x1 - br, y0 + bt), (x0 + bl, y0 + bt)]
+        emit_border_miter_side(mut cmds, border_top, top_pts, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5, true)
+    }
+    if bb > 0.0 && border_bottom.style == BorderStyle.Solid && border_bottom.color.a == 255u8 && lr_opaque {
+        let bh = std.f64.min(bb, std.f64.max(0.0, rect.h - bt))
+        if bh > 0.0 {
+            cmds.push(DrawCommand.FillRect {
+                rect: Rect { x: x0, y: y1 - bh, w: rect.w, h: bh }
+                radii: CornerRadii.zero()
+                color: border_bottom.color
+            })
+        }
+    } else {
+        let bot_pts: [(f64, f64); 4] = [(x0, y1), (x1, y1), (x1 - br, y1 - bb), (x0 + bl, y1 - bb)]
+        emit_border_miter_side(mut cmds, border_bottom, bot_pts, x0, y1 - bb * 0.5, x1, y1 - bb * 0.5, false)
+    }
     let left_pts: [(f64, f64); 4] = [(x0, y0), (x0, y1), (x0 + bl, y1 - bb), (x0 + bl, y0 + bt)]
     emit_border_miter_side(mut cmds, border_left, left_pts, x0 + bl * 0.5, y0, x0 + bl * 0.5, y1, true)
     let right_pts: [(f64, f64); 4] = [(x1, y0), (x1, y1), (x1 - br, y1 - bb), (x1 - br, y0 + bt)]
@@ -10109,9 +10131,11 @@ priv enum PaintTask {
         filter_cmd_start: u64 = 0u64
         has_filter: bool = false
         filter_sid: u32 = 0u32
+        img_color_filtered: bool = false
         hoisted_clip_count: u32 = 0u32
         pushed_line_baseline: bool = false
         pushed_bg_clip_text: bool = false
+        pushed_padded_inline_top: bool = false
         is_collapsed_cell: bool
         is_table_box: bool
         border_top: BorderSide
@@ -10131,6 +10155,150 @@ priv fn box_z_index(b: LayoutBox, extras: [LayoutExtra]) -> i32 {
         }
     }
     Z_INDEX_AUTO
+}
+
+priv fn subtree_has_non_normal_blend(b: LayoutBox, style_pool: StylePool, depth: u32) -> bool {
+    if depth > 48u32 { return true }
+    for ci in 0..b.children.len() {
+        let ch = b.children[ci]
+        let csid = ch.style_id.to_u64()
+        if csid < style_pool.styles.len() {
+            if style_pool.styles[csid].mix_blend_mode != BlendMode.Normal {
+                return true
+            }
+        }
+        if subtree_has_non_normal_blend(ch, style_pool, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn paint_border_image_slice_piece(
+    mut cmds: Vec<DrawCommand>,
+    dst: Rect,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    a_coef: f64,
+    b_coef: f64,
+    c_coef: f64,
+    grad: LinearGradient,
+) -> () {
+    if dst.w <= 0.001 || dst.h <= 0.001 { return }
+    let aa = a_coef * (u1 - u0) / dst.w
+    let bb = b_coef * (v1 - v0) / dst.h
+    let t0 = a_coef * u0 + b_coef * v0 + c_coef
+    let l2 = aa * aa + bb * bb
+    if l2 < 1.0e-12 {
+        // Constant color across this corner/edge slice
+        let t_clamped = std.f64.clamp(t0, 0.0, 1.0)
+        let col = if grad.stops.is_empty() {
+            Color.transparent()
+        } else {
+            let s0 = grad.stops[0u64]
+            let s1 = grad.stops[grad.stops.len() - 1u64]
+            let r = (s0.color.r.to_f64() + (s1.color.r.to_f64() - s0.color.r.to_f64()) * t_clamped + 0.5).to_u8()
+            let g = (s0.color.g.to_f64() + (s1.color.g.to_f64() - s0.color.g.to_f64()) * t_clamped + 0.5).to_u8()
+            let b = (s0.color.b.to_f64() + (s1.color.b.to_f64() - s0.color.b.to_f64()) * t_clamped + 0.5).to_u8()
+            let a = (s0.color.a.to_f64() + (s1.color.a.to_f64() - s0.color.a.to_f64()) * t_clamped + 0.5).to_u8()
+            Color.rgba(r, g, b, a)
+        }
+        cmds.push(DrawCommand.FillRect { rect: dst, radii: CornerRadii.zero(), color: col })
+        return
+    }
+    let gx1 = dst.x - (t0 / l2) * aa
+    let gy1 = dst.y - (t0 / l2) * bb
+    let gx2 = dst.x + ((1.0 - t0) / l2) * aa
+    let gy2 = dst.y + ((1.0 - t0) / l2) * bb
+    let lg = LinearGradient {
+        angle_deg: grad.angle_deg
+        stops: grad.stops.clone()
+        repeating: grad.repeating
+        corner_dir: 0u8
+        has_coords: true
+        x1: gx1
+        y1: gy1
+        x2: gx2
+        y2: gy2
+    }
+    cmds.push(DrawCommand.FillLinearGradient { rect: dst, radii: CornerRadii.zero(), gradient: move lg })
+}
+
+priv fn paint_border_image_linear_gradient(
+    mut cmds: Vec<DrawCommand>,
+    paint_r: Rect,
+    b_edges: EdgeValues,
+    big: LinearGradient,
+    slice_val: f64,
+    slice_is_pct: bool,
+) -> () {
+    let w = paint_r.w
+    let h = paint_r.h
+    if w <= 0.01 || h <= 0.01 { return }
+    let bt = b_edges.top
+    let br = b_edges.right
+    let bb = b_edges.bottom
+    let bl = b_edges.left
+    if bt <= 0.0 && br <= 0.0 && bb <= 0.0 && bl <= 0.0 { return }
+    let sx = if slice_is_pct { w * (slice_val / 100.0) } else { slice_val * 0.75 }
+    let sy = if slice_is_pct { h * (slice_val / 100.0) } else { slice_val * 0.75 }
+    // When slice covers the whole box (>= 50% or >= 100%), paint un-sliced gradient clipped to frame
+    if sx >= w * 0.499 && sy >= h * 0.499 {
+        let inner_r = inset_background_rect(paint_r, b_edges)
+        let frame_ops: Vec<PathOp> = [
+            PathOp.MoveTo { x: paint_r.x, y: paint_r.y },
+            PathOp.LineTo { x: paint_r.x + paint_r.w, y: paint_r.y },
+            PathOp.LineTo { x: paint_r.x + paint_r.w, y: paint_r.y + paint_r.h },
+            PathOp.LineTo { x: paint_r.x, y: paint_r.y + paint_r.h },
+            PathOp.Close,
+            PathOp.MoveTo { x: inner_r.x, y: inner_r.y },
+            PathOp.LineTo { x: inner_r.x + inner_r.w, y: inner_r.y },
+            PathOp.LineTo { x: inner_r.x + inner_r.w, y: inner_r.y + inner_r.h },
+            PathOp.LineTo { x: inner_r.x, y: inner_r.y + inner_r.h },
+            PathOp.Close,
+        ]
+        cmds.push(DrawCommand.SaveState)
+        cmds.push(DrawCommand.ClipPath { ops: move frame_ops, fill_rule: FillRule.EvenOdd })
+        cmds.push(DrawCommand.FillLinearGradient { rect: paint_r, radii: CornerRadii.zero(), gradient: big.clone() })
+        cmds.push(DrawCommand.RestoreState)
+        return
+    }
+    // Exact 9-slice CSS border-image for linear-gradient (top-down source coordinates u in [0..w], v in [0..h]):
+    // CSS angle: 0deg = up (0, -1), 90deg = right (+1, 0), 180deg = down (0, +1).
+    let dx = 0.0
+    let dy = 0.0
+    if big.corner_dir >= 1u8 && big.corner_dir <= 4u8 {
+        let diag = std.f64.hypot(w, h)
+        let ux = if diag > 1.0e-9 { h / diag } else { 0.7071067811865475 }
+        let uy = if diag > 1.0e-9 { w / diag } else { 0.7071067811865475 }
+        dx = if big.corner_dir <= 2u8 { ux } else { -ux }
+        dy = if big.corner_dir == 1u8 || big.corner_dir == 4u8 { -uy } else { uy }
+    } else {
+        let rad = big.angle_deg * (std.f64.PI / 180.0)
+        dx = std.f64.sin(rad)
+        dy = -std.f64.cos(rad)
+    }
+    let full_len = w * std.f64.abs(dx) + h * std.f64.abs(dy)
+    if full_len <= 1.0e-6 { return }
+    let a_coef = dx / full_len
+    let b_coef = dy / full_len
+    let c_coef = 0.5 - (w * 0.5 * dx + h * 0.5 * dy) / full_len
+    let sx_c = std.f64.clamp(sx, 0.001, w * 0.5)
+    let sy_c = std.f64.clamp(sy, 0.001, h * 0.5)
+    let mw = std.f64.max(0.0, w - bl - br)
+    let mh = std.f64.max(0.0, h - bt - bb)
+    // 4 corners
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x, y: paint_r.y, w: bl, h: bt }, 0.0, 0.0, sx_c, sy_c, a_coef, b_coef, c_coef, big)
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x + w - br, y: paint_r.y, w: br, h: bt }, w - sx_c, 0.0, w, sy_c, a_coef, b_coef, c_coef, big)
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x, y: paint_r.y + h - bb, w: bl, h: bb }, 0.0, h - sy_c, sx_c, h, a_coef, b_coef, c_coef, big)
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x + w - br, y: paint_r.y + h - bb, w: br, h: bb }, w - sx_c, h - sy_c, w, h, a_coef, b_coef, c_coef, big)
+    // 4 edges
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x + bl, y: paint_r.y, w: mw, h: bt }, sx_c, 0.0, w - sx_c, sy_c, a_coef, b_coef, c_coef, big)
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x + bl, y: paint_r.y + h - bb, w: mw, h: bb }, sx_c, h - sy_c, w - sx_c, h, a_coef, b_coef, c_coef, big)
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x, y: paint_r.y + bt, w: bl, h: mh }, 0.0, sy_c, sx_c, h - sy_c, a_coef, b_coef, c_coef, big)
+    paint_border_image_slice_piece(mut cmds, Rect { x: paint_r.x + w - br, y: paint_r.y + bt, w: br, h: mh }, w - sx_c, sy_c, w, h - sy_c, a_coef, b_coef, c_coef, big)
 }
 
 priv fn is_paint_barrier_style(st: ComputedStyle, z: i32) -> bool {
@@ -11396,7 +11564,17 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
             DrawCommand.SaveState => out.push(DrawCommand.SaveState)
             DrawCommand.RestoreState => out.push(DrawCommand.RestoreState)
             DrawCommand.Transform { matrix } => { if out.len() < limit { out.push(DrawCommand.Transform { matrix }) } }
-            DrawCommand.ClipRect { rect, radii } => { if out.len() < limit { out.push(DrawCommand.ClipRect { rect, radii }) } }
+            DrawCommand.ClipRect { rect, radii } => {
+                if out.len() < limit {
+                    if blur > 0.25 {
+                        let pad = blur * 3.0
+                        let er = Rect { x: rect.x - pad, y: rect.y - pad, w: rect.w + pad * 2.0, h: rect.h + pad * 2.0 }
+                        out.push(DrawCommand.ClipRect { rect: er, radii: CornerRadii.zero() })
+                    } else {
+                        out.push(DrawCommand.ClipRect { rect, radii })
+                    }
+                }
+            }
             DrawCommand.ClipPath { ops, fill_rule } => { if out.len() < limit { out.push(DrawCommand.ClipPath { ops: ops.clone(), fill_rule }) } }
             DrawCommand.FillRect { rect, radii, color } => {
                 if !color.is_transparent() && out.len() < limit {
@@ -11577,7 +11755,7 @@ priv fn apply_perspective_3d_to_cmds(
     }
 }
 
-priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [FilterOp]) -> () {
+priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [FilterOp], img_color_filtered: bool = false) -> () {
     if filters.is_empty() || start_idx >= cmds.len() { return }
     let sub: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len() - start_idx)
     while cmds.len() > start_idx {
@@ -11676,10 +11854,10 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
             _ => {
                 apply_color_filter_to_cmds(mut cur, op)
                 // F-PNT-1: Apply PDF blend-mode color filters to raster DrawImage commands
-                // (works for both JPEG passthrough and PNG without re-decoding pixels!).
-                let has_img = for ci in 0..cur.len() {
+                // only when pixel-level Rec.709 color filtering was not already applied at decode time.
+                let has_img = !img_color_filtered && (for ci in 0..cur.len() {
                     if cur[ci] is DrawCommand.DrawImage { .. } { break true }
-                } else { false }
+                } else { false })
                 if has_img {
                     let next_cur: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cur.len() + 6u64)
                     for c in move cur {
@@ -11879,6 +12057,7 @@ priv fn run_paint_stack(
     let deferred_collapsed: Vec<(Rect, BorderSide, BorderSide, BorderSide, BorderSide)> = []
     let deferred_collapsed_rows: Vec<DeferredCollapsedRow> = []
     let line_baseline_stack: Vec<f64> = []
+    let padded_inline_top_stack: Vec<f64> = []
     let bg_clip_text_depth: u32 = 0u32
     // Clip bounds (in the current local coordinates) in force inside each box being painted:
     // one entry per Enter that pushes an Exit, popped by that Exit.
@@ -11923,7 +12102,7 @@ priv fn run_paint_stack(
                 }
                 let opacity_v = style_pool.styles[sid].opacity
                 let blend_v = style_pool.styles[sid].mix_blend_mode
-                let iso_v = style_pool.styles[sid].isolation_isolate
+                let iso_v = style_pool.styles[sid].isolation_isolate && subtree_has_non_normal_blend(b, style_pool, 0u32)
                 let pushed_blend = blend_v != BlendMode.Normal || (iso_v && opacity_v >= 0.999)
                 let pushed_opacity = !pushed_blend && opacity_v < 0.999
                 if pushed_blend {
@@ -11974,6 +12153,14 @@ priv fn run_paint_stack(
                 let pushed_transform = false
                 let is_pure_translate = false
                 if raw_has_transform {
+                    // Blink paints non-inline transformed layers at their local rounded CSS-px size
+                    // rather than snapping top/bottom independently (which can drop 1px on fractional pt sizes).
+                    paint_r = Rect {
+                        x: paint_r.x
+                        y: paint_r.y
+                        w: blink_snap_px_pt(box_paint_raw.w)
+                        h: blink_snap_px_pt(box_paint_raw.h)
+                    }
                     if extract_perspective_3d(style_pool.styles[sid]) is .Some((pd, prx, pry)) {
                         has_persp_3d = true
                         persp_cmd_start = cmds.len()
@@ -12012,6 +12199,16 @@ priv fn run_paint_stack(
                 let filter_cmd_start = cmds.len()
                 let pushed_line_baseline = false
                 let pushed_bg_clip_text = false
+                let pushed_padded_inline_top = false
+                if !pushed_transform && b.kind == BoxKind.Inline {
+                    let b_pad_e = edge_pool.edges[b.edges_id.to_u64()]
+                    if b_pad_e.padding.top > 0.0 {
+                        let pad_top_lu = blink_layout_unit_trunc_pt(b_pad_e.padding.top)
+                        let bdr_top_lu = blink_layout_unit_trunc_pt(b_pad_e.border.top)
+                        padded_inline_top_stack.push(paint_r.y + bdr_top_lu + pad_top_lu)
+                        pushed_padded_inline_top = true
+                    }
+                }
                 if b.kind == BoxKind.TextLine && b.line_baseline > LINE_NONE {
                     line_baseline_stack.push(b.rect.y + b.line_baseline)
                     pushed_line_baseline = true
@@ -12068,7 +12265,7 @@ priv fn run_paint_stack(
                             style_pool, extras.view_of(),
                         )
                     } else if clip == BackgroundClip.Text {
-                        // PNT-12: background-clip: text paints box background through glyph outlines via PDF `7 Tr`
+                        // PNT-12: background-clip: text paints box background through glyph outlines
                         let clip_runs: Vec<TextRun> = []
                         collect_box_text_runs_for_clip(b, edge_pool, run_pool, fonts, pushed_transform, mut clip_runs, 0u32)
                         if !clip_runs.is_empty() {
@@ -12113,9 +12310,16 @@ priv fn run_paint_stack(
                                 box_paint_raw, edges, radii, bg_r, bg_rad, false,
                             )
                             cmds.push(DrawCommand.RestoreState)
-                            for di in 0..dec_rects.len() {
-                                cmds.push(DrawCommand.SaveState)
-                                cmds.push(DrawCommand.ClipRect { rect: dec_rects[di], radii: CornerRadii.zero() })
+                            if !dec_rects.is_empty() {
+                                let dec_mask: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(dec_rects.len())
+                                for di in 0..dec_rects.len() {
+                                    dec_mask.push(DrawCommand.FillRect {
+                                        rect: dec_rects[di]
+                                        radii: CornerRadii.zero()
+                                        color: Color.black()
+                                    })
+                                }
+                                cmds.push(DrawCommand.BeginSoftMask { is_alpha: true, mask_cmds: move dec_mask })
                                 if !style_pool.styles[sid].background_color.is_transparent() {
                                     cmds.push(DrawCommand.FillRect {
                                         rect: bg_r
@@ -12128,7 +12332,7 @@ priv fn run_paint_stack(
                                     if has_extra { b.extra_id } else { BOX_EXTRA_NONE }, extras.view_of(),
                                     box_paint_raw, edges, radii, bg_r, bg_rad, false,
                                 )
-                                cmds.push(DrawCommand.RestoreState)
+                                cmds.push(DrawCommand.EndSoftMask)
                             }
                         }
                     } else {
@@ -12230,28 +12434,12 @@ priv fn run_paint_stack(
                     } else {
                         paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
                     }
-                    // F-PNT-2: border-image linear-gradient clipped to the border frame (even-odd outer minus inner).
+                    // F-PNT-2: border-image linear-gradient with CSS 9-slice support.
                     if st.border_image_gradient is .Some(big) {
                         let b_edges = edge_pool.edges[b.edges_id.to_u64()].border
-                        if b_edges.top > 0.0 || b_edges.right > 0.0 || b_edges.bottom > 0.0 || b_edges.left > 0.0 {
-                            let inner_r = inset_background_rect(paint_r, b_edges)
-                            let frame_ops: Vec<PathOp> = [
-                                PathOp.MoveTo { x: paint_r.x, y: paint_r.y },
-                                PathOp.LineTo { x: paint_r.x + paint_r.w, y: paint_r.y },
-                                PathOp.LineTo { x: paint_r.x + paint_r.w, y: paint_r.y + paint_r.h },
-                                PathOp.LineTo { x: paint_r.x, y: paint_r.y + paint_r.h },
-                                PathOp.Close,
-                                PathOp.MoveTo { x: inner_r.x, y: inner_r.y },
-                                PathOp.LineTo { x: inner_r.x + inner_r.w, y: inner_r.y },
-                                PathOp.LineTo { x: inner_r.x + inner_r.w, y: inner_r.y + inner_r.h },
-                                PathOp.LineTo { x: inner_r.x, y: inner_r.y + inner_r.h },
-                                PathOp.Close,
-                            ]
-                            cmds.push(DrawCommand.SaveState)
-                            cmds.push(DrawCommand.ClipPath { ops: move frame_ops, fill_rule: FillRule.EvenOdd })
-                            cmds.push(DrawCommand.FillLinearGradient { rect: paint_r, radii: CornerRadii.zero(), gradient: big.clone() })
-                            cmds.push(DrawCommand.RestoreState)
-                        }
+                        paint_border_image_linear_gradient(
+                            mut cmds, paint_r, b_edges, big, st.border_image_slice, st.border_image_slice_is_pct,
+                        )
                     }
                 }
                 // Hoisted text already sits inside its box's clip.
@@ -12337,7 +12525,6 @@ priv fn run_paint_stack(
                             if st.has_own_decoration() { decorations.push(source) }
                             source = st.decoration_parent
                         }
-                        let box_e = edge_pool.edges[b.edges_id.to_u64()]
                         let rs = b.run_start.to_u64()
                         let rl = b.run_len.to_u64()
                         for ri in 0..rl {
@@ -12353,9 +12540,14 @@ priv fn run_paint_stack(
                             // (Round(line_top) + Floor(asc + half_leading)), preserving fractional
                             // sub/sup shifts and padded inline <code> span baselines.
                             if !pushed_transform && fonts.is_truetype(run.font_id) {
-                                if b.kind == BoxKind.Inline && box_e.padding.top > 0.0 {
-                                    let asc = fonts.ascent_pt(run.font_id, run.font_size)
-                                    run.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
+                                if b.kind == BoxKind.Inline && !padded_inline_top_stack.is_empty() {
+                                    // Match Blink InlineBoxPainter: baseline = snapped_top + LayoutUnit(border+padding) + round(ascent_px).
+                                    let m = fonts.metrics(run.font_id)
+                                    let upem = if m.units_per_em > 0 { m.units_per_em.to_f64() } else { 1000.0 }
+                                    let fs_px = run.font_size * (96.0 / 72.0)
+                                    let asc_fixed = std.f64.floor((m.ascent.to_f64() * 65536.0) / upem) / 65536.0
+                                    let asc_pt = std.f64.floor(fs_px * asc_fixed + 0.5) * 0.75
+                                    run.y = padded_inline_top_stack[padded_inline_top_stack.len() - 1u64] + asc_pt
                                 } else if run.snap_y {
                                     run.y = blink_snap_px_pt(run.y)
                                 }
@@ -12567,9 +12759,11 @@ priv fn run_paint_stack(
                     filter_cmd_start
                     has_filter
                     filter_sid: b.style_id
+                    img_color_filtered: has_extra && extras[b.extra_id.to_u64()].img_color_filtered
                     hoisted_clip_count
                     pushed_line_baseline
                     pushed_bg_clip_text
+                    pushed_padded_inline_top
                     is_collapsed_cell: is_collapsed_cell && !runs_only
                     is_table_box
                     border_top: style_pool.styles[sid].border_top
@@ -12633,9 +12827,11 @@ priv fn run_paint_stack(
                 filter_cmd_start,
                 has_filter,
                 filter_sid,
+                img_color_filtered,
                 hoisted_clip_count,
                 pushed_line_baseline,
                 pushed_bg_clip_text,
+                pushed_padded_inline_top,
                 is_collapsed_cell,
                 is_table_box,
                 border_top,
@@ -12653,6 +12849,9 @@ priv fn run_paint_stack(
                 }
                 if pushed_bg_clip_text && bg_clip_text_depth > 0u32 {
                     bg_clip_text_depth -= 1u32
+                }
+                if pushed_padded_inline_top && !padded_inline_top_stack.is_empty() {
+                    let _: Option<f64> = try { .Some(padded_inline_top_stack.pop()?) } catch { std.NotFound { .. } => .None }
                 }
                 if visible && rect.w > 0.0 && rect.h > 0.0 {
                     if is_collapsed_cell {
@@ -12700,7 +12899,7 @@ priv fn run_paint_stack(
                     })
                 }
                 if has_filter {
-                    apply_css_filters(mut cmds, filter_cmd_start, style_pool.styles[filter_sid.to_u64()].filters.view_of())
+                    apply_css_filters(mut cmds, filter_cmd_start, style_pool.styles[filter_sid.to_u64()].filters.view_of(), img_color_filtered)
                 }
                 if pushed_clip_path {
                     cmds.push(DrawCommand.RestoreState)
