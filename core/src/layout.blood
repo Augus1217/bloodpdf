@@ -257,6 +257,14 @@ priv struct FloatExclusion {
 
 priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
+// Size of the lines that a clamp leaves out, and the bounds of the boxes in them.
+@derive(Copy)
+priv struct ClampedLines {
+    w: f64 = 0.0
+    h: f64 = 0.0
+    boxes: Option<Rect> = .None
+}
+
 priv struct LayoutState {
     print_reflow: bool = false
     in_block_fragmentation: bool = false
@@ -291,10 +299,8 @@ priv struct LayoutState {
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
     measure_attr: str = ""
-    // Size of the lines of the current block that a clamp leaves out.
-    clamped_w: f64 = 0.0
-    clamped_h: f64 = 0.0
-    clamped_boxes: Option<Rect> = .None
+    // What a clamp leaves out of the current block.
+    clamped: ClampedLines = ClampedLines {}
     // Bounds of the positioned boxes left out because they are clipped away.
     culled: Option<Rect> = .None
     active_containers: Vec<ActiveContainer> = []
@@ -2572,6 +2578,18 @@ priv fn mark_measured(mut state: LayoutState, mut b: LayoutBox, node_id: u32) ->
     if state.measure_attr.is_empty() || node_id == DOM_NONE || state.dom.node_get_attr(node_id, state.measure_attr).is_none() { return }
     let i = box_measure_ensure(mut b, mut state.edges)
     state.edges.measures[i].node = node_id
+}
+
+// Lines that a clamp leaves out follow the last line, at `y`.
+@inline(never)
+priv fn note_clamped_lines(mut state: LayoutState, mut b: LayoutBox, node_id: u32, x: f64, y: f64, flow_w: f64) -> () {
+    let c = state.clamped
+    let rtl = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()].direction == Direction.Rtl
+    let i = box_measure_ensure(mut b, mut state.edges)
+    state.edges.measures[i].content = .Some(Rect { x: x + (if rtl { flow_w - c.w } else { 0.0 }), y, w: c.w, h: c.h })
+    if c.boxes is .Some(r) {
+        state.edges.measures[i].culled = .Some(join_bounds(state.edges.measures[i].culled, Rect { x: x + r.x, y: y + r.y, w: r.w, h: r.h }))
+    }
 }
 
 // Like box_extra_ensure, for what only measuring needs.
@@ -9259,20 +9277,10 @@ priv fn layout_inline_atoms_with_mut_floats(
     let strut_top = block_ascent + strut_asc_lead
     let strut_bot = block_descent + strut_desc_lead
     if clamp_truncated && !state.measure_attr.is_empty() {
-        for li in total_lines..total_lines_all {
-            let (ls, le, hard_brk, line_l, band_w, _, hard_brk_lh) = line_ranges[li]
-            let band_l = line_l - container_x
-            let lm = measure_line_atoms(
-                fonts, src_atoms.view_of(), placed.view_of(), ls, le, 0.0,
-                strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
-            )
-            let is_last = hard_brk || li + 1u64 == total_lines_all
-            let align = resolve_line_align(bs_text_align, bs_text_align_last, is_last, block_base_rtl)
-            let justify = align == TextAlign.Justify && (!is_last || bs_text_align_last == TextAlignLast.Justify)
-            measure_left_out_boxes(mut state, fonts, src_atoms.view_of(), placed[ls..le], lm, max_width, band_l, band_w, align, justify, block_base_rtl)
-            state.clamped_w = std.f64.max(state.clamped_w, lm.width + (if block_base_rtl { 0.0 } else { band_l }))
-            state.clamped_h += std.f64.max(lm.box_h, lm.top + lm.bottom)
-        }
+        measure_left_out_lines(
+            mut state, fonts, src_atoms.view_of(), placed.view_of(), line_ranges[total_lines..total_lines_all], container_x, max_width,
+            strut_top, strut_bot, block_lh, may_justify, bs_text_align, bs_text_align_last, block_base_rtl,
+        )
     }
     let sub_shift_pt = bs_font_size * 0.2 + 0.75
     let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
@@ -10367,8 +10375,29 @@ priv fn resolve_line_align(align: TextAlign, last: TextAlignLast, is_last: bool,
     resolve_text_align(line, rtl)
 }
 
-// Notes how far the inline boxes and their content reach in a line that a clamp leaves out.
+// Notes the size of the lines that a clamp leaves out.
 @inline(never)
+priv fn measure_left_out_lines(
+    mut state: LayoutState, fonts: FontRegistry, atoms: [InlineAtom], placed: [u64], lines: [(u64, u64, bool, f64, f64, f64, f64)],
+    container_x: f64, max_width: f64, strut_top: f64, strut_bot: f64, block_lh: f64, may_justify: bool,
+    text_align: TextAlign, text_align_last: TextAlignLast, rtl: bool,
+) -> () {
+    for li in 0..lines.len() {
+        let (ls, le, hard_brk, line_l, band_w, _, hard_brk_lh) = lines[li]
+        let band_l = line_l - container_x
+        let lm = measure_line_atoms(
+            fonts, atoms, placed, ls, le, 0.0, strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
+        )
+        let is_last = hard_brk || li + 1u64 == lines.len()
+        let align = resolve_line_align(text_align, text_align_last, is_last, rtl)
+        let justify = align == TextAlign.Justify && (!is_last || text_align_last == TextAlignLast.Justify)
+        measure_left_out_boxes(mut state, fonts, atoms, placed[ls..le], lm, max_width, band_l, band_w, align, justify, rtl)
+        state.clamped.w = std.f64.max(state.clamped.w, lm.width + (if rtl { 0.0 } else { band_l }))
+        state.clamped.h += std.f64.max(lm.box_h, lm.top + lm.bottom)
+    }
+}
+
+// Notes how far the inline boxes and their content reach in a line that a clamp leaves out.
 priv fn measure_left_out_boxes(
     mut state: LayoutState, fonts: FontRegistry, atoms: [InlineAtom], line: [u64], lm: LineAtomMetrics,
     max_width: f64, band_l: f64, band_w: f64, align: TextAlign, justify: bool, rtl: bool,
@@ -10377,7 +10406,7 @@ priv fn measure_left_out_boxes(
     if !has_box { return }
     let run_mark = state.runs.mark()
     let extras_mark = state.extras.len()
-    let top = state.clamped_h
+    let top = state.clamped.h
     let ctx = LineEmitCtx {
         cur_y: top, line_h: std.f64.max(lm.box_h, lm.top + lm.bottom), baseline_y: top + lm.top, band_l, avail_line_w: band_w,
         max_width, bs_font_size: 0.0, sub_shift_pt: 0.0, super_shift_pt: 0.0, line_has_sub_sup: false, do_ellipsis: false,
@@ -10416,7 +10445,7 @@ priv fn measure_left_out_boxes(
         }
     }
     for b in boxes {
-        state.clamped_boxes = join_child_bounds(state.clamped_boxes, b, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts)
+        state.clamped.boxes = join_child_bounds(state.clamped.boxes, b, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts)
     }
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
@@ -14420,9 +14449,7 @@ priv struct BlockFrame {
     contents_resume: Vec<u32> = []
     contents_node_stack: Vec<u32> = []
     prev_line_clamp: i32 = -1i32
-    prev_clamped_w: f64 = 0.0
-    prev_clamped_h: f64 = 0.0
-    prev_clamped_boxes: Option<Rect> = .None
+    prev_clamped: ClampedLines = ClampedLines {}
     allow_lazy_descendant: bool = false
     child_saved_target_ref: bool = false
     pushed_line_clamp: bool = false
@@ -15050,17 +15077,14 @@ priv fn push_block_frame_or_leaf(
         escaped_floats: []
         pushed_container
         prev_line_clamp
-        prev_clamped_w: state.clamped_w
-        prev_clamped_h: state.clamped_h
-        prev_clamped_boxes: std.mem.take(mut state.clamped_boxes)
+        prev_clamped: state.clamped
         pushed_line_clamp
         parent_first_line_sid
         parent_first_letter_sid
         slotted_summary_id
         allow_lazy_descendant
     })
-    state.clamped_w = 0.0
-    state.clamped_h = 0.0
+    state.clamped = ClampedLines {}
 }
 
 priv fn avoids_floats(state: LayoutState, cid: u32, cs_disp: Display) -> bool {
@@ -16568,12 +16592,6 @@ priv fn layout_block_push_into(
             push_box(mut frame.children_boxes, move lb)
         }
 
-        // Lines that a clamp leaves out follow the last line.
-        let clamped: Option<Rect> = if state.clamped_h > 0.0 {
-            let rtl = state.styled.pool.styles[state.styled.node_style_id(frame.node_id).to_u64()].direction == Direction.Rtl
-            let left = if rtl { frame.setup.flow_w - state.clamped_w } else { 0.0 }
-            .Some(Rect { x: frame.setup.content_x + left, y: frame.cursor_y, w: state.clamped_w, h: state.clamped_h })
-        } else { .None }
         let saved_d = state.layout_depth
         state.layout_depth = saved_d + frames.len().to_u32()
         if !frames.is_empty() {
@@ -16614,22 +16632,15 @@ priv fn layout_block_push_into(
                 state.extras[eidx].fieldset_legend_gap_x1 = frame.fieldset_gap_x1
             }
         }
-        if clamped.is_some() {
+        if state.clamped.h > 0.0 {
             let kin = if frames.is_empty() { out.view_of_mut() } else { frames[frames.len() - 1u64].children_boxes.view_of_mut() }
-            let i = box_measure_ensure(mut kin[kin.len() - 1u64], mut state.edges)
-            state.edges.measures[i].content = clamped
-            if state.clamped_boxes is .Some(r) {
-                let at = Rect { x: frame.setup.content_x + r.x, y: frame.cursor_y + r.y, w: r.w, h: r.h }
-                state.edges.measures[i].culled = .Some(join_bounds(state.edges.measures[i].culled, at))
-            }
+            note_clamped_lines(mut state, mut kin[kin.len() - 1u64], frame.node_id, frame.setup.content_x, frame.cursor_y, frame.setup.flow_w)
         }
         state.layout_depth = saved_d
         if frame.pushed_line_clamp {
             state.line_clamp_remaining = frame.prev_line_clamp
         }
-        state.clamped_w = frame.prev_clamped_w
-        state.clamped_h = frame.prev_clamped_h
-        state.clamped_boxes = frame.prev_clamped_boxes
+        state.clamped = frame.prev_clamped
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
     }
@@ -20019,6 +20030,12 @@ priv fn layout_grid_box(
     b
 }
 
+// Where the tracks of a grid start, and the length from there to the end of the last one.
+priv fn track_span(at: [f64], sizes: [f64]) -> (f64, f64) {
+    let last = at.len() - 1u64
+    (at[0], at[last] + sizes[last] - at[0])
+}
+
 priv fn layout_grid_box_impl(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -21188,13 +21205,10 @@ priv fn layout_grid_box_impl(
         box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
     if !state.measure_attr.is_empty() && num_cols > 0u64 {
+        let (x, w) = track_span(col_x.view_of(), col_w.view_of())
+        let (y, h): (f64, f64) = if num_rows > 0u64 { track_span(row_y.view_of(), row_h.view_of()) } else { (border.top + pad.top, 0.0) }
         let i = box_measure_ensure(mut res_grid, mut state.edges)
-        state.edges.measures[i].content = .Some(Rect {
-            x: col_x[0]
-            y: if num_rows > 0u64 { row_y[0] } else { border.top + pad.top }
-            w: col_x[num_cols - 1u64] + col_w[num_cols - 1u64] - col_x[0]
-            h: if num_rows > 0u64 { row_y[num_rows - 1u64] + row_h[num_rows - 1u64] - row_y[0] } else { 0.0 }
-        })
+        state.edges.measures[i].content = .Some(Rect { x, y, w, h })
     }
     counters_exit_node(mut state, prev_cdepth)
     exit_container_if_needed(mut state, pushed_container)
