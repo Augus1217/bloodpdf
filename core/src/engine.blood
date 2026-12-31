@@ -532,17 +532,12 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if r.options.templates_need_writer_objects() {
-        r.parser.disable_streaming()
-        return
-    }
     // The rows of the <tbody> after this batch: its last row here is no :last-child.
     let more_rows = r.parser.rows_after_batch()
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
-        // The direct writer cannot allocate shading resources for deferred
-        // margin boxes or handle GCPM multi-pass features (footnotes, running elements, :nth()).
+        // GCPM multi-pass features (footnotes, running elements, :nth()) are handled in Phase 3.
         for rule in sheet.page_rules {
             if rule.has_nth || rule.footnote_area.is_some() || rule.reset_footnote_counter {
                 r.parser.disable_streaming()
@@ -555,22 +550,12 @@ priv fn sr_process_batch(
                         return
                     }
                 }
-                for layer in mb.backgrounds {
-                    if !layer.gradient.is_empty() {
-                        r.parser.disable_streaming()
-                        return
-                    }
-                }
             }
         }
         // Also check CSS rules for float: footnote / position: running(...) / target-counter(..., page)
-        let declares_fixed = false
         for rule in sheet.rules {
             for decl in rule.declarations {
                 let dn = decl.property
-                if dn == "position" && std.text.eq_ignore_ascii_case(decl.value.trim(), "fixed") {
-                    declares_fixed = true
-                }
                 if (dn == "float" && std.text.eq_ignore_ascii_case(decl.value.trim(), "footnote"))
                     || (dn == "position" && std.text.ascii_lower_str(decl.value.trim()).starts_with("running("))
                     || (dn == "content" && (decl.value.contains("target-counter") || decl.value.contains("target-text"))) {
@@ -608,12 +593,7 @@ priv fn sr_process_batch(
                 break true
             }
         } else { false }
-        // A fixed box repeats on every page. If it comes after the table, the first pages would be
-        // written before the parser reaches it.
-        let fixed_may_follow = declares_fixed && for st in styled.pool.styles {
-            if st.position == Position.Fixed { break false }
-        } else { true }
-        if has_gcpm_styles || fixed_may_follow {
+        if has_gcpm_styles {
             r.parser.disable_streaming()
             fonts.reset_render_state()
             return

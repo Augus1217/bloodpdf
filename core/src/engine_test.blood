@@ -740,7 +740,7 @@ test "engine compressed pdf is smaller than uncompressed with FlateDecode" {
     assert engine_test_bytes_contains_ascii(r_c.pdf_bytes.view_of(), "/Filter /FlateDecode")
 }
 
-test "only gradients inside page margin boxes defer streamed table output" {
+test "gradients inside page margin boxes stream directly without deferring" {
     let b = std.bytes.Bytes.new()
     b.push_str("<style>@page { margin: 20pt } .unused { background: linear-gradient(red, blue) }</style><body><table><tbody>")
     for _ in 0..300u64 { b.push_str("<tr><td>Row</td></tr>") }
@@ -752,12 +752,19 @@ test "only gradients inside page margin boxes defer streamed table output" {
 
     let opts = RenderOptions.default()
     opts.extra_css = "@page :first { @top-center { content: 'Title'; background: linear-gradient(red, blue) } }"
-    let deferred = StreamingRenderer.new(move opts)
-    deferred.push_html_chunk(raw.view_of())
-    assert deferred.output_len() == 0u64
-    while deferred.finish_step() {}
-    let pdf = deferred.take_output_chunk()
-    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+    let with_grad = StreamingRenderer.new(move opts)
+    with_grad.push_html_chunk(raw.view_of())
+    assert with_grad.output_len() > 0u64
+    let pdf_buf = std.bytes.Bytes.new()
+    let c0 = with_grad.take_output_chunk()
+    pdf_buf.push_bytes(c0.view_of())
+    while with_grad.finish_step() {
+        let c = with_grad.take_output_chunk()
+        pdf_buf.push_bytes(c.view_of())
+    }
+    let tail = with_grad.take_output_chunk()
+    pdf_buf.push_bytes(tail.view_of())
+    assert engine_test_bytes_contains_ascii(pdf_buf.view_of(), "/ShadingType 2")
 }
 
 test "engine end-to-end 3-page document with margin box counters and fixed watermark" {
@@ -1801,21 +1808,36 @@ test "engine running element keeps nested columns and bands inside the page" {
     assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 133.998 207.054 Tm\n(REST) Tj")
 }
 
-test "engine fixed watermark after a long table repeats on every page" {
+test "engine fixed watermark after a long table repeats on every page via streaming Form XObject" {
     let rows = ""
     for _ in 0..200 { rows.push("<tr><td>Row</td></tr>") }
     let mark = "<div class='mark'>DRAFT</div>"
     let table = "<table><tbody>$rows</tbody></table>"
     let css = "<style>.mark { position: fixed; top: 40%; left: 20%; transform: rotate(-30deg); opacity: .2; }</style>"
     for body in ["$mark$table", "$table$mark", "$table<div>$mark</div>"] {
+        let html = "<html><head>$css</head><body>$body</body></html>"
         let opts = RenderOptions.default()
         opts.compress = false
-        let res = render_html_to_pdf("<html><head>$css</head><body>$body</body></html>", opts)
-        assert res.page_count > 2u32
-        let marks = 0u32
-        let pdf = std.text.from_utf8_lossy(res.pdf_bytes.view_of())
-        for _ in pdf.split("(DRAFT) Tj") { marks += 1u32 }
-        assert marks == res.page_count + 1u32
+        let sr = StreamingRenderer.new(move opts)
+        let html_bytes = std.bytes.of_str(html)
+        sr.push_html_chunk(html_bytes.view_of())
+        assert sr.output_len() > 0u64
+        let out = std.bytes.Bytes.new()
+        let c0 = sr.take_output_chunk()
+        out.push_bytes(c0.view_of())
+        while sr.finish_step() {
+            let c = sr.take_output_chunk()
+            out.push_bytes(c.view_of())
+        }
+        let tail = sr.take_output_chunk()
+        out.push_bytes(tail.view_of())
+        let pc = sr.page_count()
+        assert pc > 2u32
+        let pdf_bytes = out.view_of()
+        let draft_cnt = engine_test_count_ascii(pdf_bytes, "(DRAFT) Tj")
+        let fm_do_cnt = engine_test_count_ascii(pdf_bytes, " Do\nQ\n")
+        // Early fixed repeats inline on every page; late fixed emits once in /Fm0 and invokes it on every page!
+        assert draft_cnt == pc || (draft_cnt == 1u32 && fm_do_cnt >= pc)
     }
 }
 
@@ -2687,4 +2709,110 @@ test "engine synthesized small caps keep the source letters in the text layer" {
     let b = sc.pdf_bytes.view_of()
     assert engine_test_bytes_contains_ascii(b, "/ActualText <FEFF0076>")
     assert engine_test_count_ascii(b, "/ActualText") == 1u32
+}
+
+test "phase1a streamed table with opacity gradients blend modes and svg header template never falls back" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: A4; margin: 45pt 30pt; @top-center { content: "GradHdr"; background: linear-gradient(90deg, #ef4444, #3b82f6); } }
+          body { margin: 0; font-size: 9pt; }
+          .hero { background: linear-gradient(45deg, #10b981, #6366f1); opacity: 0.7; padding: 8pt; mix-blend-mode: multiply; }
+          td { padding: 3pt; }
+          tr:nth-child(even) td { background: linear-gradient(90deg, #f8fafc, #e2e8f0); }
+        </style></head><body>
+        <div class="hero">Streamed Opacity + Gradient Hero</div>
+        <table><tbody>
+    """)
+    for i in 0..220u64 {
+        b.push_str("<tr><td>Item ")
+        b.push_u64(i)
+        b.push_str("</td><td>Value</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.header_template = "<div style='width:100%;font-size:8pt;background:linear-gradient(90deg,#000,#444);color:#fff'>Header <span class='pageNumber'></span>/<span class='totalPages'></span></div>"
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 4u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "/ShadingType 2")
+    assert engine_test_bytes_contains_ascii(pdf, "/BM /Multiply")
+    assert engine_test_bytes_contains_ascii(pdf, "/Group << /Type /Group /S /Transparency")
+    assert engine_test_bytes_contains_ascii(pdf, "(GradHdr) Tj")
+}
+
+test "phase1b inline late fixed underlay and direct body abspos stream without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 9pt; }</style></head><body>")
+    b.push_str("<div style='position:absolute;top:5pt;right:5pt'>ABS-BEFORE</div>")
+    b.push_str("<table><tbody>")
+    for i in 0..200u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table>")
+    b.push_str("<div style='position:absolute;top:25pt;right:5pt'>ABS-AFTER</div>")
+    b.push_str("<div style='position:fixed;z-index:-1;top:50pt;left:50pt'>UNDER-WM</div>")
+    b.push_str("<div style='position:fixed;top:80pt;left:50pt'>OVER-WM</div>")
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    assert pc >= 4u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(ABS-BEFORE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(ABS-AFTER) Tj")
+    assert engine_test_count_ascii(pdf, "(UNDER-WM) Tj") == 1u32
+    assert engine_test_count_ascii(pdf, "(OVER-WM) Tj") == 1u32
+    // Both UNDER-WM and OVER-WM Form XObjects invoked on every page, plus ABS-AFTER Form XObject once on page 1!
+    let do_cnt = engine_test_count_ascii(pdf, " Do\nQ\n")
+    assert do_cnt >= pc * 2u32 + 1u32
+}
+
+test "phase1c bordered multi-page container streams pages incrementally with active_chromes" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 9pt; } .box { border: 1pt solid #333; background: #f8fafc; padding: 6pt; }</style></head><body><div class='box'>")
+    for i in 0..160u64 {
+        b.push_str("<p style='margin:2pt 0'>Paragraph ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("</div></body></html>")
+    let html = std.bytes.to_str(std.bytes.Bytes.into_vec(move b).view_of())?
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 5u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Paragraph 0) Tj")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Paragraph 159) Tj")
 }

@@ -100,6 +100,8 @@ pub struct LazyTableContext {
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
     edge_mru_b_id: u32
+    pub late_fixed: Vec<LayoutBox> = []
+    pub late_icb_abs: Vec<LayoutBox> = []
 }
 
 pub struct RelayoutContext {
@@ -22029,7 +22031,31 @@ priv fn layout_state_back_to_lazy_ctx(
     mut run_pool: TextRunPool,
     mut extras: Vec<LayoutExtra>,
     mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
 ) -> () {
+    if !state.pending_fixed.is_empty() {
+        let pf_list = std.mem.take(mut state.pending_fixed)
+        for pf in move pf_list {
+            push_fixed_box_from_pending(mut state, mut fonts, pf, false)
+        }
+    }
+    if !state.fixed_boxes.is_empty() {
+        let fb_list = std.mem.take(mut state.fixed_boxes)
+        for fb in move fb_list {
+            lazy.late_fixed.push(move fb)
+        }
+    }
+    if !state.pending_abs.is_empty() {
+        let root_abs: Vec<PendingAbs> = []
+        while !state.pending_abs.is_empty() {
+            let opt: Option<PendingAbs> = try { .Some(state.pending_abs.pop()?) } catch { std.NotFound { .. } => .None }
+            if opt is .Some(pa) {
+                root_abs.push(move pa)
+            }
+        }
+        let icb_rect = state.initial_cb
+        drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
+    }
     lazy.unresolved = state.unresolved
     lazy.dom = move state.dom
     lazy.warnings = move state.warnings
@@ -22143,12 +22169,18 @@ pub fn layout_lazy_table_rows_for_page(
         }
         let r_mark = state.runs.mark()
         let e_mark = state.extras.len()
+        let f_mark = state.fixed_boxes.len()
+        let pf_mark = state.pending_fixed.len()
+        let pa_mark = state.pending_abs.len()
         let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
         let rh = row_box.rect.h
         let fits = (acc_h + rh + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
         if ri > start_ri && !fits {
             state.runs.rewind(r_mark)
             state.extras.truncate(e_mark)
+            state.fixed_boxes.truncate(f_mark)
+            state.pending_fixed.truncate(pf_mark)
+            state.pending_abs.truncate(pa_mark)
             break
         }
         if ri >= 2u64 {
@@ -22164,7 +22196,7 @@ pub fn layout_lazy_table_rows_for_page(
         }
     }
     layout_state_back_to_lazy_ctx(
-        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
     out
 }
@@ -22188,7 +22220,7 @@ pub fn layout_lazy_table_row(
         lazy.sections[sec_idx].rows[ri - 2u64].cells = []
     }
     layout_state_back_to_lazy_ctx(
-        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
     row_box
 }
@@ -22482,13 +22514,27 @@ pub fn lazy_table_layout_eof_tail(
         while bsib != DOM_NONE {
             if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
                 let bsid = state.styled.node_style_id(bsib)
-                if state.styled.pool.styles[bsid.to_u64()].display != Display.None {
-                    let first_new = trailing_body.len()
-                    layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut trailing_body)
-                    for ti in first_new..trailing_body.len() {
-                        let dx = box_margin(trailing_body[ti], state.edges).left - trailing_body[ti].rect.x
-                        if std.f64.abs(dx) > 0.0001 {
-                            shift_box_tree(mut state, mut trailing_body[ti], dx, 0.0)
+                let bst = state.styled.pool.styles[bsid.to_u64()]
+                if bst.display != Display.None {
+                    if bst.position == Position.Fixed {
+                        let fb = position_absolute_box(
+                            mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+                        )
+                        state.fixed_boxes.push(move fb)
+                    } else if bst.position == Position.Absolute {
+                        let ab = position_absolute_box(
+                            mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+                        )
+                        ab.flags |= BOX_FLAG_ICB_ABS
+                        trailing_body.push(move ab)
+                    } else {
+                        let first_new = trailing_body.len()
+                        layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut trailing_body)
+                        for ti in first_new..trailing_body.len() {
+                            let dx = box_margin(trailing_body[ti], state.edges).left - trailing_body[ti].rect.x
+                            if std.f64.abs(dx) > 0.0001 {
+                                shift_box_tree(mut state, mut trailing_body[ti], dx, 0.0)
+                            }
                         }
                     }
                 }
@@ -22498,7 +22544,7 @@ pub fn lazy_table_layout_eof_tail(
     }
 
     layout_state_back_to_lazy_ctx(
-        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
     if !tfoot_top.is_empty() {
         lazy.sections[sec_idx].has_next_sec = true
