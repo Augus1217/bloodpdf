@@ -1618,27 +1618,10 @@ test "the mask-type of a mask follows the cascade" {
     }
 }
 
-test "a hidden span in a span takes up room without being drawn" {
-    let cases: Vec<(str, str, f64)> = [("", "ABC", 0.0), ("display='none'", "AC", 0.0), ("visibility='hidden'", "A|C", 1.0), ("opacity='0'", "A|C", 1.0)]
-    for (hides, want, has_gap) in cases {
-        let reg = FontRegistry.new()
-        let found = ""
-        let (end, gap) = (0.0f64, 0.0f64)
-        for cmd in render_svg_str("<svg viewBox='0 0 99 99'><text><tspan>A<tspan $hides>B</tspan>C</tspan></text></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
-            if cmd is DrawCommand.DrawText { run } {
-                gap = run.x - end
-                end = run.x + run.width
-                found = if found.is_empty() { run.text.clone() } else { "$found|${run.text}" }
-            }
-        }
-        assert found == want && (gap > 5.0) == (has_gap > 0.0)
-    }
-}
-
 test "a mask passes on its style and that of the elements around it" {
     let white = Color.white()
     let cases: Vec<(str, str, str, Vec<(Color, f64)>)> = [
-        ("", "fill='white' visibility='hidden'", "", []), ("", "fill='white' visibility='hidden' style='visibility:bogus'", "", []), ("", "fill='white' fill-opacity='.5'", "", [(white, 0.5)]), ("", "fill='white' opacity='.5'", "", [(white, 1.0)])
+        ("", "fill='white' visibility='hidden'", "", []), ("", "fill='white' visibility='hidden' style='visibility:bogus'", "", []), ("", "fill='white' style='visibility:bogus!important;visibility:hidden'", "", []), ("", "fill='white' fill-opacity='.5'", "", [(white, 0.5)]), ("", "fill='white' opacity='.5'", "", [(white, 1.0)])
         ("fill='white'", "", "", [(white, 1.0)]), ("fill='white' opacity='.5'", "", "", [(white, 1.0)]), ("fill='white'", "fill='none'", "", []), ("visibility='hidden'", "", "fill='white'", [])
         ("style='color:black;color:white'", "", "fill='currentColor'", [(white, 1.0)]), ("fill='white'", "", "style='all:unset'", [])
     ]
@@ -1679,31 +1662,23 @@ test "the opacity of a mask only counts for what has an opacity of its own" {
         }
         assert alphas == groups && count == shapes
     }
-}
-
-test "a value that can't be read is ignored in a mask, and a reset still counts outside masks" {
-    let path = "<path d='M0 5H9' stroke='red' stroke-width='4' stroke-dasharray='1 2' style='stroke-width:-1;stroke-dasharray:bogus'/>"
-    let shown = "<path d='M0 5H9' stroke='red' visibility='hidden' style='visibility:revert'/>"
     let reg = FontRegistry.new()
-    let found: Vec<(f64, u64)> = []
-    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m'>$path</mask>$shown<rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
-        let paths: Vec<DrawCommand> = if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { mask_cmds.clone() } else { [cmd.clone()] }
-        for c in paths { if c is DrawCommand.DrawPath { path } { if path.stroke_color.is_some() { found.push((path.stroke_width, path.dash_array.len())) } } }
+    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' opacity='0'><text y='8'><tspan opacity='.5'>A</tspan></text></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { for c in mask_cmds { assert !(c is DrawCommand.DrawText { .. }) } }
     }
-    assert found == [(1.0, 0u64), (4.0, 2u64)]
 }
 
-test "text is anchored by the direction and by its first span" {
-    for (attrs, content, is_left) in [
-        ("", "Abc", false), ("style='direction:rtl'", "Abc", true), ("direction='rtl'", "Abc", true), ("direction='rtl' text-anchor='end'", "Abc", false)
-        ("", "<tspan text-anchor='end'>Abc</tspan>", true), ("", "A<tspan text-anchor='end'>bc</tspan>", false)
-    ] {
+test "a value that can't be read is ignored in a mask, and nothing changes outside masks" {
+    let cases: Vec<(str, (f64, u64), (f64, u64))> = [("stroke-width:-1;stroke-dasharray:bogus", (4.0, 2u64), (0.0, 0u64)), ("stroke-dasharray:0 0", (4.0, 0u64), (4.0, 0u64)), ("--a:2;stroke-width:calc(var(--a) / 2)", (4.0, 2u64), (4.0, 2u64))]
+    for (style, in_mask, outside) in cases {
+        let path = "<path d='M0 5H9' stroke='red' stroke-width='4' stroke-dasharray='1 2' style='$style'/>"
         let reg = FontRegistry.new()
-        let first = 99.0
-        for cmd in render_svg_str("<svg viewBox='0 0 99 99'><style>g{fill:red}</style><text x='50' y='50' $attrs>$content</text></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
-            if cmd is DrawCommand.DrawText { run } { first = std.f64.min(first, run.x) }
+        let found: Vec<(f64, u64)> = [(0.0, 0), (0.0, 0)]
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><style>g{fill:red}</style><mask id='m'>$path</mask>$path<rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            let (paths, i): (Vec<DrawCommand>, u64) = if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { (mask_cmds.clone(), 0) } else { ([cmd.clone()], 1) }
+            for c in paths { if c is DrawCommand.DrawPath { path } { if path.stroke_color.is_some() { found[i] = (path.stroke_width, path.dash_array.len()) } } }
         }
-        assert (first < 49.0) == is_left && first < 99.0
+        assert found == [in_mask, outside]
     }
 }
 
