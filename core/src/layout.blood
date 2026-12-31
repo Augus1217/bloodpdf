@@ -16521,8 +16521,8 @@ priv fn grid_resolve_axis_signed(
     (0, span)
 }
 
-priv fn grid_align_stretches(eff_align: AlignItems, is_replaced: bool) -> bool {
-    eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !is_replaced)
+priv fn grid_align_stretches(eff_align: AlignItems, has_own_size: bool) -> bool {
+    eff_align == AlignItems.Stretch || (eff_align == AlignItems.Normal && !has_own_size)
 }
 
 priv fn grid_justify_stretches(eff_j: JustifyItems, is_replaced: bool) -> bool {
@@ -16732,6 +16732,7 @@ priv fn grid_height_in_row(
     state.counters = mark.counters.clone()
     state.counter_depth = mark.counter_depth
     state.quote_depth = mark.quote_depth
+    state.line_clamp_remaining = mark.line_clamp
     state.pending_abs.truncate(mark.abs)
     state.pending_fixed.truncate(mark.fixed)
     state.fixed_boxes.truncate(mark.fixed_boxes)
@@ -16774,12 +16775,14 @@ priv struct ItemLayoutMark {
     counters: Vec<CounterEntry>
     counter_depth: u32
     quote_depth: u32
+    line_clamp: i32
 }
 
 priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
     ItemLayoutMark {
         abs: state.pending_abs.len(), fixed: state.pending_fixed.len(), fixed_boxes: state.fixed_boxes.len()
         counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
+        line_clamp: state.line_clamp_remaining
     }
 }
 
@@ -18184,7 +18187,7 @@ priv fn layout_grid_box_impl(
             if !ps.height.is_auto() { continue }
             let e = state.edges.edges[ib.edges_id.to_u64()]
             let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
-            if need > row_h[r] + 0.01 {
+            if need > row_h[r] + 0.01 && ps.calc_height.is_none() {
                 if ib.kind != BoxKind.Grid && has_pct_height_child(state, p.node_id) { continue }
                 // Inside an item, Chrome doesn't let a row grow next to another one with an automatic height.
                 let is_alone = for ar in auto_rows { if ar != r { break false } } else { true }
@@ -18269,7 +18272,7 @@ priv fn layout_grid_box_impl(
         // and re-layout flex/grid/subgrid/pct-height subtrees at definite stretched height!
         let is_subgrid_c = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
         let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
-        let a_stretches = grid_align_stretches(eff_align, is_rep)
+        let a_stretches = grid_align_stretches(eff_align, is_rep || ps.aspect_ratio > 0.001)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
         let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH
         let relayout = false
@@ -18279,7 +18282,9 @@ priv fn layout_grid_box_impl(
             let ibdr = resolve_border(ps)
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
             let raw_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - ivc)
-            let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
+            // `calc-size()` counts with the stretched height, as in Chrome.
+            let used_ch = if resolve_auto_height(ps, raw_ch, span_h, ivc) is .Some(hh) { to_content_h(ps, hh, ipad, ibdr) } else { raw_ch }
+            let clamped_h = clamp_content_height(ps, used_ch, span_h, ipad, ibdr) + ivc
             // The area sets the height, also when the content needs more. A table is never lower than its
             // rows, and what could be scrolled is printed in full.
             let keeps_h = is_rep || b.kind == BoxKind.Table || scrolls_down(ps)
@@ -18337,6 +18342,7 @@ priv fn layout_grid_box_impl(
             state.counters = m.counters.clone()
             state.counter_depth = m.counter_depth
             state.quote_depth = m.quote_depth
+            state.line_clamp_remaining = m.line_clamp
             let forced_w: Option<f64> = if has_pct && is_rep { .None } else { .Some(b.rect.w) }
             let subgrid_level = if is_subgrid_r { 1u32 } else { 0u32 }
             state.grid_item_depth += 1u32
@@ -18348,6 +18354,7 @@ priv fn layout_grid_box_impl(
             state.counters = done.counters.clone()
             state.counter_depth = done.counter_depth
             state.quote_depth = done.quote_depth
+            state.line_clamp_remaining = done.line_clamp
             moved = (
                 moved.0 + put_tail(mut state.pending_abs, abs_tail, moved_mark(m.abs, moved.0), moved_mark(after.abs, moved.0)),
                 moved.1 + put_tail(mut state.pending_fixed, fixed_tail, moved_mark(m.fixed, moved.1), moved_mark(after.fixed, moved.1)),
