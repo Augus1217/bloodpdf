@@ -16778,6 +16778,22 @@ priv fn grid_justify_stretches(eff_j: JustifyItems, is_replaced: bool) -> bool {
     eff_j == JustifyItems.Stretch || ((eff_j == JustifyItems.Normal || eff_j == JustifyItems.Auto) && !is_replaced)
 }
 
+// `auto` rows share the height that is left.
+priv fn grid_stretch_auto_rows(mut row_h: Vec<f64>, is_auto: [bool], collapsed: [bool], height: f64, gaps: f64) -> () {
+    let used = gaps
+    let count: u64 = 0u64
+    for r in 0..row_h.len() {
+        if collapsed[r] { continue }
+        used += row_h[r]
+        if is_auto[r] { count += 1u64 }
+    }
+    if count == 0u64 || height <= used + 0.01 { return }
+    let share = (height - used) / count.to_f64()
+    for r in 0..row_h.len() {
+        if !collapsed[r] && is_auto[r] { row_h[r] = row_h[r] + share }
+    }
+}
+
 // CSS Grid §11.7.1: Iterative FindFrSize freeze loop with max(1.0, sum_fr) divisor (GRD-02, GRD-03, GRD-12).
 priv fn grid_expand_fr_tracks(
     mut sizes: Vec<f64>,
@@ -17712,12 +17728,29 @@ priv fn layout_grid_box_impl(
     let keeps_rows = state.in_fitted_item && (child_avail_h < 0.0 || counts_from_measured)
     let known_rows: Vec<f64> = if keeps_rows && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 && g.heights.len() == num_rows { g.heights.clone() } else { [] }
     let has_known_rows = !known_rows.is_empty()
-    if has_known_rows && definite_ch.is_some() {
+    if has_known_rows && definite_ch is .Some(dch) {
+        let no_rows: Vec<bool> = Vec.filled<bool>(num_rows, false)
+        let known_is_auto = no_rows.clone()
+        let known_is_fr = no_rows.clone()
+        let known_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
         for r in 0..num_rows {
             if grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of()) is .Some(tr) {
-                let (min_k, min_v, min_pct, max_k, max_v, max_pct, _) = grid_track_minmax_spec(tr)
+                let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
                 if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(most) { known_rows[r] = std.f64.min(known_rows[r], most) }
                 if grid_eval_breadth(min_k, min_v, min_pct, definite_ch) is .Some(least) { known_rows[r] = std.f64.max(known_rows[r], least) }
+                known_is_auto[r] = !is_fit && max_k == TrackBreadthKind.Auto
+                known_is_fr[r] = !is_fit && max_k == TrackBreadthKind.Fr
+                if known_is_fr[r] { known_fr_vals[r] = std.f64.max(0.0, max_v) }
+            } else {
+                known_is_auto[r] = true
+            }
+        }
+        // An `auto-fit` row that turns out to be empty takes no room, which isn't known yet.
+        if !has_row_auto_fit {
+            let gaps = s_row_gap * (num_rows.to_f64() - 1.0)
+            grid_expand_fr_tracks(mut known_rows, known_is_fr.view_of(), known_fr_vals.view_of(), no_rows.view_of(), dch, gaps)
+            if s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch {
+                grid_stretch_auto_rows(mut known_rows, known_is_auto.view_of(), no_rows.view_of(), dch, gaps)
             }
         }
     }
@@ -18075,7 +18108,7 @@ priv fn layout_grid_box_impl(
     }
 
     // The heights of the items can count from these rows, so the rows don't count from the items again.
-    if counts_from_measured && has_known_rows {
+    if has_known_rows && definite_ch.is_some() {
         for r in 0..num_rows {
             if !row_is_fr[r] && !row_collapsed[r] { row_h[r] = known_rows[r] }
         }
@@ -18086,23 +18119,7 @@ priv fn layout_grid_box_impl(
         grid_expand_fr_tracks(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
         // Step 5: Stretch `auto` rows
         if (s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch) && active_rows > 0u64 {
-            let used_h = total_row_gaps
-            let auto_cnt: u64 = 0
-            for r in 0..num_rows {
-                if row_collapsed[r] { continue }
-                used_h = used_h + row_h[r]
-                if row_is_auto[r] {
-                    auto_cnt = auto_cnt + 1u64
-                }
-            }
-            if auto_cnt > 0u64 && dch > used_h + 0.01 {
-                let add_each = (dch - used_h) / auto_cnt.to_f64()
-                for r in 0..num_rows {
-                    if !row_collapsed[r] && row_is_auto[r] {
-                        row_h[r] = row_h[r] + add_each
-                    }
-                }
-            }
+            grid_stretch_auto_rows(mut row_h, row_is_auto.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
         }
     }
 
