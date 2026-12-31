@@ -6136,6 +6136,7 @@ priv fn band_can_fragment_in(
 ) -> bool {
     if avail_h <= 1.0 { return false }
     let any_splittable_overflow = false
+    let any_fits_on_page = false
     for k in 0..order.len() {
         let .Some(item) = child_slots[order[k]] else { continue }
         let rel_y = std.f64.max(0.0, item.rect.y - band_start_y)
@@ -6146,17 +6147,30 @@ priv fn band_can_fragment_in(
             continue
         }
         let item_avail = avail_h - rel_y
-        if item.rect.h <= item_avail + FIT_SLACK { continue }
-        if !item_has_splittable_content(item, style_pool, edge_pool, 0u32) {
-            return false
+        if item.rect.h <= item_avail + FIT_SLACK {
+            any_fits_on_page = true
+            continue
         }
-        let min_h = min_keep_height_for_next(item, style_pool, edge_pool, item_avail)
-        if min_h > item_avail + FIT_SLACK {
+        let splittable = item_has_splittable_content(item, style_pool, edge_pool, 0u32)
+        let min_h = if splittable {
+            min_keep_height_for_next(item, style_pool, edge_pool, item_avail)
+        } else {
+            item.rect.h
+        }
+        if !splittable || min_h > item_avail + FIT_SLACK {
+            // In a merged multi-row grid band, a later row (rel_y > 0.5) that cannot fit its
+            // first line on the current page simply starts on the continuation page inside
+            // place_parallel_band; it must NOT abort fragmenting earlier rows that already fit.
+            if rel_y > 0.5 {
+                any_splittable_overflow = true
+                continue
+            }
             return false
         }
         any_splittable_overflow = true
+        any_fits_on_page = true
     }
-    any_splittable_overflow
+    any_splittable_overflow && any_fits_on_page
 }
 
 // `calc-size(auto, …)` leaves `height` auto, but its result is still a set size
@@ -6319,18 +6333,36 @@ priv fn Paginator.place_banded_container(
         let fragment = parallel && (band_h > p.page_content_h() + FIT_SLACK || can_split_band)
         if forced_before {
             if bands_on_page > 0u64 || !p.page_is_empty || is_side_break(band_brk_before) {
+                let broke_before_first = bands_on_page == 0u64 && is_first_slice
                 banded_break_slice(
                     mut p, box, x_offset, draw_chrome, top_inset, band_brk_before,
                     mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
                     mut is_first_slice, mut bands_on_page,
                 )
+                if parallel && broke_before_first {
+                    start_page = slice_start_page
+                    start_y = slice_start_y
+                    existing_boxes = []
+                    for pg in start_page.to_u64()..p.pages.len() {
+                        existing_boxes.push(p.pages[pg].boxes.len())
+                    }
+                }
             }
         } else if !fragment && !p.page_is_empty && (band_gap + band_h + end_h) > p.remaining_h() + FIT_SLACK {
+            let broke_before_first = bands_on_page == 0u64 && is_first_slice
             banded_break_slice(
                 mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
                 mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
                 mut is_first_slice, mut bands_on_page,
             )
+            if parallel && broke_before_first {
+                start_page = slice_start_page
+                start_y = slice_start_y
+                existing_boxes = []
+                for pg in start_page.to_u64()..p.pages.len() {
+                    existing_boxes.push(p.pages[pg].boxes.len())
+                }
+            }
         } else if (bands_on_page > 0u64 || is_first_slice) && band_gap > 0.0 {
             p.cursor_y = p.cursor_y + band_gap
         }

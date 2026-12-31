@@ -2838,6 +2838,19 @@ priv fn layout_hyphen_breaks_after(text: str, start: u64, i: u64) -> bool {
     if nxt == 32u8 || nxt == 9u8 || nxt == 10u8 || nxt == 45u8 {
         return false
     }
+    // UAX #14 LB25 / Blink: do not break after '-' before a digit when '-' is a unary minus
+    // (preceded by non-alphanumeric ASCII punctuation such as '/', '(', '=', ',', ':').
+    if nxt >= 48u8 && nxt <= 57u8 {
+        let prev = text.byte(i - 1u64)
+        let prev_alnum = (prev >= 48u8 && prev <= 57u8)
+            || (prev >= 65u8 && prev <= 90u8)
+            || (prev >= 97u8 && prev <= 122u8)
+            || prev == 45u8
+            || prev >= 0x80u8
+        if !prev_alnum {
+            return false
+        }
+    }
     !(nxt >= 0x80u8 && layout_utf8_next(text, i + 1u64).0 == 0x2060u32)
 }
 
@@ -3364,110 +3377,15 @@ priv fn measure_node_intrinsic_impl(
         }
     }
 
-    // Grid container: estimate intrinsic width across explicit column tracks (including spanning items)
-    if (s.display == Display.Grid || s.display == Display.InlineGrid) && !s.grid_template_columns.is_empty() {
-        let ncols = s.grid_template_columns.len()
-        let col_mins: Vec<f64> = Vec.filled<f64>(ncols, 0.0)
-        let col_maxs: Vec<f64> = Vec.filled<f64>(ncols, 0.0)
-        for ti in 0..ncols {
-            let tr = s.grid_template_columns[ti]
-            if tr.kind == TrackSizeKind.Pt {
-                col_mins[ti] = tr.value
-                col_maxs[ti] = tr.value
-            } else if tr.kind == TrackSizeKind.MinMax {
-                if tr.min_kind == TrackBreadthKind.Pt {
-                    col_mins[ti] = tr.min_pt
-                }
-                if tr.max_kind == TrackBreadthKind.Pt {
-                    col_maxs[ti] = std.f64.max(col_mins[ti], tr.max_val)
-                } else {
-                    col_maxs[ti] = col_mins[ti]
-                }
-            }
-        }
-        let ci_idx: u64 = 0
-        let cid = state.dom.first_child(node_id)
-        while cid != DOM_NONE {
-            let cn = state.dom.nodes[cid.to_u64()]
-            if cn.kind == NodeKind.Element {
-                let csid = state.styled.node_style_id(cid)
-                let cs = state.styled.pool.styles[csid.to_u64()]
-                if cs.display != Display.None && cs.position != Position.Absolute && cs.position != Position.Fixed {
-                    let has_exp = cs.grid_column.start != 0 || cs.grid_column.end != 0 || !cs.grid_column.start_name.is_empty() || !cs.grid_column.end_name.is_empty()
-                    let (col, c_span) = if has_exp || cs.grid_column.span > 1u32 {
-                        let (rc, rsp) = grid_resolve_axis(cs.grid_column, ncols, true)
-                        if has_exp { (rc, rsp) } else { (ci_idx % ncols, std.num.min(rsp, ncols - (ci_idx % ncols))) }
-                    } else {
-                        (ci_idx % ncols, 1u64)
-                    }
-                    let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
-                    if c_span == 1u64 {
-                        let tr = s.grid_template_columns[col]
-                        if tr.kind != TrackSizeKind.Pt {
-                            col_mins[col] = std.f64.max(col_mins[col], iw.min_w)
-                            if tr.kind == TrackSizeKind.MinContent {
-                                col_maxs[col] = std.f64.max(col_maxs[col], iw.min_w)
-                            } else if tr.kind == TrackSizeKind.FitContent && !tr.is_pct {
-                                col_maxs[col] = std.f64.max(col_maxs[col], std.f64.min(iw.max_w, std.f64.max(iw.min_w, tr.value)))
-                            } else if tr.kind == TrackSizeKind.MinMax && tr.max_kind == TrackBreadthKind.Pt {
-                                col_maxs[col] = std.f64.max(col_maxs[col], std.f64.min(iw.max_w, tr.max_val))
-                            } else {
-                                col_maxs[col] = std.f64.max(col_maxs[col], iw.max_w)
-                            }
-                        }
-                    } else {
-                        let sp_gap = s.column_gap * (c_span - 1u64).to_f64()
-                        let cur_min = sp_gap
-                        let cur_max = sp_gap
-                        let flex_cnt: u64 = 0
-                        for dc in 0..c_span {
-                            cur_min = cur_min + col_mins[col + dc]
-                            cur_max = cur_max + col_maxs[col + dc]
-                            if s.grid_template_columns[col + dc].kind != TrackSizeKind.Pt {
-                                flex_cnt = flex_cnt + 1u64
-                            }
-                        }
-                        if flex_cnt > 0u64 {
-                            let add_min = std.f64.max(0.0, iw.min_w - cur_min) / flex_cnt.to_f64()
-                            let add_max = std.f64.max(0.0, iw.max_w - cur_max) / flex_cnt.to_f64()
-                            for dc in 0..c_span {
-                                if s.grid_template_columns[col + dc].kind != TrackSizeKind.Pt {
-                                    col_mins[col + dc] = col_mins[col + dc] + add_min
-                                    col_maxs[col + dc] = std.f64.max(col_mins[col + dc], col_maxs[col + dc] + add_max)
-                                }
-                            }
-                        }
-                    }
-                    ci_idx = ci_idx + c_span
-                }
-            }
-            cid = state.dom.next_sibling(cid)
-        }
-        let sum_min = 0.0
-        let sum_max = 0.0
-        for ti in 0..ncols {
-            sum_min = sum_min + col_mins[ti]
-            sum_max = sum_max + col_maxs[ti]
-        }
-        let gaps = if ncols > 1u64 { s.column_gap * (ncols - 1u64).to_f64() } else { 0.0 }
-        let min_inner = sum_min + gaps
-        let max_inner = sum_max + gaps
-        if !ignore_self_width && s.width.is_auto() && s.aspect_ratio > 0.001 && s.height.kind == LengthKind.Pt {
-            let ar_cw = aspect_ratio_clamped_content_w(s, s.height.value, -1.0, pad, border)
-            min_inner = ar_cw
-            max_inner = ar_cw
-        }
-        return IntrinsicWidths {
-            min_w: min_inner + h_chrome + h_margin
-            max_w: max_inner + h_chrome + h_margin
-        }
+    // Grid container: compute intrinsic min/max column widths using full CSS Grid §8.5 placement
+    // (including negative/positive implicit tracks, grid-template-areas, sparse Step-2 cursor) and §11 track sizing.
+    if s.display == Display.Grid || s.display == Display.InlineGrid {
+        return measure_grid_intrinsic(state, fonts, node_id, sid, s, pad, border, h_chrome, h_margin, ignore_self_width, depth)
     }
 
-    // Flex column / single-column grid: direct children are blockified items stacked vertically,
+    // Flex column: direct children are blockified items stacked vertically,
     // so intrinsic width is max(child) rather than summing inline siblings horizontally (CSS Flexbox §4).
-    if (s.display == Display.Flex || s.display == Display.InlineFlex)
-        || ((s.display == Display.Grid || s.display == Display.InlineGrid) && s.grid_template_columns.is_empty())
-    {
+    if s.display == Display.Flex || s.display == Display.InlineFlex {
         let max_min = 0.0
         let max_max = 0.0
         for is_before in [true, false] {
@@ -17912,6 +17830,812 @@ priv fn grid_mark_occ(mut occ: Vec<bool>, num_cols: u64, r: u64, c: u64, rs: u64
     }
 }
 
+priv fn grid_build_areas_and_line_names(
+    grid_template_areas: [Vec<str>],
+    explicit_cols: u64,
+    col_tracks_len: u64,
+    explicit_rows: u64,
+    mut col_line_names: Vec<Vec<str>>,
+    mut row_line_names: Vec<Vec<str>>,
+) -> Vec<(str, u64, u64, u64, u64)> {
+    let area_rects: Vec<(str, u64, u64, u64, u64)> = []
+    for ar in 0..grid_template_areas.len() {
+        let row_names = grid_template_areas[ar]
+        for ac in 0..row_names.len() {
+            let nm = row_names[ac].trim()
+            if nm.is_empty() || nm == "." || nm.starts_with(".") {
+                continue
+            }
+            let found_idx: i64 = -1
+            for ai in 0..area_rects.len() {
+                if area_rects[ai].0 == nm {
+                    found_idx = ai.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0 {
+                let fi = found_idx.to_u64()
+                let (_, r0, r1, c0, c1) = area_rects[fi]
+                area_rects[fi] = (nm, std.num.min(r0, ar), std.num.max(r1, ar), std.num.min(c0, ac), std.num.max(c1, ac))
+            } else {
+                area_rects.push((nm, ar, ar, ac, ac))
+            }
+        }
+    }
+    // CSS Grid §7.3: Populate implicit `<area>-start` and `<area>-end` line names from grid-template-areas.
+    if !area_rects.is_empty() {
+        let need_cl = std.num.max(explicit_cols, col_tracks_len) + 1u64
+        if col_line_names.len() < need_cl {
+            col_line_names.reserve(need_cl - col_line_names.len())
+            while col_line_names.len() < need_cl { col_line_names.push([]) }
+        }
+        let need_rl = explicit_rows + 1u64
+        if row_line_names.len() < need_rl {
+            row_line_names.reserve(need_rl - row_line_names.len())
+            while row_line_names.len() < need_rl { row_line_names.push([]) }
+        }
+        for ai in 0..area_rects.len() {
+            let (nm, r0, r1, c0, c1) = area_rects[ai]
+            if c0 < col_line_names.len() { col_line_names[c0].push("${nm}-start") }
+            if c1 + 1u64 < col_line_names.len() { col_line_names[c1 + 1u64].push("${nm}-end") }
+            if r0 < row_line_names.len() { row_line_names[r0].push("${nm}-start") }
+            if r1 + 1u64 < row_line_names.len() { row_line_names[r1 + 1u64].push("${nm}-end") }
+        }
+    }
+    area_rects
+}
+
+// Shared CSS Grid §8.5 placement (used by both layout_grid_box_impl and measure_grid_intrinsic).
+priv fn grid_place_items(
+    styles: [ComputedStyle],
+    item_sources: [GridItemSource],
+    area_rects: [(str, u64, u64, u64, u64)],
+    col_line_names: [Vec<str>],
+    row_line_names: [Vec<str>],
+    grid_auto_cols: [GridTrackSize],
+    explicit_cols: u64,
+    explicit_rows: u64,
+    s_auto_flow: GridAutoFlow,
+    mut col_tracks: Vec<GridTrackSize>,
+    mut col_is_autofit: Vec<bool>,
+    mut placed: Vec<PlacedGridItem>,
+) -> (u64, u64, u64, u64, u64, u64) {
+    // R2-GRD-02 + R2-GRD-03 + R2-GRD-04: Pre-scan explicit item placements to find leading/trailing implicit tracks.
+    let exp_col_ref = std.num.max(1u64, if explicit_cols > 0u64 { explicit_cols } else { col_tracks.len() })
+    let exp_row_ref = std.num.max(1u64, explicit_rows)
+    let min_col_s: i64 = 0
+    let max_col_end_s: i64 = col_tracks.len().to_i64()
+    let min_row_s: i64 = 0
+    let max_row_end_s: i64 = explicit_rows.to_i64()
+    for i in 0..item_sources.len() {
+        let src = item_sources[i]
+        if src.is_anon_text { continue }
+        let cs = styles[src.style_id.to_u64()]
+        if !cs.grid_area.is_empty() {
+            let matched = for ai in 0..area_rects.len() {
+                if area_rects[ai].0 == cs.grid_area { break true }
+            } else { false }
+            if !matched {
+                if explicit_cols.to_i64() + 1 > max_col_end_s { max_col_end_s = explicit_cols.to_i64() + 1 }
+                if explicit_rows.to_i64() + 1 > max_row_end_s { max_row_end_s = explicit_rows.to_i64() + 1 }
+            }
+            continue
+        }
+        if grid_placement_is_explicit(cs.grid_column) {
+            let (cs_i, csp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names)
+            if cs_i < min_col_s { min_col_s = cs_i }
+            if cs_i + csp.to_i64() > max_col_end_s { max_col_end_s = cs_i + csp.to_i64() }
+        }
+        if grid_placement_is_explicit(cs.grid_row) {
+            let (rs_i, rsp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names)
+            if rs_i < min_row_s { min_row_s = rs_i }
+            if rs_i + rsp.to_i64() > max_row_end_s { max_row_end_s = rs_i + rsp.to_i64() }
+        }
+    }
+    let col_offset: u64 = (-min_col_s).to_u64()
+    let row_offset: u64 = (-min_row_s).to_u64()
+    if col_offset > 0u64 {
+        let new_cols: Vec<GridTrackSize> = []
+        let new_af: Vec<bool> = []
+        for k in 0..col_offset {
+            let s_idx = k.to_i64() - col_offset.to_i64()
+            new_cols.push(grid_auto_track_for_signed_idx(s_idx, explicit_cols, grid_auto_cols))
+            new_af.push(false)
+        }
+        for ci in 0..col_tracks.len() {
+            new_cols.push(col_tracks[ci])
+            new_af.push(col_is_autofit[ci])
+        }
+        col_tracks = move new_cols
+        col_is_autofit = move new_af
+    }
+    let target_cols = (max_col_end_s + col_offset.to_i64()).to_u64()
+    while col_tracks.len() < target_cols {
+        let s_idx = col_tracks.len().to_i64() - col_offset.to_i64()
+        col_tracks.push(grid_auto_track_for_signed_idx(s_idx, explicit_cols, grid_auto_cols))
+        col_is_autofit.push(false)
+    }
+    let num_cols = col_tracks.len()
+    let num_rows: u64 = (max_row_end_s + row_offset.to_i64()).to_u64()
+
+    let occ: Vec<bool> = []
+    let auto_items: Vec<(GridItemSource, u64)> = []
+    let step2_items: Vec<(GridItemSource, u64)> = []
+    let is_col_flow = s_auto_flow == GridAutoFlow.Column || s_auto_flow == GridAutoFlow.ColumnDense
+    let is_dense = s_auto_flow == GridAutoFlow.RowDense || s_auto_flow == GridAutoFlow.ColumnDense
+
+    // CSS Grid §8.5 Step 1: Place items with a definite position in BOTH axes (and grid-area).
+    for i in 0..item_sources.len() {
+        let src = item_sources[i]
+        let item_cid = src.node_id
+        let csid = src.style_id
+        if src.is_anon_text {
+            auto_items.push((src, i))
+            continue
+        }
+        let cs = styles[csid.to_u64()]
+        if !cs.grid_area.is_empty() {
+            let matched_area: Option<(u64, u64, u64, u64)> = .None
+            for ai in 0..area_rects.len() {
+                if area_rects[ai].0 == cs.grid_area {
+                    matched_area = .Some((area_rects[ai].1, area_rects[ai].2, area_rects[ai].3, area_rects[ai].4))
+                    break
+                }
+            }
+            if matched_area is .Some(ar_box) {
+                let (r0_raw, r1_raw, c0_raw, c1_raw) = ar_box
+                let r0 = r0_raw + row_offset
+                let c0 = c0_raw + col_offset
+                let c_sp = c1_raw - c0_raw + 1u64
+                let r_sp = r1_raw - r0_raw + 1u64
+                if c0 + c_sp > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c0 + c_sp, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+                }
+                grid_mark_occ(mut occ, num_cols, r0, c0, r_sp, c_sp)
+                if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
+                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: i, col: c0, col_span: c_sp, row: r0, row_span: r_sp })
+                continue
+            } else {
+                // CSS Grid §8.3: unknown named grid-area resolves to first implicit track past explicit grid!
+                let r0 = explicit_rows + row_offset
+                let c0 = explicit_cols + col_offset
+                if c0 + 1u64 > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c0 + 1u64, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+                }
+                grid_mark_occ(mut occ, num_cols, r0, c0, 1u64, 1u64)
+                if r0 + 1u64 > num_rows { num_rows = r0 + 1u64 }
+                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: i, col: c0, col_span: 1u64, row: r0, row_span: 1u64 })
+                continue
+            }
+        }
+
+        let has_col_exp = grid_placement_is_explicit(cs.grid_column)
+        let has_row_exp = grid_placement_is_explicit(cs.grid_row)
+        if has_col_exp && has_row_exp {
+            let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names)
+            let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names)
+            let c = (cs_i + col_offset.to_i64()).to_u64()
+            let r = (rs_i + row_offset.to_i64()).to_u64()
+            if c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
+            if r + r_span > num_rows { num_rows = r + r_span }
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: i, col: c, col_span: c_span, row: r, row_span: r_span })
+        } else if (is_col_flow && has_col_exp) || (!is_col_flow && has_row_exp) {
+            step2_items.push((src, i))
+        } else {
+            auto_items.push((src, i))
+        }
+    }
+
+    // CSS Grid §8.5 Step 2: Process items locked to the primary axis (row-locked in row-flow, col-locked in col-flow).
+    let step2_row_cur: Map<u64, u64> = Map.new<u64, u64>()
+    let step2_col_cur: Map<u64, u64> = Map.new<u64, u64>()
+    for si in 0..step2_items.len() {
+        let (src, ord_i) = step2_items[si]
+        let item_cid = src.node_id
+        let csid = src.style_id
+        let cs = styles[csid.to_u64()]
+        if is_col_flow {
+            let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names)
+            let c = (cs_i + col_offset.to_i64()).to_u64()
+            let r_span = grid_clamped_span(cs.grid_row)
+            if c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+            let r: u64 = if is_dense { 0u64 } else { step2_col_cur.lookup(c) ?? 0u64 }
+            while !grid_cell_free(occ.view_of(), num_cols, r, c, r_span, c_span) {
+                r = r + 1u64
+            }
+            if !is_dense { step2_col_cur.insert(c, r + r_span) }
+            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
+            if r + r_span > num_rows { num_rows = r + r_span }
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: ord_i, col: c, col_span: c_span, row: r, row_span: r_span })
+        } else {
+            let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names)
+            let r = (rs_i + row_offset.to_i64()).to_u64()
+            let c_span = grid_clamped_span(cs.grid_column)
+            if c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+            let c: u64 = if is_dense { 0u64 } else { step2_row_cur.lookup(r) ?? 0u64 }
+            if c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+            while !grid_cell_free(occ.view_of(), num_cols, r, c, r_span, c_span) {
+                c = c + 1u64
+                if c + c_span > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols)
+                }
+            }
+            if !is_dense { step2_row_cur.insert(r, c + c_span) }
+            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
+            if r + r_span > num_rows { num_rows = r + r_span }
+            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: ord_i, col: c, col_span: c_span, row: r, row_span: r_span })
+        }
+    }
+
+    let scan_r: u64 = 0
+    let scan_c: u64 = 0
+    let col_flow_rows = std.num.max(1u64, num_rows)
+    // CSS Grid §8.5 Step 3: Establish minor-axis implicit grid size from max span of auto items BEFORE placement.
+    for ai in 0..auto_items.len() {
+        let (asrc, _) = auto_items[ai]
+        if asrc.is_anon_text { continue }
+        let acs = styles[asrc.style_id.to_u64()]
+        if is_col_flow {
+            let rsp = grid_clamped_span(acs.grid_row)
+            if rsp > col_flow_rows { col_flow_rows = rsp }
+        } else {
+            let csp = grid_clamped_span(acs.grid_column)
+            if csp > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), csp, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+        }
+    }
+
+    for ai in 0..auto_items.len() {
+        let (src, ord_i) = auto_items[ai]
+        let item_cid = src.node_id
+        let csid = src.style_id
+        let (has_col_exp, def_c, has_row_exp, def_r, c_span, r_span) = if src.is_anon_text {
+            (false, 0u64, false, 0u64, 1u64, 1u64)
+        } else {
+            let cs = styles[csid.to_u64()]
+            let hce = grid_placement_is_explicit(cs.grid_column)
+            let hre = grid_placement_is_explicit(cs.grid_row)
+            let (dc, csp) = if hce {
+                let (ci, sp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names)
+                ((ci + col_offset.to_i64()).to_u64(), sp)
+            } else {
+                (0u64, grid_clamped_span(cs.grid_column))
+            }
+            let (dr, rsp) = if hre {
+                let (ri, sp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names)
+                ((ri + row_offset.to_i64()).to_u64(), sp)
+            } else {
+                (0u64, grid_clamped_span(cs.grid_row))
+            }
+            (hce, dc, hre, dr, csp, rsp)
+        }
+        if is_dense {
+            scan_r = 0u64
+            scan_c = 0u64
+        }
+        if is_col_flow {
+            if has_row_exp {
+                if def_r + r_span > col_flow_rows { col_flow_rows = def_r + r_span }
+                if !is_dense && scan_r > def_r {
+                    scan_c = scan_c + 1u64
+                }
+                scan_r = def_r
+                if scan_c + c_span > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+                }
+                while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
+                    scan_c = scan_c + 1u64
+                    if scan_c + c_span > num_cols {
+                        num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+                    }
+                }
+            } else {
+                if r_span > col_flow_rows { col_flow_rows = r_span }
+                if scan_c + c_span > num_cols {
+                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+                }
+                while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
+                    scan_r = scan_r + 1u64
+                    if scan_r + r_span > col_flow_rows {
+                        scan_r = 0u64
+                        scan_c = scan_c + 1u64
+                        if scan_c + c_span > num_cols {
+                            num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+                        }
+                    }
+                }
+            }
+        } else if has_col_exp {
+            if def_c + c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), def_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+            if !is_dense && scan_c > def_c {
+                scan_r = scan_r + 1u64
+            }
+            scan_c = def_c
+            while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
+                scan_r = scan_r + 1u64
+            }
+        } else {
+            if c_span > num_cols {
+                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols)
+            }
+            while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
+                scan_c = scan_c + 1u64
+                if scan_c + c_span > num_cols {
+                    scan_c = 0u64
+                    scan_r = scan_r + 1u64
+                }
+            }
+        }
+        grid_mark_occ(mut occ, num_cols, scan_r, scan_c, r_span, c_span)
+        if scan_r + r_span > num_rows {
+            num_rows = scan_r + r_span
+        }
+        placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: src.is_anon_text, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: ord_i, col: scan_c, col_span: c_span, row: scan_r, row_span: r_span })
+        if !is_col_flow && !is_dense {
+            scan_c = scan_c + c_span
+            if scan_c >= num_cols {
+                scan_c = 0u64
+                scan_r = scan_r + 1u64
+            }
+        }
+    }
+    (col_offset, row_offset, num_cols, num_rows, exp_col_ref, exp_row_ref)
+}
+
+priv fn measure_grid_intrinsic(
+    state: LayoutState,
+    fonts: FontRegistry,
+    node_id: u32,
+    sid: u32,
+    s: ComputedStyle,
+    pad: EdgeValues,
+    border: EdgeValues,
+    h_chrome: f64,
+    h_margin: f64,
+    ignore_self_width: bool,
+    depth: u32,
+) -> IntrinsicWidths {
+    if depth >= 32u32 {
+        return IntrinsicWidths { min_w: h_chrome + h_margin, max_w: h_chrome + h_margin }
+    }
+    let s_col_gap = s.column_gap
+    let (col_tracks, col_is_autofit, has_auto_fit) = expand_grid_auto_repeats(s.grid_template_columns.view_of(), .None, s_col_gap)
+    let (grid_tpl_rows, _, _) = expand_grid_auto_repeats(s.grid_template_rows.view_of(), .None, s.row_gap)
+    let col_line_names = s.grid_col_line_names.clone()
+    let row_line_names = s.grid_row_line_names.clone()
+    let grid_auto_cols = s.grid_auto_columns.clone()
+
+    if col_tracks.is_empty() && !s.grid_template_areas.is_empty() && !s.grid_template_areas[0].is_empty() {
+        for _ in 0..s.grid_template_areas[0].len() {
+            col_tracks.push(GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto })
+            col_is_autofit.push(false)
+        }
+    }
+    let explicit_cols = col_tracks.len()
+    if col_tracks.is_empty() {
+        let def_tr = if !grid_auto_cols.is_empty() {
+            grid_auto_cols[0]
+        } else {
+            GridTrackSize { kind: TrackSizeKind.Auto, value: 0.0, min_pt: 0.0, max_val: 0.0, max_is_fr: false, min_kind: TrackBreadthKind.Auto, max_kind: TrackBreadthKind.Auto }
+        }
+        col_tracks.push(def_tr)
+        col_is_autofit.push(false)
+    }
+    let explicit_rows = std.num.max(grid_tpl_rows.len(), s.grid_template_areas.len())
+    let area_rects = grid_build_areas_and_line_names(
+        s.grid_template_areas.view_of(), explicit_cols, col_tracks.len(), explicit_rows,
+        mut col_line_names, mut row_line_names,
+    )
+
+    let item_sources: Vec<GridItemSource> = []
+    let grid_before_txt = ""
+    let grid_after_txt = ""
+    if state.styled.before_style_id(node_id) is .Some(bsid) {
+        let bps = state.styled.pool.styles[bsid.to_u64()]
+        if bps.has_content && bps.display != Display.None && bps.position != Position.Absolute && bps.position != Position.Fixed {
+            let txt = eval_pseudo_content_ro(state, bps, bps.content.view_of(), node_id)
+            grid_before_txt = trim_item_edge_spaces(txt, bps.white_space)
+            item_sources.push(GridItemSource { node_id, style_id: bsid, order: bps.order, is_anon_text: false, is_pseudo: true, is_before_pseudo: true })
+        }
+    }
+    let flat_children = collect_flattened_children(state, node_id)
+    for gi_ch in 0..flat_children.len() {
+        let cid = flat_children[gi_ch]
+        let cn = state.dom.nodes[cid.to_u64()]
+        if cn.kind == NodeKind.Comment { continue }
+        if cn.kind == NodeKind.Text {
+            if !is_ascii_whitespace_only(state.dom.node_text(cid)) {
+                item_sources.push(GridItemSource { node_id: cid, style_id: sid, order: 0, is_anon_text: true })
+            }
+            continue
+        }
+        let ctag = state.dom.node_tag(cid)
+        if cn.kind != NodeKind.Element || is_skipped_tag(ctag) { continue }
+        let csid = state.styled.node_style_id(cid)
+        let cs = state.styled.pool.styles[csid.to_u64()]
+        if cs.display == Display.None || cs.position == Position.Absolute || cs.position == Position.Fixed {
+            continue
+        }
+        item_sources.push(GridItemSource { node_id: cid, style_id: csid, order: cs.order, is_anon_text: false })
+    }
+    if state.styled.after_style_id(node_id) is .Some(asid) {
+        let aps = state.styled.pool.styles[asid.to_u64()]
+        if aps.has_content && aps.display != Display.None && aps.position != Position.Absolute && aps.position != Position.Fixed {
+            let txt = eval_pseudo_content_ro(state, aps, aps.content.view_of(), node_id)
+            grid_after_txt = trim_item_edge_spaces(txt, aps.white_space)
+            item_sources.push(GridItemSource { node_id, style_id: asid, order: aps.order, is_anon_text: false, is_pseudo: true, is_before_pseudo: false })
+        }
+    }
+    for i in 1..item_sources.len() {
+        let j = i
+        while j > 0u64 && item_sources[j - 1u64].order > item_sources[j].order {
+            let tmp = item_sources[j]
+            item_sources[j] = item_sources[j - 1u64]
+            item_sources[j - 1u64] = tmp
+            j = j - 1u64
+        }
+    }
+
+    let placed: Vec<PlacedGridItem> = []
+    let (_, _, num_cols, _, _, _) = grid_place_items(
+        state.styled.pool.styles.view_of(), item_sources.view_of(), area_rects.view_of(),
+        col_line_names.view_of(), row_line_names.view_of(), grid_auto_cols.view_of(),
+        explicit_cols, explicit_rows, s.grid_auto_flow,
+        mut col_tracks, mut col_is_autofit, mut placed,
+    )
+
+    let col_collapsed: Vec<bool> = Vec.filled<bool>(num_cols, false)
+    if has_auto_fit {
+        let col_used: Vec<bool> = Vec.filled<bool>(num_cols, false)
+        for pi in 0..placed.len() {
+            for dc in 0..placed[pi].col_span {
+                if placed[pi].col + dc < num_cols {
+                    col_used[placed[pi].col + dc] = true
+                }
+            }
+        }
+        for c in 0..num_cols {
+            if col_is_autofit[c] && !col_used[c] { col_collapsed[c] = true }
+        }
+    }
+    let active_cols: u64 = 0
+    for c in 0..num_cols {
+        if !col_collapsed[c] { active_cols = active_cols + 1u64 }
+    }
+    let total_col_gaps = if active_cols > 1u64 { s_col_gap * (active_cols - 1u64).to_f64() } else { 0.0 }
+
+    // Pre-measure every placed item once: (item_min_c, item_max_c, item_min_auto).
+    let item_min_cs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
+    let item_max_cs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
+    let item_min_autos: Vec<f64> = Vec.with_capacity<f64>(placed.len())
+    for pi in 0..placed.len() {
+        let p = placed[pi]
+        if p.is_anon_text {
+            let st = state.styled.pool.styles[p.style_id.to_u64()]
+            let iw = measure_text_intrinsic(fonts, trim_item_edge_spaces(state.dom.node_text(p.node_id), st.white_space), st)
+            item_min_cs.push(iw.min_w)
+            item_max_cs.push(iw.max_w)
+            item_min_autos.push(iw.min_w)
+        } else if p.is_pseudo {
+            let ps = state.styled.pool.styles[p.style_id.to_u64()]
+            let ptxt = if p.is_before_pseudo { grid_before_txt } else { grid_after_txt }
+            let iw = measure_generated_item(fonts, ps, ptxt)
+            let ppad = resolve_padding(ps, 0.0)
+            let pbdr = resolve_border(ps)
+            let pmar = resolve_margin(ps, 0.0)
+            let phc = ppad.left + ppad.right + pbdr.left + pbdr.right
+            let phm = std.f64.max(0.0, pmar.left) + std.f64.max(0.0, pmar.right)
+            let min_auto = if ps.min_width.kind == LengthKind.Pt {
+                to_content_w(ps, ps.min_width.value, ppad, pbdr) + phc + phm
+            } else { iw.min_w }
+            item_min_cs.push(iw.min_w)
+            item_max_cs.push(iw.max_w)
+            item_min_autos.push(min_auto)
+        } else {
+            let iw = measure_node_intrinsic(state, fonts, p.node_id, depth + 1u32)
+            let ps = state.styled.pool.styles[p.style_id.to_u64()]
+            let ppad = resolve_padding(ps, 0.0)
+            let pbdr = resolve_border(ps)
+            let pmar = resolve_margin(ps, 0.0)
+            let phc = ppad.left + ppad.right + pbdr.left + pbdr.right
+            let phm = std.f64.max(0.0, pmar.left) + std.f64.max(0.0, pmar.right)
+            let min_auto = if ps.min_width.kind == LengthKind.Pt {
+                to_content_w(ps, ps.min_width.value, ppad, pbdr) + phc + phm
+            } else if style_is_scroll_container(ps) {
+                phc + phm
+            } else {
+                iw.min_w
+            }
+            item_min_cs.push(iw.min_w)
+            item_max_cs.push(iw.max_w)
+            item_min_autos.push(min_auto)
+        }
+    }
+
+    // Track specs (indefinite container width => % resolves as intrinsic auto per CSS Grid §7.2.1).
+    let col_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_cols)
+    let col_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_cols)
+    let col_is_fit: Vec<bool> = Vec.filled<bool>(num_cols, false)
+    let col_fit_limit: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_max_is_fr: Vec<bool> = Vec.filled<bool>(num_cols, false)
+    let col_fr_vals: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_min: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_min_gl: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_min_gl_inf: Vec<bool> = Vec.filled<bool>(num_cols, false)
+    let col_max: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_max_gl: Vec<f64> = Vec.filled<f64>(num_cols, 0.0)
+    let col_max_gl_inf: Vec<bool> = Vec.filled<bool>(num_cols, false)
+    let col_has_def_max: Vec<bool> = Vec.filled<bool>(num_cols, false)
+
+    for c in 0..num_cols {
+        let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(col_tracks[c])
+        col_min_kinds.push(min_k)
+        col_max_kinds.push(max_k)
+        col_is_fit[c] = is_fit
+        if col_collapsed[c] { continue }
+        let b_sz = grid_eval_breadth(min_k, min_v, min_pct, .None) ?? 0.0
+        col_min[c] = b_sz
+        col_max[c] = b_sz
+        if is_fit {
+            col_fit_limit[c] = grid_eval_breadth(max_k, max_v, max_pct, .None) ?? 1.0e9
+            col_min_gl_inf[c] = true
+            col_max_gl_inf[c] = true
+        } else if grid_eval_breadth(max_k, max_v, max_pct, .None) is .Some(mx) {
+            let g = std.f64.max(b_sz, mx)
+            col_min_gl[c] = g
+            col_max_gl[c] = g
+            col_has_def_max[c] = true
+        } else if max_k == TrackBreadthKind.Fr {
+            col_max_is_fr[c] = true
+            col_fr_vals[c] = std.f64.max(0.0, max_v)
+            col_min_gl_inf[c] = true
+            col_max_gl_inf[c] = true
+        } else {
+            col_min_gl_inf[c] = true
+            col_max_gl_inf[c] = true
+        }
+    }
+
+    // Non-spanning item contributions (min-content & max-content constraints per CSS Grid §11.5).
+    for pi in 0..placed.len() {
+        let p = placed[pi]
+        if p.col_span != 1u64 || p.col >= num_cols || col_collapsed[p.col] { continue }
+        let c = p.col
+        let min_k = col_min_kinds[c]
+        let max_k = col_max_kinds[c]
+        let item_min_c = item_min_cs[pi]
+        let item_max_c = item_max_cs[pi]
+        let item_min_auto = item_min_autos[pi]
+        let min_w_auto = p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto()
+
+        // Min-content pass: auto/min-content/percent use min-content contribution; max-content uses max-content.
+        if min_k == TrackBreadthKind.MinContent {
+            col_min[c] = std.f64.max(col_min[c], item_min_c)
+        } else if min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.Percent || min_k == TrackBreadthKind.Calc {
+            let eff_auto = if col_has_def_max[c] && min_w_auto {
+                std.f64.min(item_min_auto, col_min_gl[c])
+            } else { item_min_auto }
+            col_min[c] = std.f64.max(col_min[c], eff_auto)
+        } else if min_k == TrackBreadthKind.MaxContent {
+            col_min[c] = std.f64.max(col_min[c], item_max_c)
+        }
+
+        // Max-content pass: under max-content constraint, auto/max-content/percent mins use max-content contribution!
+        if min_k == TrackBreadthKind.MinContent {
+            col_max[c] = std.f64.max(col_max[c], item_min_c)
+        } else if min_k == TrackBreadthKind.Auto || min_k == TrackBreadthKind.Percent || min_k == TrackBreadthKind.Calc || min_k == TrackBreadthKind.MaxContent {
+            let eff_max_b = if col_is_fit[c] {
+                std.f64.min(item_max_c, std.f64.max(item_min_c, col_fit_limit[c]))
+            } else if col_has_def_max[c] && min_w_auto {
+                std.f64.min(item_max_c, col_max_gl[c])
+            } else { item_max_c }
+            col_max[c] = std.f64.max(col_max[c], eff_max_b)
+        } else if col_max_is_fr[c] {
+            // CSS Grid §11.7.1: flex tracks (e.g. minmax(0, 1fr)) contribute item max-content to hypothetical fr size.
+            col_max[c] = std.f64.max(col_max[c], item_max_c)
+        }
+
+        let needs_max = col_is_fit[c] || max_k == TrackBreadthKind.Auto || max_k == TrackBreadthKind.MinContent
+            || max_k == TrackBreadthKind.MaxContent || max_k == TrackBreadthKind.Percent || max_k == TrackBreadthKind.Calc
+        if needs_max {
+            let contrib = if col_is_fit[c] {
+                std.f64.min(item_max_c, std.f64.max(item_min_c, col_fit_limit[c]))
+            } else if max_k == TrackBreadthKind.MinContent {
+                item_min_c
+            } else {
+                item_max_c
+            }
+            if col_min_gl_inf[c] { col_min_gl[c] = contrib; col_min_gl_inf[c] = false }
+            else { col_min_gl[c] = std.f64.max(col_min_gl[c], contrib) }
+            if col_max_gl_inf[c] { col_max_gl[c] = contrib; col_max_gl_inf[c] = false }
+            else { col_max_gl[c] = std.f64.max(col_max_gl[c], contrib) }
+        }
+    }
+    for c in 0..num_cols {
+        if !col_collapsed[c] {
+            if !col_min_gl_inf[c] && col_min_gl[c] < col_min[c] { col_min_gl[c] = col_min[c] }
+            if !col_max_gl_inf[c] && col_max_gl[c] < col_max[c] { col_max_gl[c] = col_max[c] }
+        }
+    }
+
+    // Spanning item contributions (sorted by span length ascending, CSS Grid §11.5).
+    let span_col_idxs: Vec<u64> = []
+    for pi in 0..placed.len() {
+        if placed[pi].col_span > 1u64 { span_col_idxs.push(pi) }
+    }
+    for si in 1..span_col_idxs.len() {
+        let key = span_col_idxs[si]
+        let key_sp = placed[key].col_span
+        let j = si
+        while j > 0u64 && placed[span_col_idxs[j - 1u64]].col_span > key_sp {
+            span_col_idxs[j] = span_col_idxs[j - 1u64]
+            j = j - 1u64
+        }
+        span_col_idxs[j] = key
+    }
+    for pass_fr in 0..2u32 {
+        for si in 0..span_col_idxs.len() {
+            let pi = span_col_idxs[si]
+            let p = placed[pi]
+            let spans_fr = false
+            let intr_min_tracks: Vec<u64> = []
+            let maxc_min_tracks: Vec<u64> = []
+            let intr_max_tracks: Vec<u64> = []
+            let fr_tracks: Vec<u64> = []
+            let active_in_span: u64 = 0
+            let sum_min_b = 0.0
+            let sum_max_b = 0.0
+            let all_def_max = true
+            let sum_def_max = 0.0
+            for dc in 0..p.col_span {
+                let c = p.col + dc
+                if c >= num_cols || col_collapsed[c] { continue }
+                active_in_span = active_in_span + 1u64
+                if col_max_is_fr[c] { spans_fr = true; fr_tracks.push(c) }
+                sum_min_b = sum_min_b + col_min[c]
+                sum_max_b = sum_max_b + col_max[c]
+                if col_has_def_max[c] { sum_def_max = sum_def_max + col_min_gl[c] } else { all_def_max = false }
+                let mk = col_min_kinds[c]
+                if grid_breadth_is_intrinsic(mk, false) {
+                    intr_min_tracks.push(c)
+                    if mk == TrackBreadthKind.MaxContent { maxc_min_tracks.push(c) }
+                }
+                let xk = col_max_kinds[c]
+                if col_is_fit[c] || grid_breadth_is_intrinsic(xk, false) {
+                    intr_max_tracks.push(c)
+                }
+            }
+            if (pass_fr == 0u32 && spans_fr) || (pass_fr == 1u32 && !spans_fr) { continue }
+            if intr_min_tracks.is_empty() && intr_max_tracks.is_empty() && fr_tracks.is_empty() { continue }
+            let sp_gaps = if active_in_span > 1u64 { s_col_gap * (active_in_span - 1u64).to_f64() } else { 0.0 }
+            let item_max_c = item_max_cs[pi]
+            let min_w_auto = p.is_anon_text || state.styled.pool.styles[p.style_id.to_u64()].min_width.is_auto()
+            let item_min_auto = if all_def_max && min_w_auto {
+                std.f64.min(item_min_autos[pi], sum_def_max + sp_gaps)
+            } else { item_min_autos[pi] }
+            let item_max_cap = if all_def_max && min_w_auto {
+                std.f64.min(item_max_c, sum_def_max + sp_gaps)
+            } else { item_max_c }
+
+            let min_need = std.f64.max(0.0, item_min_auto - (sum_min_b + sp_gaps))
+            if min_need > 0.001 {
+                if pass_fr == 1u32 && !fr_tracks.is_empty() {
+                    grid_distribute_to_tracks(mut col_min, fr_tracks.view_of(), col_min_gl.view_of(), col_min_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(), min_need, false, true)
+                } else if !intr_min_tracks.is_empty() {
+                    grid_distribute_to_tracks(mut col_min, intr_min_tracks.view_of(), col_min_gl.view_of(), col_min_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(), min_need, true, false)
+                }
+            }
+            if !maxc_min_tracks.is_empty() {
+                let sum_b2 = 0.0
+                for dc in 0..p.col_span {
+                    let c = p.col + dc
+                    if c < num_cols && !col_collapsed[c] { sum_b2 = sum_b2 + col_min[c] }
+                }
+                let maxc_need = std.f64.max(0.0, item_max_c - (sum_b2 + sp_gaps))
+                if maxc_need > 0.001 {
+                    grid_distribute_to_tracks(mut col_min, maxc_min_tracks.view_of(), col_min_gl.view_of(), col_min_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(), maxc_need, true, false)
+                }
+            }
+
+            let max_need_b = std.f64.max(0.0, item_max_cap - (sum_max_b + sp_gaps))
+            if max_need_b > 0.001 {
+                if pass_fr == 1u32 && !fr_tracks.is_empty() {
+                    grid_distribute_to_tracks(mut col_max, fr_tracks.view_of(), col_max_gl.view_of(), col_max_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(), max_need_b, false, true)
+                } else if !intr_min_tracks.is_empty() {
+                    grid_distribute_to_tracks(mut col_max, intr_min_tracks.view_of(), col_max_gl.view_of(), col_max_gl_inf.view_of(), col_has_def_max.view_of(), col_fr_vals.view_of(), max_need_b, true, false)
+                }
+            }
+            if !spans_fr && !intr_max_tracks.is_empty() {
+                let sum_gl2 = 0.0
+                for dc in 0..p.col_span {
+                    let c = p.col + dc
+                    if c < num_cols && !col_collapsed[c] {
+                        sum_gl2 = sum_gl2 + (if col_max_gl_inf[c] { col_max[c] } else { col_max_gl[c] })
+                    }
+                }
+                let gl_need = std.f64.max(0.0, item_max_c - (sum_gl2 + sp_gaps))
+                if gl_need > 0.001 {
+                    let add = gl_need / intr_max_tracks.len().to_f64()
+                    for k in 0..intr_max_tracks.len() {
+                        let c = intr_max_tracks[k]
+                        let base_gl = if col_max_gl_inf[c] { col_max[c] } else { col_max_gl[c] }
+                        let next_gl = if col_is_fit[c] {
+                            std.f64.min(base_gl + add, std.f64.max(col_max[c], col_fit_limit[c]))
+                        } else {
+                            base_gl + add
+                        }
+                        col_max_gl[c] = std.f64.max(col_max[c], next_gl)
+                        col_max_gl_inf[c] = false
+                    }
+                }
+            }
+            for dc in 0..p.col_span {
+                let c = p.col + dc
+                if c < num_cols && !col_collapsed[c] {
+                    if !col_min_gl_inf[c] && col_min_gl[c] < col_min[c] { col_min_gl[c] = col_min[c] }
+                    if !col_max_gl_inf[c] && col_max_gl[c] < col_max[c] { col_max_gl[c] = col_max[c] }
+                }
+            }
+        }
+    }
+
+    // Maximize non-fr tracks for max-content constraint (indefinite free space -> grow to growth limit).
+    for c in 0..num_cols {
+        if !col_collapsed[c] && !col_max_is_fr[c] && !col_max_gl_inf[c] && col_max_gl[c] > col_max[c] {
+            col_max[c] = col_max_gl[c]
+        }
+    }
+
+    // CSS Grid §11.7.1: Indefinite free-space `fr` expansion for max-content constraint.
+    let flex_unit = 0.0
+    let has_any_fr = false
+    for c in 0..num_cols {
+        if !col_collapsed[c] && col_max_is_fr[c] && col_fr_vals[c] > 0.0 {
+            has_any_fr = true
+            flex_unit = std.f64.max(flex_unit, col_max[c] / col_fr_vals[c])
+        }
+    }
+    if has_any_fr && flex_unit > 0.0 {
+        for c in 0..num_cols {
+            if !col_collapsed[c] && col_max_is_fr[c] && col_fr_vals[c] > 0.0 {
+                col_max[c] = std.f64.max(col_max[c], flex_unit * col_fr_vals[c])
+            }
+        }
+    }
+
+    let sum_min = 0.0
+    let sum_max = 0.0
+    for c in 0..num_cols {
+        if !col_collapsed[c] {
+            sum_min = sum_min + col_min[c]
+            sum_max = sum_max + std.f64.max(col_min[c], col_max[c])
+        }
+    }
+    let min_inner = sum_min + total_col_gaps
+    let max_inner = std.f64.max(min_inner, sum_max + total_col_gaps)
+    if !ignore_self_width && s.width.is_auto() && s.aspect_ratio > 0.001 && s.height.kind == LengthKind.Pt {
+        let ar_cw = aspect_ratio_clamped_content_w(s, s.height.value, -1.0, pad, border)
+        min_inner = ar_cw
+        max_inner = ar_cw
+    }
+    IntrinsicWidths {
+        min_w: min_inner + h_chrome + h_margin
+        max_w: max_inner + h_chrome + h_margin
+    }
+}
+
 priv fn layout_grid_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -17997,52 +18721,11 @@ priv fn layout_grid_box_impl(
         col_is_autofit.push(false)
     }
 
-    let area_rects: Vec<(str, u64, u64, u64, u64)> = []
-    for ar in 0..s.grid_template_areas.len() {
-        let row_names = s.grid_template_areas[ar]
-        for ac in 0..row_names.len() {
-            let nm = row_names[ac].trim()
-            if nm.is_empty() || nm == "." || nm.starts_with(".") {
-                continue
-            }
-            let found_idx: i64 = -1
-            for ai in 0..area_rects.len() {
-                if area_rects[ai].0 == nm {
-                    found_idx = ai.to_i64()
-                    break
-                }
-            }
-            if found_idx >= 0 {
-                let fi = found_idx.to_u64()
-                let (_, r0, r1, c0, c1) = area_rects[fi]
-                area_rects[fi] = (nm, std.num.min(r0, ar), std.num.max(r1, ar), std.num.min(c0, ac), std.num.max(c1, ac))
-            } else {
-                area_rects.push((nm, ar, ar, ac, ac))
-            }
-        }
-    }
     let explicit_rows = std.num.max(grid_tpl_rows.len(), s.grid_template_areas.len())
-
-    // CSS Grid §7.3: Populate implicit `<area>-start` and `<area>-end` line names from grid-template-areas.
-    if !area_rects.is_empty() {
-        let need_cl = std.num.max(explicit_cols, col_tracks.len()) + 1u64
-        if col_line_names.len() < need_cl {
-            col_line_names.reserve(need_cl - col_line_names.len())
-            while col_line_names.len() < need_cl { col_line_names.push([]) }
-        }
-        let need_rl = explicit_rows + 1u64
-        if row_line_names.len() < need_rl {
-            row_line_names.reserve(need_rl - row_line_names.len())
-            while row_line_names.len() < need_rl { row_line_names.push([]) }
-        }
-        for ai in 0..area_rects.len() {
-            let (nm, r0, r1, c0, c1) = area_rects[ai]
-            if c0 < col_line_names.len() { col_line_names[c0].push("${nm}-start") }
-            if c1 + 1u64 < col_line_names.len() { col_line_names[c1 + 1u64].push("${nm}-end") }
-            if r0 < row_line_names.len() { row_line_names[r0].push("${nm}-start") }
-            if r1 + 1u64 < row_line_names.len() { row_line_names[r1 + 1u64].push("${nm}-end") }
-        }
-    }
+    let area_rects = grid_build_areas_and_line_names(
+        s.grid_template_areas.view_of(), explicit_cols, col_tracks.len(), explicit_rows,
+        mut col_line_names, mut row_line_names,
+    )
 
     // GRD-11: Collect ::before/::after, direct non-whitespace text children, and element items; stably sort by `order`.
     let item_sources: Vec<GridItemSource> = []
@@ -18137,302 +18820,13 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    // R2-GRD-02 + R2-GRD-03 + R2-GRD-04: Pre-scan explicit item placements to find leading/trailing implicit tracks.
-    let exp_col_ref = std.num.max(1u64, if explicit_cols > 0u64 { explicit_cols } else { col_tracks.len() })
-    let exp_row_ref = std.num.max(1u64, explicit_rows)
-    let min_col_s: i64 = 0
-    let max_col_end_s: i64 = col_tracks.len().to_i64()
-    let min_row_s: i64 = 0
-    let max_row_end_s: i64 = explicit_rows.to_i64()
-    for i in 0..item_sources.len() {
-        let src = item_sources[i]
-        if src.is_anon_text { continue }
-        let cs = state.styled.pool.styles[src.style_id.to_u64()]
-        if !cs.grid_area.is_empty() {
-            let matched = for ai in 0..area_rects.len() {
-                if area_rects[ai].0 == cs.grid_area { break true }
-            } else { false }
-            if !matched {
-                if explicit_cols.to_i64() + 1 > max_col_end_s { max_col_end_s = explicit_cols.to_i64() + 1 }
-                if explicit_rows.to_i64() + 1 > max_row_end_s { max_row_end_s = explicit_rows.to_i64() + 1 }
-            }
-            continue
-        }
-        if grid_placement_is_explicit(cs.grid_column) {
-            let (cs_i, csp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
-            if cs_i < min_col_s { min_col_s = cs_i }
-            if cs_i + csp.to_i64() > max_col_end_s { max_col_end_s = cs_i + csp.to_i64() }
-        }
-        if grid_placement_is_explicit(cs.grid_row) {
-            let (rs_i, rsp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
-            if rs_i < min_row_s { min_row_s = rs_i }
-            if rs_i + rsp.to_i64() > max_row_end_s { max_row_end_s = rs_i + rsp.to_i64() }
-        }
-    }
-    let col_offset: u64 = (-min_col_s).to_u64()
-    let row_offset: u64 = (-min_row_s).to_u64()
-    if col_offset > 0u64 {
-        let new_cols: Vec<GridTrackSize> = []
-        let new_af: Vec<bool> = []
-        for k in 0..col_offset {
-            let s_idx = k.to_i64() - col_offset.to_i64()
-            new_cols.push(grid_auto_track_for_signed_idx(s_idx, explicit_cols, grid_auto_cols.view_of()))
-            new_af.push(false)
-        }
-        for ci in 0..col_tracks.len() {
-            new_cols.push(col_tracks[ci])
-            new_af.push(col_is_autofit[ci])
-        }
-        col_tracks = move new_cols
-        col_is_autofit = move new_af
-    }
-    let target_cols = (max_col_end_s + col_offset.to_i64()).to_u64()
-    while col_tracks.len() < target_cols {
-        let s_idx = col_tracks.len().to_i64() - col_offset.to_i64()
-        col_tracks.push(grid_auto_track_for_signed_idx(s_idx, explicit_cols, grid_auto_cols.view_of()))
-        col_is_autofit.push(false)
-    }
-    let num_cols = col_tracks.len()
-    let num_rows: u64 = (max_row_end_s + row_offset.to_i64()).to_u64()
-
-    let occ: Vec<bool> = []
     let placed: Vec<PlacedGridItem> = []
-    let auto_items: Vec<(GridItemSource, u64)> = []
-    let step2_items: Vec<(GridItemSource, u64)> = []
-    let is_col_flow = s_auto_flow == GridAutoFlow.Column || s_auto_flow == GridAutoFlow.ColumnDense
-    let is_dense = s_auto_flow == GridAutoFlow.RowDense || s_auto_flow == GridAutoFlow.ColumnDense
-
-    // CSS Grid §8.5 Step 1: Place items with a definite position in BOTH axes (and grid-area).
-    // Collect Step 2 items (locked to primary axis only) separately so they never collide with Step 1 items!
-    for i in 0..item_sources.len() {
-        let src = item_sources[i]
-        let item_cid = src.node_id
-        let csid = src.style_id
-        if src.is_anon_text {
-            auto_items.push((src, i))
-            continue
-        }
-        let cs = state.styled.pool.styles[csid.to_u64()]
-        if !cs.grid_area.is_empty() {
-            let matched_area: Option<(u64, u64, u64, u64)> = .None
-            for ai in 0..area_rects.len() {
-                if area_rects[ai].0 == cs.grid_area {
-                    matched_area = .Some((area_rects[ai].1, area_rects[ai].2, area_rects[ai].3, area_rects[ai].4))
-                    break
-                }
-            }
-            if matched_area is .Some(ar_box) {
-                let (r0_raw, r1_raw, c0_raw, c1_raw) = ar_box
-                let r0 = r0_raw + row_offset
-                let c0 = c0_raw + col_offset
-                let c_sp = c1_raw - c0_raw + 1u64
-                let r_sp = r1_raw - r0_raw + 1u64
-                if c0 + c_sp > num_cols {
-                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c0 + c_sp, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                }
-                grid_mark_occ(mut occ, num_cols, r0, c0, r_sp, c_sp)
-                if r0 + r_sp > num_rows { num_rows = r0 + r_sp }
-                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: i, col: c0, col_span: c_sp, row: r0, row_span: r_sp })
-                continue
-            } else {
-                // CSS Grid §8.3: unknown named grid-area resolves to first implicit track past explicit grid!
-                let r0 = explicit_rows + row_offset
-                let c0 = explicit_cols + col_offset
-                if c0 + 1u64 > num_cols {
-                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c0 + 1u64, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                }
-                grid_mark_occ(mut occ, num_cols, r0, c0, 1u64, 1u64)
-                if r0 + 1u64 > num_rows { num_rows = r0 + 1u64 }
-                placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: i, col: c0, col_span: 1u64, row: r0, row_span: 1u64 })
-                continue
-            }
-        }
-
-        let has_col_exp = grid_placement_is_explicit(cs.grid_column)
-        let has_row_exp = grid_placement_is_explicit(cs.grid_row)
-        if has_col_exp && has_row_exp {
-            let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
-            let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
-            let c = (cs_i + col_offset.to_i64()).to_u64()
-            let r = (rs_i + row_offset.to_i64()).to_u64()
-            if c + c_span > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
-            if r + r_span > num_rows { num_rows = r + r_span }
-            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: i, col: c, col_span: c_span, row: r, row_span: r_span })
-        } else if (is_col_flow && has_col_exp) || (!is_col_flow && has_row_exp) {
-            step2_items.push((src, i))
-        } else {
-            auto_items.push((src, i))
-        }
-    }
-
-    // CSS Grid §8.5 Step 2: Process items locked to the primary axis (row-locked in row-flow, col-locked in col-flow).
-    // In sparse mode, track per-row / per-col cursor so subsequent Step 2 items never backfill earlier holes!
-    let step2_row_cur: Map<u64, u64> = Map.new<u64, u64>()
-    let step2_col_cur: Map<u64, u64> = Map.new<u64, u64>()
-    for si in 0..step2_items.len() {
-        let (src, ord_i) = step2_items[si]
-        let item_cid = src.node_id
-        let csid = src.style_id
-        let cs = state.styled.pool.styles[csid.to_u64()]
-        if is_col_flow {
-            let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
-            let c = (cs_i + col_offset.to_i64()).to_u64()
-            let r_span = grid_clamped_span(cs.grid_row)
-            if c + c_span > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-            let r: u64 = if is_dense { 0u64 } else { step2_col_cur.lookup(c) ?? 0u64 }
-            while !grid_cell_free(occ.view_of(), num_cols, r, c, r_span, c_span) {
-                r = r + 1u64
-            }
-            if !is_dense { step2_col_cur.insert(c, r + r_span) }
-            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
-            if r + r_span > num_rows { num_rows = r + r_span }
-            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: ord_i, col: c, col_span: c_span, row: r, row_span: r_span })
-        } else {
-            // R2-GRD-01 + CSS Grid §8.5 Step 2: Row-locked item scans from sparse cursor (or 0 if dense).
-            let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
-            let r = (rs_i + row_offset.to_i64()).to_u64()
-            let c_span = grid_clamped_span(cs.grid_column)
-            if c_span > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-            let c: u64 = if is_dense { 0u64 } else { step2_row_cur.lookup(r) ?? 0u64 }
-            if c + c_span > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-            while !grid_cell_free(occ.view_of(), num_cols, r, c, r_span, c_span) {
-                c = c + 1u64
-                if c + c_span > num_cols {
-                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                }
-            }
-            if !is_dense { step2_row_cur.insert(r, c + c_span) }
-            grid_mark_occ(mut occ, num_cols, r, c, r_span, c_span)
-            if r + r_span > num_rows { num_rows = r + r_span }
-            placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: false, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: ord_i, col: c, col_span: c_span, row: r, row_span: r_span })
-        }
-    }
-
-    let scan_r: u64 = 0
-    let scan_c: u64 = 0
-    let col_flow_rows = std.num.max(1u64, num_rows)
-    // CSS Grid §8.5 Step 3: Establish minor-axis implicit grid size from max span of auto items BEFORE placement.
-    for ai in 0..auto_items.len() {
-        let (asrc, _) = auto_items[ai]
-        if asrc.is_anon_text { continue }
-        let acs = state.styled.pool.styles[asrc.style_id.to_u64()]
-        if is_col_flow {
-            let rsp = grid_clamped_span(acs.grid_row)
-            if rsp > col_flow_rows { col_flow_rows = rsp }
-        } else {
-            let csp = grid_clamped_span(acs.grid_column)
-            if csp > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), csp, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-        }
-    }
-
-    for ai in 0..auto_items.len() {
-        let (src, ord_i) = auto_items[ai]
-        let item_cid = src.node_id
-        let csid = src.style_id
-        let (has_col_exp, def_c, has_row_exp, def_r, c_span, r_span) = if src.is_anon_text {
-            (false, 0u64, false, 0u64, 1u64, 1u64)
-        } else {
-            let cs = state.styled.pool.styles[csid.to_u64()]
-            let hce = grid_placement_is_explicit(cs.grid_column)
-            let hre = grid_placement_is_explicit(cs.grid_row)
-            let (dc, csp) = if hce {
-                let (ci, sp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
-                ((ci + col_offset.to_i64()).to_u64(), sp)
-            } else {
-                (0u64, grid_clamped_span(cs.grid_column))
-            }
-            let (dr, rsp) = if hre {
-                let (ri, sp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
-                ((ri + row_offset.to_i64()).to_u64(), sp)
-            } else {
-                (0u64, grid_clamped_span(cs.grid_row))
-            }
-            (hce, dc, hre, dr, csp, rsp)
-        }
-        if is_dense {
-            scan_r = 0u64
-            scan_c = 0u64
-        }
-        if is_col_flow {
-            if has_row_exp {
-                // R2-GRD-07: In column-flow, honor definite grid-row on auto-placed items!
-                if def_r + r_span > col_flow_rows { col_flow_rows = def_r + r_span }
-                if !is_dense && scan_r > def_r {
-                    scan_c = scan_c + 1u64
-                }
-                scan_r = def_r
-                if scan_c + c_span > num_cols {
-                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                }
-                while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
-                    scan_c = scan_c + 1u64
-                    if scan_c + c_span > num_cols {
-                        num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                    }
-                }
-            } else {
-                if r_span > col_flow_rows { col_flow_rows = r_span }
-                if scan_c + c_span > num_cols {
-                    num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                }
-                while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
-                    scan_r = scan_r + 1u64
-                    if scan_r + r_span > col_flow_rows {
-                        scan_r = 0u64
-                        scan_c = scan_c + 1u64
-                        if scan_c + c_span > num_cols {
-                            num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), scan_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-                        }
-                    }
-                }
-            }
-        } else if has_col_exp {
-            if def_c + c_span > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), def_c + c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-            if !is_dense && scan_c > def_c {
-                scan_r = scan_r + 1u64
-            }
-            scan_c = def_c
-            while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
-                scan_r = scan_r + 1u64
-            }
-        } else {
-            if c_span > num_cols {
-                num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, col_flow_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
-            }
-            while !grid_cell_free(occ.view_of(), num_cols, scan_r, scan_c, r_span, c_span) {
-                scan_c = scan_c + 1u64
-                if scan_c + c_span > num_cols {
-                    scan_c = 0u64
-                    scan_r = scan_r + 1u64
-                }
-            }
-        }
-        grid_mark_occ(mut occ, num_cols, scan_r, scan_c, r_span, c_span)
-        if scan_r + r_span > num_rows {
-            num_rows = scan_r + r_span
-        }
-        placed.push(PlacedGridItem { node_id: item_cid, style_id: csid, is_anon_text: src.is_anon_text, is_pseudo: src.is_pseudo, is_before_pseudo: src.is_before_pseudo, order_idx: ord_i, col: scan_c, col_span: c_span, row: scan_r, row_span: r_span })
-        if !is_col_flow && !is_dense {
-            scan_c = scan_c + c_span
-            if scan_c >= num_cols {
-                scan_c = 0u64
-                scan_r = scan_r + 1u64
-            }
-        }
-    }
+    let (col_offset, row_offset, num_cols, num_rows, exp_col_ref, exp_row_ref) = grid_place_items(
+        state.styled.pool.styles.view_of(), item_sources.view_of(), area_rects.view_of(),
+        col_line_names.view_of(), row_line_names.view_of(), grid_auto_cols.view_of(),
+        explicit_cols, explicit_rows, s_auto_flow,
+        mut col_tracks, mut col_is_autofit, mut placed,
+    )
 
     // GRD-10: Collapse every unoccupied auto-fit column individually (including leading/middle tracks).
     let col_collapsed: Vec<bool> = Vec.filled<bool>(num_cols, false)
