@@ -15345,6 +15345,16 @@ priv fn count_state(state: LayoutState, twice: bool) -> Counted {
     }
 }
 
+// Notes what is there before item `i` is laid out, and whether it is laid out twice. `node_id` is empty for text
+// and for the state after all items.
+@inline(never)
+priv fn start_item(mut state: LayoutState, mut before: Vec<Counted>, i: u64, depth: u32, node_id: Option<u32>) {
+    state.twice_depth = depth
+    let twice = if node_id is .Some(id) { queries_need_height(mut state, id) } else { false }
+    before[i] = count_state(state, twice)
+    if twice { state.twice_depth += 1u32 }
+}
+
 // Lays out item `i` again at the size it is stretched to. What it counts starts from what was counted before it,
 // and its positioned boxes take the place of those from the first time. `before` ends with the state after all items.
 @inline(never)
@@ -16097,11 +16107,9 @@ priv fn layout_flex_box_impl(
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
 
-            state.twice_depth = twice_depth
             let has_height = single_line_uses_container_cross && definite_ch.is_some()
-            let twice = is_row && !it.is_anon_text && !it.is_pseudo && !has_height && queries_need_height(mut state, it.node_id)
-            counted_before[i] = count_state(state, twice)
-            if twice { state.twice_depth += 1u32 }
+            let can_stretch = is_row && !it.is_anon_text && !it.is_pseudo && !has_height
+            start_item(mut state, mut counted_before, i, twice_depth, if can_stretch { .Some(it.node_id) } else { .None })
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
@@ -16370,8 +16378,7 @@ priv fn layout_flex_box_impl(
         }
     }
 
-    state.twice_depth = twice_depth
-    counted_before[items.len()] = count_state(state, false)
+    start_item(mut state, mut counted_before, items.len(), twice_depth, .None)
     let children_boxes: Vec<LayoutBox> = []
     let max_y = content_y
     let cross_cursor = cross_start
@@ -17959,15 +17966,12 @@ priv fn layout_grid_box_impl(
         }
     }
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
-    let counted_before: Vec<Counted> = []
+    let counted_before: Vec<Counted> = Vec.filled<Counted>(placed.len() + 1u64, Counted {})
     let twice_depth = state.twice_depth
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     for i in 0..placed.len() {
         let p = placed[i]
-        state.twice_depth = twice_depth
-        let twice = !p.is_anon_text && !p.is_pseudo && queries_need_height(mut state, p.node_id)
-        counted_before.push(count_state(state, twice))
-        if twice { state.twice_depth += 1u32 }
+        start_item(mut state, mut counted_before, i, twice_depth, if p.is_anon_text || p.is_pseudo { .None } else { .Some(p.node_id) })
         let span_w = 0.0
         let active_span_cnt: u64 = 0
         for dc in 0..p.col_span {
@@ -18375,8 +18379,7 @@ priv fn layout_grid_box_impl(
     }
     let auto_ch = std.f64.max(0.0, total_gh)
 
-    state.twice_depth = twice_depth
-    counted_before.push(count_state(state, false))
+    start_item(mut state, mut counted_before, placed.len(), twice_depth, .None)
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
     for i in 0..placed.len() {
         let p = placed[i]
