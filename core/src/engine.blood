@@ -38,20 +38,22 @@ priv fn parse_and_resolve_sheets(
 
     let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
-    // Like in Chrome, the viewport is in whole CSS pixels, rounded down. The size of the PDF page can be larger.
+    // Chrome evaluates `@media (width/height)` against the paper box (in whole CSS pixels, rounded
+    // down), while CSS viewport units (`vw`/`vh`/`svw`/`dvw`) resolve against the first page's
+    // page area (inside `@page` margins, CSS Paged Media 3 §3.1).
     let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
-    let viewport = fixed_page_area(raw0.width / scale, raw0.height / scale)
-    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+    let media_vp = fixed_page_area(raw0.width / scale, raw0.height / scale)
+    let (media_vw, media_vh) = (media_vp.w, media_vp.h)
+    if std.f64.abs(media_vw - init_vw) > 0.5 || std.f64.abs(media_vh - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
         if !options.extra_css.is_empty() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
@@ -61,6 +63,9 @@ priv fn parse_and_resolve_sheets(
             reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
         }
     }
+    let (pa_w, pa_h) = page_area_dimensions(sheet, options, 0u32, "", false)
+    let viewport = fixed_page_area(pa_w / scale, pa_h / scale)
+    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }
@@ -421,6 +426,10 @@ priv fn render_dom_impl(
             )
         }
     }
+    let extra_imgs = std.mem.take(mut paged.extra_images)
+    for eimg in move extra_imgs {
+        layout_out.images.push(move eimg)
+    }
     templates.embed_images(mut layout_out.images)
     layout_out.fixed_boxes = []
     sheet.page_rules = []
@@ -581,6 +590,11 @@ priv fn sr_process_batch(
             r.tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
         }
         let measured = MeasuredBoxes.of(dom, r.options.measure_attr)
+        let col_hints: Vec<(str, str)> = if is_table_rows {
+            r.parser.scan_remaining_tbody_col_tokens()
+        } else {
+            []
+        }
         let layout_out = if is_table_rows {
             layout_document_with_pages_streaming_and_cache(
                 move dom,
@@ -595,6 +609,7 @@ priv fn sr_process_batch(
                 r.options,
                 Map.new(),
                 has_ptc,
+                move col_hints,
             )
         } else {
             layout_document_blocks_streaming_and_cache(
