@@ -1511,6 +1511,19 @@ priv fn enter_container_if_needed(mut state: LayoutState, node_id: u32, s: Compu
     true
 }
 
+// Enter a box as a container, if it is one, and count its counters. Kept out of the callers, whose stack
+// frames every nested box repeats.
+@inline(never)
+priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_opt: Option<f64>) -> (bool, u32) {
+    let pushed_container = false
+    if state.styled.pool.styles[sid.to_u64()].container_type != ContainerType.Normal {
+        // Entering a container restyles its subtree and can grow the style pool.
+        let s = state.styled.pool.styles[sid.to_u64()].clone()
+        pushed_container = enter_container_if_needed(mut state, node_id, s, cw, ch_opt)
+    }
+    (pushed_container, counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id))
+}
+
 priv fn exit_container_if_needed(mut state: LayoutState, pushed: bool) -> () {
     if pushed && !state.active_containers.is_empty() {
         let _ = try { state.active_containers.pop()? } catch { std.NotFound { .. } => return }
@@ -13030,14 +13043,8 @@ priv fn push_block_frame_or_leaf(
     } else {
         STYLE_NONE
     }
-    let pushed_container = false
-    if state.styled.pool.styles[sid.to_u64()].container_type != ContainerType.Normal {
-        // Entering a container restyles its subtree and can grow the style pool.
-        let st_enter = state.styled.pool.styles[sid.to_u64()].clone()
-        let ch_opt_cq: Option<f64> = if setup.has_def_h { .Some(setup.child_avail_h) } else { .None }
-        pushed_container = enter_container_if_needed(mut state, node_id, st_enter, setup.cw, ch_opt_cq)
-    }
-    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
+    let ch_opt_cq: Option<f64> = if setup.has_def_h { .Some(setup.child_avail_h) } else { .None }
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, setup.cw, ch_opt_cq)
     let prev_line_clamp = state.line_clamp_remaining
     let pushed_line_clamp = false
     let st_clamp = state.styled.pool.styles[sid.to_u64()]
@@ -15326,21 +15333,29 @@ priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool
     flex_align_stretches(resolve_item_align(align_items, s.align_self)) && !s.margin_left.is_auto() && !s.margin_right.is_auto()
 }
 
+// Kept out of the caller, whose stack frame every nested column repeats.
+@inline(never)
+priv fn measured_style(mut state: LayoutState, sid: u32, fits: bool) -> u32 {
+    let st = state.styled.pool.get(sid)
+    // Neither the height nor the width it would give through an aspect ratio counts here.
+    st.calc_height = .None
+    st.height = Length.auto()
+    if fits {
+        // Its limits don't count in the height of the content. The flex container applies them.
+        st.min_height = Length.pt(0.0)
+        st.max_height = Length.none()
+    }
+    state.styled.pool.intern(move st)
+}
+
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
     cw: f64, avail_h: f64, href: str, stretches: bool, fits: bool,
 ) -> f64 {
     let sid = state.styled.node_style_id(node_id)
     if known_column_height(state, node_id, sid, cw, avail_h, fits) is .Some(h) { return h }
-    // Neither the height nor the width it would give through an aspect ratio counts here.
-    let auto_sid = style_with_height(mut state, sid, Length.auto())
-    let st = state.styled.pool.get(auto_sid)
-    if fits {
-        // Its limits don't count in the height of the content. The flex container applies them.
-        st.min_height = Length.pt(0.0)
-        st.max_height = Length.none()
-        auto_sid = state.styled.pool.intern(st.clone())
-    }
+    let auto_sid = measured_style(mut state, sid, fits)
+    let st = state.styled.pool.styles[auto_sid.to_u64()]
     state.styled.node_style[node_id.to_u64()] = auto_sid
     let saved_in_fitted = state.in_fitted_item
     state.in_fitted_item = saved_in_fitted || fits
@@ -15453,9 +15468,7 @@ priv fn layout_flex_box_impl(
     let flex_direct_fixed: Vec<(u64, u32)> = []
     let dom_idx: u64 = 0
 
-    let s_enter = state.styled.pool.styles[sid.to_u64()].clone()
-    let pushed_container = enter_container_if_needed(mut state, node_id, s_enter, cw, definite_ch)
-    let prev_cdepth = counters_enter_node(mut state, s_enter, node_id)
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, cw, definite_ch)
 
     flex_try_push_pseudo_item(mut state, mut fonts, node_id, true, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
 
@@ -17164,9 +17177,7 @@ priv fn layout_grid_box_impl(
     let grid_direct_abs: Vec<(u64, u32)> = []
     let grid_direct_fixed: Vec<(u64, u32)> = []
 
-    let s_enter = state.styled.pool.styles[sid.to_u64()].clone()
-    let pushed_container = enter_container_if_needed(mut state, node_id, s_enter, cw, definite_ch)
-    let prev_cdepth = counters_enter_node(mut state, s_enter, node_id)
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, cw, definite_ch)
 
     let grid_before_txt = ""
     let grid_after_txt = ""
