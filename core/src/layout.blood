@@ -3033,7 +3033,16 @@ priv fn measure_text_intrinsic(
                     let width = add_h + (if seg_e - seg_s == line.len() {
                         lw
                     } else if one_font {
-                        fonts.measure_text(font_id, word[seg_s..seg_e], s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                        let base_w = fonts.measure_text(font_id, word[seg_s..seg_e], s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                        // Blink ComputeMinMaxSizes slices the whole-word ShapeResult at soft break
+                        // points (e.g. after '-'), so the segment's trailing glyph keeps its kerning
+                        // against the following glyph before the break.
+                        if !shy && seg_e < wn && prev_seg_cp != 0u32 {
+                            let (nxt_cp, _) = layout_utf8_next(word, seg_e)
+                            base_w + fonts.measure_kerning(font_id, prev_seg_cp, nxt_cp, s.font_size)
+                        } else {
+                            base_w
+                        }
                     } else {
                         measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e])
                     })
@@ -9447,16 +9456,18 @@ priv fn layout_inline_atoms_with_mut_floats(
         }
 
         // Re-align right/center lines using exact post-shaping width (handles cross-atom
-        // kerning, ligatures, and BiDi/Arabic coalescing differences vs unshaped line_w).
+        // kerning, ligatures, BiDi/Arabic coalescing, and Blink LayoutUnit alignment).
         if !did_justify && line_leader_cnt == 0u64 && (!line_run_indices.is_empty() || !line_children.is_empty()) {
             let is_right_anchored = (cur_is_rtl && line_w > avail_line_w) || align_for_x == TextAlign.Right
             if is_right_anchored || align_for_x == TextAlign.Center {
                 let actual_w = final_pen_x - start_x
-                let corr_dx = if is_right_anchored {
-                    line_w - actual_w
+                let line_base_x = band_l + (if cur_is_rtl { 0.0 } else { indent })
+                let target_x = if cur_is_rtl && actual_w > avail_line_w {
+                    band_l + (avail_line_w - actual_w)
                 } else {
-                    (line_w - actual_w) * 0.5
+                    blink_align_line_x(line_base_x, avail_line_w, actual_w, align_for_x)
                 }
+                let corr_dx = target_x - start_x
                 if actual_w > 0.0 && std.f64.abs(corr_dx) > 1.0e-5 {
                     for ri in 0..line_run_indices.len() {
                         state.runs.shift_run(line_run_indices[ri].to_u64(), corr_dx, 0.0)
@@ -9697,6 +9708,21 @@ priv struct BidiVisItem {
 priv fn blink_layout_unit_ceil_pt(pt: f64) -> f64 {
     if pt <= 0.0 { return pt }
     std.f64.ceil(pt * (64.0 / 0.75) - 1.0e-6) * (0.75 / 64.0)
+}
+
+// Blink LineOffsetForTextAlign: line width is ceiled to LayoutUnit (1/64 CSS px)
+// and centered free space is truncated via integer LayoutUnit / 2.
+priv fn blink_align_line_x(container_x: f64, max_width: f64, line_width: f64, align: TextAlign) -> f64 {
+    let lw = blink_layout_unit_ceil_pt(line_width)
+    match align {
+        TextAlign.Center | TextAlign.WebkitCenter => {
+            if max_width > lw { container_x + blink_layout_unit_trunc_pt((max_width - lw) * 0.5) } else { container_x }
+        }
+        TextAlign.Right | TextAlign.End => {
+            if max_width > lw { container_x + (max_width - lw) } else { container_x }
+        }
+        TextAlign.Left | TextAlign.Start | TextAlign.Justify => container_x
+    }
 }
 
 // One line without BiDi reordering, in source order. Kept out of
@@ -11859,7 +11885,7 @@ priv fn layout_block_fast_leaf_text(
         return .None
     }
     if eff_align != TextAlign.Left {
-        let tx = align_line_x(content_x, cw, text_w, eff_align)
+        let tx = blink_align_line_x(content_x, cw, text_w, eff_align)
         if tx != content_x {
             state.runs.shift_run(r_idx.to_u64(), tx - content_x, 0.0)
         }
@@ -19226,9 +19252,9 @@ priv fn measure_grid_intrinsic(
     if depth >= 32u32 {
         return IntrinsicWidths { min_w: h_chrome + h_margin, max_w: h_chrome + h_margin }
     }
-    let s_col_gap = s.column_gap
+    let s_col_gap = blink_layout_unit_trunc_pt(s.column_gap)
     let (col_tracks, col_is_autofit, has_auto_fit) = expand_grid_auto_repeats(s.grid_template_columns.view_of(), .None, s_col_gap)
-    let (grid_tpl_rows, _, _) = expand_grid_auto_repeats(s.grid_template_rows.view_of(), .None, s.row_gap)
+    let (grid_tpl_rows, _, _) = expand_grid_auto_repeats(s.grid_template_rows.view_of(), .None, blink_layout_unit_trunc_pt(s.row_gap))
     let col_line_names = s.grid_col_line_names.clone()
     let row_line_names = s.grid_row_line_names.clone()
     let grid_auto_cols = s.grid_auto_columns.clone()
@@ -19701,8 +19727,8 @@ priv fn layout_grid_box_impl(
         .None
     }
     let child_avail_h = definite_ch ?? -1.0
-    let s_col_gap = s.column_gap + (s.column_gap_pct / 100.0) * cw
-    let s_row_gap = if definite_ch is .Some(dch) { s.row_gap + (s.row_gap_pct / 100.0) * dch } else { s.row_gap }
+    let s_col_gap = blink_layout_unit_trunc_pt(s.column_gap + (s.column_gap_pct / 100.0) * cw)
+    let s_row_gap = blink_layout_unit_trunc_pt(if definite_ch is .Some(dch) { s.row_gap + (s.row_gap_pct / 100.0) * dch } else { s.row_gap })
     let s_justify_content = s.justify_content
     let s_justify_items = s.justify_items
     let s_align_items = s.align_items
@@ -20264,8 +20290,8 @@ priv fn layout_grid_box_impl(
                 } else {
                     let iw = measure_node_intrinsic(state, fonts, p.node_id, 0u32)
                     let hm = std.f64.max(0.0, cm.left) + std.f64.max(0.0, cm.right)
-                    let min_box = std.f64.max(0.0, iw.min_w - hm)
-                    let max_box = std.f64.max(min_box, std.f64.max(0.0, iw.max_w - hm) + 0.5)
+                    let min_box = blink_layout_unit_ceil_pt(std.f64.max(0.0, iw.min_w - hm))
+                    let max_box = std.f64.max(min_box, blink_layout_unit_ceil_pt(std.f64.max(0.0, iw.max_w - hm)))
                     let fit_box = std.f64.min(std.f64.max(min_box, std.f64.max(0.0, span_w - hm)), max_box)
                     let clamped_c = clamp_content_width_node(state, fonts, p.node_id, ps, std.f64.max(0.0, fit_box - ihc), span_w, ipad, ibdr, cm)
                     .Some(clamped_c + ihc)
@@ -21919,13 +21945,31 @@ priv fn distribute_excess_height_to_rows(
         }
     }
 
-    // Step 2: unconstrained non-empty rows (proportionally to current height)
+    // Step 2: unconstrained non-empty rows (proportionally to current height,
+    // using Blink LayoutUnit floor + remainder-on-last-row distribution).
     if unconst_nonempty_sum > 0.001 {
+        let last_i = n
         for i in 0..n {
-            if metas[i].is_collapsed { continue }
+            if metas[i].is_collapsed && work_h[i] <= 0.001 { continue }
+            let is_const = metas[i].is_fixed_constrained || (metas[i].pct.is_some() && pct_base_h.is_some())
+            if !is_const && work_h[i] > 0.001 { last_i = i }
+        }
+        let rem_lu = blink_layout_unit_trunc_pt(rem)
+        let rem_left = rem_lu
+        for i in 0..n {
+            if metas[i].is_collapsed && work_h[i] <= 0.001 { continue }
             let is_const = metas[i].is_fixed_constrained || (metas[i].pct.is_some() && pct_base_h.is_some())
             if !is_const && work_h[i] > 0.001 {
-                adds[i] = adds[i] + rem * (work_h[i] / unconst_nonempty_sum)
+                let share = if i == last_i {
+                    std.f64.max(0.0, rem_left)
+                } else {
+                    let s = blink_layout_unit_trunc_pt(rem_lu * (work_h[i] / unconst_nonempty_sum))
+                    rem_left = rem_left - s
+                    s
+                }
+                if !metas[i].is_collapsed {
+                    adds[i] = adds[i] + share
+                }
             }
         }
         return adds
@@ -23753,8 +23797,8 @@ priv fn measure_section_cols(
                                 anon_bh = 0.5 * (max_s + max_e)
                             }
                         }
-                        col_min[c] = std.f64.max(col_min[c], iw.min_w + anon_bh)
-                        col_max[c] = std.f64.max(col_max[c], std.f64.max(iw.min_w, iw.max_w) + anon_bh)
+                        col_min[c] = std.f64.max(col_min[c], blink_layout_unit_ceil_pt(iw.min_w + anon_bh))
+                        col_max[c] = std.f64.max(col_max[c], blink_layout_unit_ceil_pt(std.f64.max(iw.min_w, iw.max_w) + anon_bh))
                     }
                     continue
                 }
@@ -23846,22 +23890,22 @@ priv fn measure_section_cols(
                         col_sample_chrome[c] = content_box_add
                     }
                     let iw = measure_node_intrinsic_impl(state, fonts, cell.node_id, depth, true)
-                    let cell_min = if has_grid_bdr {
+                    let cell_min = blink_layout_unit_ceil_pt(if has_grid_bdr {
                         std.f64.max(0.0, iw.min_w - (cell_bl + cell_br) + eff_bh)
                     } else {
                         let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
                         let extra_tbl_l = if is_collapse && c == 0u64 { std.f64.max(0.0, 0.5 * (tbl_bl_w - cell_bl)) } else { 0.0 }
                         let extra_tbl_r = if is_collapse && c + 1u64 >= col_min.len() { std.f64.max(0.0, 0.5 * (tbl_br_w - cell_br)) } else { 0.0 }
                         std.f64.max(0.0, iw.min_w - collapse_trim) + extra_tbl_l + extra_tbl_r
-                    }
-                    let cell_max = if has_grid_bdr {
+                    })
+                    let cell_max = blink_layout_unit_ceil_pt(if has_grid_bdr {
                         std.f64.max(cell_min, iw.max_w - (cell_bl + cell_br) + eff_bh)
                     } else {
                         let collapse_trim = if is_collapse { 0.5 * (cell_bl + cell_br) } else { 0.0 }
                         let extra_tbl_l = if is_collapse && c == 0u64 { std.f64.max(0.0, 0.5 * (tbl_bl_w - cell_bl)) } else { 0.0 }
                         let extra_tbl_r = if is_collapse && c + 1u64 >= col_min.len() { std.f64.max(0.0, 0.5 * (tbl_br_w - cell_br)) } else { 0.0 }
                         std.f64.max(cell_min, iw.max_w - collapse_trim + extra_tbl_l + extra_tbl_r)
-                    }
+                    })
                     if cell_css_min_opt is .Some(mno) {
                         cell_min = std.f64.max(cell_min, mno)
                         cell_max = std.f64.max(cell_max, mno)
@@ -23887,13 +23931,13 @@ priv fn measure_section_cols(
                 let chr = col_sample_chrome[c]
                 if !max_word.is_empty() {
                     let iw_w = measure_text_intrinsic(fonts, max_word, st_c)
-                    col_min[c] = std.f64.max(col_min[c], iw_w.min_w + chr)
-                    col_max[c] = std.f64.max(col_max[c], iw_w.max_w + chr)
+                    col_min[c] = std.f64.max(col_min[c], blink_layout_unit_ceil_pt(iw_w.min_w + chr))
+                    col_max[c] = std.f64.max(col_max[c], blink_layout_unit_ceil_pt(iw_w.max_w + chr))
                 }
                 if !max_line.is_empty() {
                     let iw_l = measure_text_intrinsic(fonts, max_line, st_c)
-                    col_min[c] = std.f64.max(col_min[c], iw_l.min_w + chr)
-                    col_max[c] = std.f64.max(col_max[c], iw_l.max_w + chr)
+                    col_min[c] = std.f64.max(col_min[c], blink_layout_unit_ceil_pt(iw_l.min_w + chr))
+                    col_max[c] = std.f64.max(col_max[c], blink_layout_unit_ceil_pt(iw_l.max_w + chr))
                 }
             }
         }
@@ -24392,7 +24436,7 @@ priv fn try_layout_plain_table_cell(
     }
     let eff_align = resolve_leaf_text_align(s)
     if eff_align != TextAlign.Left {
-        let tx = align_line_x(content_x, cw, text_w, eff_align)
+        let tx = blink_align_line_x(content_x, cw, text_w, eff_align)
         if tx != content_x {
             state.runs.shift_run(r_idx.to_u64(), tx - content_x, 0.0)
         }
