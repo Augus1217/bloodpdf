@@ -1867,8 +1867,8 @@ priv fn svg_collect_clip_ops(
             if ctag == "use" {
                 if svg_parse_href_id(dom, cid) is .Some(ref_id) {
                     if svg_lookup_def(dom, mut defs, SVG_DEF_IDS, ref_id) is .Some(target_id) {
-                        let ux = if svg_get_attr_ci(dom, cid, "x") is .Some(s) { svg_parse_length(s, vb_w, font_size, dom.root_font_size) ?? 0.0 } else { 0.0 }
-                        let uy = if svg_get_attr_ci(dom, cid, "y") is .Some(s) { svg_parse_length(s, vb_h, font_size, dom.root_font_size) ?? 0.0 } else { 0.0 }
+                        let ux = svg_attr_len(dom, cid, "x", vb_w, font_size)
+                        let uy = svg_attr_len(dom, cid, "y", vb_h, font_size)
                         let u_ctm = Matrix2D.mul(child_ctm, Matrix2D.translate(ux, uy))
                         if target_id.to_u64() < dom.nodes.len() && !svg_node_is_display_none(dom, target_id, styled) && svg_conditions_hold(dom, target_id) {
                             let ttag = svg_lower_ascii(dom.node_tag(target_id))
@@ -1961,17 +1961,13 @@ priv fn svg_render_text_children(
                 let has_explicit_xy = false
                 let new_x = pen_x
                 let new_y = pen_y
-                if svg_get_attr_ci(dom, cid, "x") is .Some(xs) {
-                    if svg_parse_length(xs, vb_w, ts_st.font_size, dom.root_font_size) is .Some(xv) {
-                        new_x = xv
-                        has_explicit_xy = true
-                    }
+                if svg_attr_len_opt(dom, cid, "x", vb_w, ts_st.font_size) is .Some(xv) {
+                    new_x = xv
+                    has_explicit_xy = true
                 }
-                if svg_get_attr_ci(dom, cid, "y") is .Some(ys) {
-                    if svg_parse_length(ys, vb_h, ts_st.font_size, dom.root_font_size) is .Some(yv) {
-                        new_y = yv
-                        has_explicit_xy = true
-                    }
+                if svg_attr_len_opt(dom, cid, "y", vb_h, ts_st.font_size) is .Some(yv) {
+                    new_y = yv
+                    has_explicit_xy = true
                 }
                 if has_explicit_xy {
                     svg_flush_text_chunk(dom, mut defs, styled, vb_w, vb_h, mut chunk, chunk_anchor, chunk_start_x, mut cmds)
@@ -1981,12 +1977,8 @@ priv fn svg_render_text_children(
                     chunk_anchor = ts_st.text_anchor.clone()
                     pending_space = false
                 }
-                if svg_get_attr_ci(dom, cid, "dx") is .Some(dxs) {
-                    pen_x += svg_parse_length(dxs, vb_w, ts_st.font_size, dom.root_font_size) ?? 0.0
-                }
-                if svg_get_attr_ci(dom, cid, "dy") is .Some(dys) {
-                    pen_y += svg_parse_length(dys, vb_h, ts_st.font_size, dom.root_font_size) ?? 0.0
-                }
+                pen_x += svg_attr_len(dom, cid, "dx", vb_w, ts_st.font_size)
+                pen_y += svg_attr_len(dom, cid, "dy", vb_h, ts_st.font_size)
                 svg_render_text_children(
                     dom, cid, ts_st, vb_w, vb_h, mut defs, styled, ts_st.opacity, depth + 1u32,
                     mut pen_x, mut pen_y, mut emitted_any, mut pending_space,
@@ -2153,14 +2145,6 @@ priv struct SvgGradCommon {
     chain: Vec<u32>
 }
 
-priv fn svg_grad_coord_val(raw: Option<str>, user_space: bool, ref_len: f64, def_user: f64, def_obb: f64, em: f64, rem: f64) -> f64 {
-    if raw is .Some(s) {
-        if user_space { svg_parse_length(s, ref_len, em, rem) ?? def_user } else { svg_parse_grad_coord(s, def_obb) }
-    } else {
-        if user_space { def_user } else { def_obb }
-    }
-}
-
 priv fn svg_resolve_grad_common(
     dom: DomTree,
     mut defs: SvgDefs,
@@ -2211,14 +2195,17 @@ priv fn svg_resolve_grad_common(
     .Some(SvgGradCommon { stops: move stops, user_space, is_reflect, repeating, grad_transform, chain: move chain })
 }
 
-priv fn svg_grad_chain_attr(dom: DomTree, chain: [u32], expected_tag: str, attr: str) -> Option<str> {
+priv fn svg_grad_coord_val(
+    dom: DomTree, chain: [u32], expected_tag: str, attr: str, user_space: bool, ref_len: f64, def_user: f64, def_obb: f64, em: f64,
+) -> f64 {
     for i in 0..chain.len() {
-        let cur = chain[i]
-        if svg_lower_ascii(dom.node_tag(cur)) == expected_tag {
-            if svg_get_attr_ci(dom, cur, attr) is .Some(v) { return .Some(v) }
+        if svg_lower_ascii(dom.node_tag(chain[i])) == expected_tag {
+            if svg_get_attr_ci(dom, chain[i], attr) is .Some(s) {
+                return if user_space { svg_parse_length(s, ref_len, em, dom.root_font_size) ?? def_user } else { svg_parse_grad_coord(s, def_obb) }
+            }
         }
     }
-    .None
+    if user_space { def_user } else { def_obb }
 }
 
 priv fn svg_resolve_linear_gradient(
@@ -2238,10 +2225,10 @@ priv fn svg_resolve_linear_gradient(
     let ch = gc.chain.view_of()
     let user_space = gc.user_space
     let grad_transform = gc.grad_transform
-    let x1 = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "lineargradient", "x1"), user_space, vb_w, 0.0, 0.0, defs.font_size, dom.root_font_size)
-    let y1 = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "lineargradient", "y1"), user_space, vb_h, 0.0, 0.0, defs.font_size, dom.root_font_size)
-    let x2 = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "lineargradient", "x2"), user_space, vb_w, vb_w, 1.0, defs.font_size, dom.root_font_size)
-    let y2 = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "lineargradient", "y2"), user_space, vb_h, 0.0, 0.0, defs.font_size, dom.root_font_size)
+    let x1 = svg_grad_coord_val(dom, ch, "lineargradient", "x1", user_space, vb_w, 0.0, 0.0, defs.font_size)
+    let y1 = svg_grad_coord_val(dom, ch, "lineargradient", "y1", user_space, vb_h, 0.0, 0.0, defs.font_size)
+    let x2 = svg_grad_coord_val(dom, ch, "lineargradient", "x2", user_space, vb_w, vb_w, 1.0, defs.font_size)
+    let y2 = svg_grad_coord_val(dom, ch, "lineargradient", "y2", user_space, vb_h, 0.0, 0.0, defs.font_size)
 
     let q1 = Matrix2D.apply(grad_transform, Point { x: x1, y: y1 })
     let q2 = Matrix2D.apply(grad_transform, Point { x: x2, y: y2 })
@@ -2300,12 +2287,12 @@ priv fn svg_resolve_radial_gradient(
     let stops = move gc.stops
 
     let r_ref = std.f64.hypot(vb_w, vb_h) * 0.7071067811865475
-    let cx = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "radialgradient", "cx"), user_space, vb_w, vb_w * 0.5, 0.5, defs.font_size, dom.root_font_size)
-    let cy = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "radialgradient", "cy"), user_space, vb_h, vb_h * 0.5, 0.5, defs.font_size, dom.root_font_size)
-    let r = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "radialgradient", "r"), user_space, r_ref, r_ref * 0.5, 0.5, defs.font_size, dom.root_font_size)
-    let fx = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "radialgradient", "fx"), user_space, vb_w, cx, cx, defs.font_size, dom.root_font_size)
-    let fy = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "radialgradient", "fy"), user_space, vb_h, cy, cy, defs.font_size, dom.root_font_size)
-    let r0 = svg_grad_coord_val(svg_grad_chain_attr(dom, ch, "radialgradient", "fr"), user_space, r_ref, 0.0, 0.0, defs.font_size, dom.root_font_size)
+    let cx = svg_grad_coord_val(dom, ch, "radialgradient", "cx", user_space, vb_w, vb_w * 0.5, 0.5, defs.font_size)
+    let cy = svg_grad_coord_val(dom, ch, "radialgradient", "cy", user_space, vb_h, vb_h * 0.5, 0.5, defs.font_size)
+    let r = svg_grad_coord_val(dom, ch, "radialgradient", "r", user_space, r_ref, r_ref * 0.5, 0.5, defs.font_size)
+    let fx = svg_grad_coord_val(dom, ch, "radialgradient", "fx", user_space, vb_w, cx, cx, defs.font_size)
+    let fy = svg_grad_coord_val(dom, ch, "radialgradient", "fy", user_space, vb_h, cy, cy, defs.font_size)
+    let r0 = svg_grad_coord_val(dom, ch, "radialgradient", "fr", user_space, r_ref, 0.0, 0.0, defs.font_size)
 
     let gt_axis_aligned = std.f64.abs(gt.b) < 1.0e-6 && std.f64.abs(gt.c) < 1.0e-6
     let ctm_axis_aligned = std.f64.abs(ctm.b) < 1.0e-6 && std.f64.abs(ctm.c) < 1.0e-6
