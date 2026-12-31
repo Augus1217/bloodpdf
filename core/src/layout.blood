@@ -1639,10 +1639,16 @@ priv fn decode_background_tile(
                 let (dom, root) = svg_parse_mini_dom(source)
                 let .Some(rid) = root else { return .None }
                 let nat = svg_intrinsic_size(dom, rid, true)
-                let has_ratio = svg_parse_viewbox(dom, rid).is_some()
+                let has_ratio = nat.aspect_ratio > 0.001
                 let nw = if nat.has_width || has_ratio { nat.width } else { area_w }
                 let nh = if nat.has_height || has_ratio { nat.height } else { area_h }
-                let (width, height) = background_tile_size(size, area_w, area_h, nw, nh)
+                let (width, height) = if has_ratio || size.kind == BackgroundSizeKind.Auto {
+                    background_tile_size(size, area_w, area_h, nw, nh)
+                } else if size.kind == BackgroundSizeKind.Explicit {
+                    (size.width.resolve_opt(area_w) ?? nw, size.height.resolve_opt(area_h) ?? nh)
+                } else {
+                    (area_w, area_h)
+                }
                 if width <= 0.0 || height <= 0.0 { return .None }
                 let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
                 let commands = draw_svg_image(mut state, mut fonts, dom, rid, target, Color.black())
@@ -3711,8 +3717,7 @@ priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> Option<(f64, f
                         let sz = svg_intrinsic_size(sdom, srid, true)
                         let nw = if sz.width > 0.0 { sz.width } else { 100.0 }
                         let nh = if sz.height > 0.0 { sz.height } else { 100.0 }
-                        let ar_opt: Option<f64> = if sz.aspect_ratio > 0.001 { .Some(sz.aspect_ratio) } else { .None }
-                        return .Some((nw, nh, ar_opt))
+                        return .Some((nw, nh, .Some(sz.aspect_ratio)))
                     }
                 }
                 _ => {}
@@ -3782,7 +3787,7 @@ priv fn resolve_replaced_size(
     css_h: Option<f64>,
     nat_w: f64,
     nat_h: f64,
-    ar: f64,
+    ar: f64, // 0 without a ratio, which keeps the natural width and height apart.
     avail_w: f64,
     avail_h: f64,
     pad: EdgeValues,
@@ -3790,7 +3795,7 @@ priv fn resolve_replaced_size(
 ) -> (f64, f64) {
     if forced_outer_w is .Some(fw) {
         let cw = std.f64.max(0.0, fw - pad.left - pad.right - border.left - border.right)
-        let ch = if css_h is .Some(h_raw) { to_content_h(s, h_raw, pad, border) } else { cw / ar }
+        let ch = if css_h is .Some(h_raw) { to_content_h(s, h_raw, pad, border) } else if ar > 0.001 { cw / ar } else { nat_h }
         return (clamp_content_width(s, cw, avail_w, pad, border), clamp_content_height(s, ch, avail_h, pad, border))
     }
     if eff_w is .Some(w) && eff_h is .Some(h) {
@@ -3798,12 +3803,12 @@ priv fn resolve_replaced_size(
     }
     if eff_w is .Some(w) {
         let cw = clamp_content_width(s, w, avail_w, pad, border)
-        let ch = clamp_content_height(s, cw / ar, avail_h, pad, border)
+        let ch = clamp_content_height(s, if ar > 0.001 { cw / ar } else { nat_h }, avail_h, pad, border)
         return (cw, ch)
     }
     if eff_h is .Some(h) {
         let ch = clamp_content_height(s, h, avail_h, pad, border)
-        let cw = clamp_content_width(s, ch * ar, avail_w, pad, border)
+        let cw = clamp_content_width(s, if ar > 0.001 { ch * ar } else { nat_w }, avail_w, pad, border)
         return (cw, ch)
     }
     // Both width and height are auto: CSS 2.1 §10.4 constraint transfer preserving aspect ratio.
@@ -4097,7 +4102,7 @@ priv fn layout_img_element(
                     let sz = svg_intrinsic_size(sdom, srid, true)
                     nat_w = if sz.width > 0.0 { sz.width } else { 100.0 }
                     nat_h = if sz.height > 0.0 { sz.height } else { 100.0 }
-                    if sz.aspect_ratio > 0.001 { svg_ar_opt = .Some(sz.aspect_ratio) }
+                    svg_ar_opt = .Some(sz.aspect_ratio)
                     svg_dom_opt = .Some((move sdom, srid))
                     img_loaded = true
                 }
@@ -4157,7 +4162,8 @@ priv fn layout_img_element(
     let img_h = ch
     let nat_ar = if nat_h > 0.001 { nat_w / nat_h } else { 1.0 }
     if cw > 0.0 && ch > 0.0 {
-        if s.object_fit != ObjectFit.Fill {
+        // An SVG without a ratio fills the box.
+        if s.object_fit != ObjectFit.Fill && (svg_ar_opt ?? 1.0) > 0.001 {
             let box_ar = cw / ch
             match s.object_fit {
                 ObjectFit.Contain => {
@@ -24004,7 +24010,7 @@ priv fn new_layout_state(
     viewport_w: f64,
     viewport_h: f64,
 ) -> LayoutState {
-    dom.root_font_size = get_node_style(styled, dom_find_html(dom)).font_size / 0.75
+    dom.root_font_size = styled.rem_pt / 0.75
     LayoutState {
         dom
         styled
