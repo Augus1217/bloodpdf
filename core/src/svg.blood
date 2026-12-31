@@ -1118,6 +1118,38 @@ priv fn svg_mask_reset_color(prop: str, val: str, around: Color) -> Color {
     if prop == "all" && svg_lower_ascii(val.trim()) == "initial" { Color.black() } else { around }
 }
 
+// Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask.
+priv fn svg_resets_all(dom: DomTree, node_id: u32, is_mask: bool, val: str) -> bool {
+    is_mask || (svg_lower_ascii(val.trim()) == "initial" && svg_is_in_mask(dom, node_id))
+}
+
+fn svg_is_in_mask(dom: DomTree, node_id: u32) -> bool {
+    let nid = node_id
+    while nid != DOM_NONE {
+        if dom.node_tag_is(nid, "mask") { return true }
+        nid = dom.nodes[nid.to_u64()].parent
+    }
+    false
+}
+
+// Whether text is drawn wider than it should be, since `textLength` and `writing-mode` aren't supported.
+priv fn svg_text_size_is_unknown(dom: DomTree, node_id: u32) -> bool {
+    let cid = dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && svg_get_attr_ci(dom, cid, "textlength").is_some() { return true }
+        cid = dom.next_sibling(cid)
+    }
+    if svg_get_attr_ci(dom, node_id, "textlength").is_some() { return true }
+    let nid = node_id
+    while nid != DOM_NONE {
+        let mode = svg_get_attr_ci(dom, nid, "writing-mode") ?? ""
+        for (p, v) in svg_parse_inline_style(svg_get_attr_ci(dom, nid, "style") ?? "") { if p == "writing-mode" { mode = v } }
+        if !mode.is_empty() { return !packed_str_has(";horizontal-tb;lr;lr-tb;rl;", svg_lower_ascii(mode.trim())) }
+        nid = dom.nodes[nid.to_u64()].parent
+    }
+    false
+}
+
 // The inline style of a mask, with what is `!important` last.
 priv fn svg_mask_inline_style(style_str: str) -> Vec<(str, str)> {
     let decls = parse_inline_declarations(style_str)
@@ -1140,7 +1172,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
                 let (p, v) = decls[i]
-                if is_mask && (p == "color" || p == "all") { st.color = svg_mask_reset_color(p, v, color) }
+                if (is_mask && p == "color") || (p == "all" && svg_resets_all(dom, node_id, is_mask, v)) { st.color = svg_mask_reset_color(p, v, color) }
                 if p == "color" {
                     svg_apply_prop(mut st, p, v, vb_w)
                 }
@@ -1151,7 +1183,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if p == "color" || (is_root && (p == "opacity" || p == "transform" || p == "transform-origin")) {
                     continue
                 }
-                if is_mask { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(dom, node_id, is_mask, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
         svg_apply_pending_transform(mut st, vb_w, vb_h)
@@ -1188,7 +1220,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         let decls = if is_mask { svg_mask_inline_style(style_str) } else { svg_parse_inline_style(style_str) }
         for i in 0..decls.len() {
             let (p, v) = decls[i]
-            if is_mask && (p == "color" || p == "all") { st.color = svg_mask_reset_color(p, v, color) }
+            if (is_mask && p == "color") || (p == "all" && svg_resets_all(dom, node_id, is_mask, v)) { st.color = svg_mask_reset_color(p, v, color) }
             if p == "color" {
                 svg_apply_prop(mut st, p, v, vb_diag)
             }
@@ -1196,7 +1228,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         for i in 0..decls.len() {
             let (p, v) = decls[i]
             if p != "color" {
-                if is_mask { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(dom, node_id, is_mask, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
     }
@@ -3235,7 +3267,7 @@ priv fn svg_render_element(
                 }
             }
         }
-    } else if defs.is_measuring && tag != "text" {
+    } else if defs.is_measuring && (tag != "text" || svg_text_size_is_unknown(dom, node_id)) {
         // Only text is measured this way.
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
