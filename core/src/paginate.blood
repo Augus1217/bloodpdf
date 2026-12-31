@@ -13365,6 +13365,13 @@ pub fn StreamingPaginatorSession.begin(
     )
 }
 
+// The padding and margin above the first content give way when it would otherwise be cut off below the page.
+priv fn shrink_inset_above(mut p: Paginator, content_h: f64) {
+    if p.page_is_empty && content_h > p.remaining_h() + FIT_SLACK {
+        p.cursor_y = std.f64.max(p.continuation_top, p.cursor_y + p.remaining_h() - content_h)
+    }
+}
+
 pub fn StreamingPaginatorSession.begin_with_registries(
     move root_box: LayoutBox,
     move fixed_boxes: Vec<LayoutBox>,
@@ -13531,6 +13538,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                 }
             }
             let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+            if starts_too_late(child, p.remaining_h(), p.style_pool, p.edge_pool, 0u32) { shrink_inset_above(mut p, child.rect.h) }
             p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
             flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
             i = i + 1u64
@@ -13648,8 +13656,6 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             p.lazy_ctx = .Some(move lazy)
         }
     }
-    // A first row that doesn't fit below the padding or margin of <body> goes to the next page.
-    if p.cursor_y > p.continuation_top { p.page_is_empty = false }
     let first_row_opt: Option<LayoutBox> = if r0_grp_len == 1u64 {
         p.layout_lazy_row(sec_idx, 0u64, mut fonts, mut images)
     } else {
@@ -13668,6 +13674,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             p.extras.truncate(table_extras_mark)
         }
     }
+    shrink_inset_above(mut p, top_cap_h + table_top_inset + thead_h + first_keep_h)
 
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
@@ -13869,6 +13876,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
             }
         }
         let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
+        if starts_too_late(child, p.remaining_h(), p.style_pool, p.edge_pool, 0u32) { shrink_inset_above(mut p, child.rect.h) }
         p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
         i += 1u64
@@ -14303,7 +14311,6 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
             if (need_break_before || !fits_here) && can_break_here {
                 let will_emit_tfoot = sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0)
                 propagate_collapsed_break_border(mut sess.p, row, sess.table_bdr_collapse, sess.rows_on_page, will_emit_tfoot)
-                row.children = []
                 let did_rewind = sess_advance_table_page(
                     mut sess,
                     if need_break_before { row_brk_before } else { BreakValue.Auto },
@@ -14365,6 +14372,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                 sess.p.cursor_y = sess.p.cursor_y + placed_h + sess.spacing_v
                 sess.emitted_table_h = sess.emitted_table_h + placed_h + sess.spacing_v
                 sess.p.page_is_empty = false
+                sess.p.cur_page_committed = true
                 sess.rows_on_page = sess.rows_on_page + 1u64
             }
 
@@ -14561,6 +14569,43 @@ priv fn report_streamed_image_warnings(sess: StreamingPaginatorSession, mut warn
     if sess.p.lazy_ctx is .Some(lazy) { report_unresolved_images(lazy.unresolved, mut warnings) }
 }
 
+// Place a box that follows the streamed table, after the pending break and the collapsed margin.
+priv fn sess_place_trailing(
+    mut sess: StreamingPaginatorSession,
+    move tb: LayoutBox,
+    x_offset: f64,
+    mut prev_mb: f64,
+    mut brk_after: BreakValue,
+    mut fonts: FontRegistry,
+    images: [DecodedImage],
+) {
+    let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
+    let tb_pos = sess.p.style_pool.styles[tb.style_id.to_u64()].position
+    if tb_pos != Position.Absolute && tb_pos != Position.Fixed {
+        if is_forced_break(brk_after) {
+            sess.p.ensure_page_for_side(brk_after)
+            brk_after = BreakValue.Auto
+        }
+        // The rows may be on a page with another name, but content with the table's own name still follows them.
+        let name = effective_start_page_name(tb, sess.p.style_pool, sess.p.edge_pool, 0u32)
+        if sess.p.cur_page == sess.slice_start_page && name == sess.p.style_pool.styles[sess.table.style_id.to_u64()].page_name {
+            sess.p.cur_page_name = name
+        }
+        let m = box_margin(tb, sess.p.edge_pool)
+        let gap = if prev_mb >= 0.0 && m.top >= 0.0 { std.f64.max(prev_mb, m.top) }
+            else if prev_mb <= 0.0 && m.top <= 0.0 { std.f64.min(prev_mb, m.top) }
+            else { prev_mb + m.top }
+        if !sess.p.page_is_empty {
+            if gap > 0.0 && gap <= sess.p.remaining_h() { sess.p.cursor_y = sess.p.cursor_y + gap }
+            else if gap > 0.0 { sess.p.advance_page() }
+            else if gap < 0.0 { sess.p.cursor_y = std.f64.max(0.0, sess.p.cursor_y + gap) }
+        }
+        prev_mb = m.bottom
+    }
+    sess.p.place_box(move tb, if is_icb_abs { 0.0 } else { x_offset }, sess.fixed_boxes.view_of(), mut fonts, images)
+    flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images, sess.p.cur_page.to_u64())
+}
+
 pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     mut sess: StreamingPaginatorSession,
     move extra_footers: Vec<LayoutBox>,
@@ -14615,52 +14660,12 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
         let .Some(wf) = move wf_opt else { break }
         // Content after the table is laid out on its own, from the wrapper's content edge.
         let place_x = wf.x_offset + wf.content_x
-        let pre_trails = std.mem.take(mut wf.trailing_boxes)
-        for tb in move pre_trails {
-            let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
-            let tb_pos = sess.p.style_pool.styles[tb.style_id.to_u64()].position
-            if tb_pos != Position.Absolute && tb_pos != Position.Fixed {
-                if is_forced_break(brk_after) {
-                    sess.p.ensure_page_for_side(brk_after)
-                    brk_after = BreakValue.Auto
-                }
-                let m = box_margin(tb, sess.p.edge_pool)
-                let gap = if prev_mb >= 0.0 && m.top >= 0.0 { std.f64.max(prev_mb, m.top) }
-                    else if prev_mb <= 0.0 && m.top <= 0.0 { std.f64.min(prev_mb, m.top) }
-                    else { prev_mb + m.top }
-                if !sess.p.page_is_empty {
-                    if gap > 0.0 && gap <= sess.p.remaining_h() { sess.p.cursor_y = sess.p.cursor_y + gap }
-                    else if gap > 0.0 { sess.p.advance_page() }
-                    else if gap < 0.0 { sess.p.cursor_y = std.f64.max(0.0, sess.p.cursor_y + gap) }
-                }
-                prev_mb = m.bottom
-            }
-            sess.p.place_box(move tb, if is_icb_abs { 0.0 } else { wf.x_offset }, sess.fixed_boxes.view_of(), mut fonts, images.view_of())
-            flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images.view_of(), sess.p.cur_page.to_u64())
+        for tb in move std.mem.take(mut wf.trailing_boxes) {
+            sess_place_trailing(mut sess, move tb, wf.x_offset, mut prev_mb, mut brk_after, mut fonts, images.view_of())
         }
         if lvl < trailing_levels.len() {
-            let eof_trails = std.mem.take(mut trailing_levels[lvl])
-            for tb in move eof_trails {
-                let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
-                let tb_pos = sess.p.style_pool.styles[tb.style_id.to_u64()].position
-                if tb_pos != Position.Absolute && tb_pos != Position.Fixed {
-                    if is_forced_break(brk_after) {
-                        sess.p.ensure_page_for_side(brk_after)
-                        brk_after = BreakValue.Auto
-                    }
-                    let m = box_margin(tb, sess.p.edge_pool)
-                    let gap = if prev_mb >= 0.0 && m.top >= 0.0 { std.f64.max(prev_mb, m.top) }
-                        else if prev_mb <= 0.0 && m.top <= 0.0 { std.f64.min(prev_mb, m.top) }
-                        else { prev_mb + m.top }
-                    if !sess.p.page_is_empty {
-                        if gap > 0.0 && gap <= sess.p.remaining_h() { sess.p.cursor_y = sess.p.cursor_y + gap }
-                        else if gap > 0.0 { sess.p.advance_page() }
-                        else if gap < 0.0 { sess.p.cursor_y = std.f64.max(0.0, sess.p.cursor_y + gap) }
-                    }
-                    prev_mb = m.bottom
-                }
-                sess.p.place_box(move tb, if is_icb_abs { 0.0 } else { place_x }, sess.fixed_boxes.view_of(), mut fonts, images.view_of())
-                flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images.view_of(), sess.p.cur_page.to_u64())
+            for tb in move std.mem.take(mut trailing_levels[lvl]) {
+                sess_place_trailing(mut sess, move tb, place_x, mut prev_mb, mut brk_after, mut fonts, images.view_of())
             }
         }
         let wf_mb = box_margin(wf.box_shell, sess.p.edge_pool).bottom
