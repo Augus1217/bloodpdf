@@ -459,6 +459,40 @@ async function main() {
     e6.dispose();
   });
 
+  await test('Wasm auto-load: a bundled SDK finds an inlined Wasm, or says how to pass it, and hides Node builtins from bundlers', async () => {
+    const source = readFileSync(join(__dirname, 'index.mjs'), 'utf8');
+    // Bundlers resolve literal specifiers, and fail on 'node:' when they build for a browser.
+    assert.doesNotMatch(source, /\bimport\(\s*['"`]node:/);
+
+    const dir = mkdtempSync(join(tmpdir(), 'bloodpdf-bundle-'));
+    try {
+      const cases = {
+        'moved.mjs': source,
+        // What esbuild makes of import.meta in a CommonJS bundle
+        'commonjs.mjs': source.replaceAll('import.meta.url', '({}).url'),
+      };
+      for (const [name, code] of Object.entries(cases)) {
+        const file = join(dir, name);
+        writeFileSync(file, code);
+        const sdk = await import(pathToFileURL(file).href);
+        await assert.rejects(
+          () => sdk.createEngine(),
+          (err) => err instanceof sdk.BloodPdfError && err.message.includes('bloodpdf/bloodpdf.wasm') && err.cause !== undefined
+        );
+        const engine = await sdk.createEngine(rawWasmBytes);
+        assert.equal(engine.renderDetailed('<p>Bundled</p>').pageCount, 1);
+        engine.dispose();
+      }
+      // Vite inlines the file.
+      const inlined = join(dir, 'inlined.mjs');
+      writeFileSync(inlined, source.replace("'./bloodpdf.wasm'", `'data:application/wasm;base64,${rawWasmBytes.toString('base64')}'`));
+      const { createEngine: createInlined } = await import(pathToFileURL(inlined).href);
+      (await createInlined()).dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('Wasm load error handling: bad Response, corrupt Wasm, unsupported type & non-zero-import rejection', async () => {
     // HTTP 404 Response
     const badResp = new Response('not found', { status: 404 });
@@ -1578,6 +1612,19 @@ async function main() {
       assertValidPdf(ok, 'createEngine(options)');
     } finally {
       engineOpt.dispose();
+    }
+  });
+
+  await test('Memory budget: applying a declaration does not keep or copy large values', async () => {
+    const manyVars = `p{--ink:rgb(${' '.repeat(32000)}0,0,0);${'color:var(--ink);'.repeat(512)}}`;
+    const largeValue = `p{background:url(data:image/png;base64,${'A'.repeat(1 << 20)})}`;
+    for (const [name, css, budgetMiB] of [['many var() declarations', manyVars, 12], ['a large plain value', largeValue, 27]]) {
+      const engine = await createEngine(rawWasmBytes, { maxMemoryBytes: budgetMiB * 1024 * 1024 });
+      try {
+        assertValidPdf(engine.render(`<style>${css}</style><p>Example</p>`), name);
+      } finally {
+        engine.dispose();
+      }
     }
   });
 
@@ -3614,6 +3661,14 @@ async function main() {
     } finally {
       engine.dispose();
     }
+  });
+
+  await test('Package exports: every target and its types are published', async () => {
+    const pkg = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8'));
+    for (const target of Object.values(pkg.exports).flatMap((entry) => Object.values(entry))) {
+      assert.ok(pkg.files.includes(target.slice(2)), `${target} is missing from "files"`);
+    }
+    assert.equal(pkg.exports['./bloodpdf.wasm'].types, './bloodpdf.wasm.d.ts');
   });
 
   await test('Bundler hygiene: sdk/js/index.mjs has no static repo-only ../../dist/bloodpdf.wasm URL literal (Turbopack/Vite)', async () => {
