@@ -1125,9 +1125,10 @@ priv fn svg_mask_reset_color(prop: str, val: str, around: Color) -> Color {
     if prop == "all" && svg_lower_ascii(val.trim()) == "initial" { Color.black() } else { around }
 }
 
-// Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask.
-priv fn svg_resets_all(st: SvgState, is_mask: bool, val: str) -> bool {
-    is_mask || (st.is_in_mask && svg_lower_ascii(val.trim()) == "initial")
+// Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask. So do
+// the other keywords on a shape whose size they would reset, which leaves nothing of it to draw.
+priv fn svg_resets_all(st: SvgState, is_mask: bool, is_sized_by_css: bool, val: str) -> bool {
+    is_mask || (st.is_in_mask && packed_str_has(if is_sized_by_css { ";initial;inherit;unset;revert;" } else { ";initial;" }, svg_lower_ascii(val.trim())))
 }
 
 priv fn svg_is_description(dom: DomTree, node_id: u32) -> bool {
@@ -1150,6 +1151,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     let color = st.color
     let is_mask = dom.node_tag_is(node_id, "mask")
     if is_mask { st.is_in_mask = true }
+    let is_sized_by_css = st.is_in_mask && packed_str_has(";rect;circle;ellipse;path;", svg_lower_ascii(dom.node_tag(node_id)))
     if idx < styled.node_style.len() {
         // Inline SVG participates in the full document CSS cascade: presentation attrs
         // (specificity 0) < author rules < inline style < !important, with var() resolved.
@@ -1157,7 +1159,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
                 let (p, v) = decls[i]
-                if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, v)) { st.color = svg_mask_reset_color(p, v, color) }
+                if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { st.color = svg_mask_reset_color(p, v, color) }
                 if p == "color" {
                     svg_apply_prop(mut st, p, v, vb_w)
                 }
@@ -1168,7 +1170,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if p == "color" || (is_root && (p == "opacity" || p == "transform" || p == "transform-origin")) {
                     continue
                 }
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
         svg_apply_pending_transform(mut st, vb_w, vb_h)
@@ -1206,7 +1208,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         let decls = if is_mask { svg_mask_inline_style(style_str) } else { svg_parse_inline_style(style_str) }
         for i in 0..decls.len() {
             let (p, v) = decls[i]
-            if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, v)) { st.color = svg_mask_reset_color(p, v, color) }
+            if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { st.color = svg_mask_reset_color(p, v, color) }
             if p == "color" {
                 svg_apply_prop(mut st, p, v, vb_diag)
             }
@@ -1214,7 +1216,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         for i in 0..decls.len() {
             let (p, v) = decls[i]
             if p != "color" {
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
     }
@@ -1267,6 +1269,26 @@ priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
     } else {
         .None
     }
+}
+
+// Takes over whether the elements around a mask, from `node_id` and out, are hidden or have translucent paint.
+priv fn svg_inherit_visibility(mut st: SvgState, dom: DomTree, node_id: u32, styled: StyledTree) {
+    let chain: Vec<u32> = []
+    let cur = node_id
+    while cur != DOM_NONE && cur.to_u64() < dom.nodes.len() && chain.len() < SVG_MAX_DEPTH.to_u64() {
+        if dom.nodes[cur.to_u64()].kind == NodeKind.Element { chain.push(cur) }
+        cur = dom.nodes[cur.to_u64()].parent
+    }
+    let around = svg_default_state(st.ctm, st.color)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        svg_apply_node_attrs(mut around, dom, chain[i], 0.0, 0.0, styled, false)
+    }
+    let is_hidden = node_id.to_u64() < styled.node_style.len() && styled.pool.styles[styled.node_style[node_id.to_u64()].to_u64()].visibility != Visibility.Visible
+    st.visible = around.visible && !is_hidden
+    st.fill_opacity = around.fill_opacity
+    st.stroke_opacity = around.stroke_opacity
 }
 
 priv fn svg_inherited_color(dom: DomTree, node_id: u32, styled: StyledTree, fallback_color: Color) -> Color {
@@ -2887,26 +2909,33 @@ priv fn svg_render_path_markers(
     }
 }
 
-// Whether a path can enclose something, which points on one straight line can't.
-priv fn svg_has_area(ops: [PathOp]) -> bool {
+// The parts of a path that can enclose something, which points on one straight line can't.
+priv fn svg_parts_with_area(ops: [PathOp]) -> Vec<PathOp> {
+    let out: Vec<PathOp> = []
+    let first: u64 = 0
+    let has_area = false
     let start = Point { x: 0.0, y: 0.0 }
     let far = Point { x: 0.0, y: 0.0 }
-    for op in ops {
-        match op {
-            .MoveTo { x, y } => {
-                start = Point { x, y }
-                far = Point { x: 0.0, y: 0.0 }
-            }
+    for i in 0..ops.len() + 1 {
+        if i == ops.len() || ops[i] is PathOp.MoveTo { .. } {
+            if has_area { for k in first..i { out.push(ops[k]) } }
+            first = i
+            has_area = false
+            far = Point { x: 0.0, y: 0.0 }
+        }
+        if i == ops.len() { break }
+        match ops[i] {
+            .MoveTo { x, y } => start = Point { x, y }
             .LineTo { x, y } => {
                 let to = Point { x: x - start.x, y: y - start.y }
-                if std.f64.abs(far.x * to.y - far.y * to.x) > 0.001 { return true }
+                if std.f64.abs(far.x * to.y - far.y * to.x) > 0.001 { has_area = true }
                 if std.f64.abs(to.x) + std.f64.abs(to.y) > std.f64.abs(far.x) + std.f64.abs(far.y) { far = to }
             }
-            .CurveTo { .. } => return true
+            .CurveTo { .. } => has_area = true
             .Close => {}
         }
     }
-    false
+    out
 }
 
 priv fn svg_emit_shape(
@@ -3041,8 +3070,10 @@ priv fn svg_emit_shape(
             paint_order_stroke_first: st.paint_order_stroke_first
         }
         if is_split {
-            if svg_has_area(path.ops.view_of()) {
+            let parts = svg_parts_with_area(path.ops.view_of())
+            if !parts.is_empty() {
                 let fill = path.clone()
+                fill.ops = move parts
                 fill.stroke_color = .None
                 fill.stroke_gradient = .None
                 fill.stroke_radial_gradient = .None
@@ -3194,6 +3225,7 @@ priv fn svg_render_element(
             // translucent, that has no paint, or that only counts opacity doesn't pass on its style.
             let color = svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color)
             let mask_st = svg_default_state(mask_ctm, color)
+            svg_inherit_visibility(mut mask_st, dom, dom.nodes[mask_nid.to_u64()].parent, styled)
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
             let has_paint = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty() || mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
             if is_alpha || !has_paint || !mask_st.visible || std.f64.min(mask_st.opacity, std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)) < 1.0 {
