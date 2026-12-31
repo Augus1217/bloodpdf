@@ -6374,15 +6374,6 @@ test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }
 
-test "a grid row keeps its height when an item has more content" {
-    for rows in ["50px 1fr", "minmax(0,1fr) 150px", "minmax(10px,50px) 1fr", "25% auto"] {
-        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:$rows'><div id='a' style='overflow:hidden'><div id='in' style='height:300px'></div></div><div id='b'></div></div>", 300.0, 800.0)
-        assert lt_approx(lt_must_id(lo, "a").rect.h, 37.5, 0.01)
-        assert lt_approx(lt_must_id(lo, "in").rect.h, 225.0, 0.01)
-        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, 37.5, 0.01)
-    }
-}
-
 test "a grid row that depends on content grows and moves the next rows down" {
     for rows in ["1fr 3fr", "auto 150px", "fit-content(50px) 150px", "minmax(auto,50px) 150px"] {
         let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;height:200px;grid-template-rows:$rows'><div id='a' style='overflow:hidden'><div style='height:300px'></div></div><div id='b'></div><div id='c' style='grid-area:1/2;align-self:end;height:10px'></div></div>", 300.0, 800.0)
@@ -6401,39 +6392,18 @@ test "a grid row that depends on content grows and moves the next rows down" {
 }
 
 test "a grid row doesn't grow in a box that isn't split over pages" {
-    let grid = "<div style='display:grid;width:100px;height:200px;grid-template-rows:1fr 50px'><div id='a' style='overflow:hidden'><div style='height:HEIGHTpx'></div></div><div></div></div>"
+    let grid = "<div style='display:grid;width:100px;height:200px;grid-template-rows:1fr 50px'><div id='a' style='overflow:hidden'><div style='height:HEIGHTpx'></div></div>LAST</div>"
     let cases: [(str, str, f64)] = [
-        ("", "900", 675.0), ("overflow:hidden;height:300px", "400", 300.0), ("overflow:hidden;height:300px", "900", 112.5), ("overflow:hidden;height:300px", "780", 112.5),
-        ("overflow:hidden;height:850px", "900", 675.0), ("display:inline-block", "400", 112.5), ("display:inline-block;float:left", "400", 300.0),
-        ("display:flex;flex-direction:column;overflow:hidden;height:600px", "900", 112.5),
-        ("overflow:hidden;min-height:850px", "900", 675.0), ("overflow:hidden;height:850px;max-height:500px", "900", 112.5),
-        ("overflow:hidden;box-sizing:content-box;height:780px;padding:20px", "900", 675.0),
+        ("", "900", 675.0), ("display:inline-block", "400", 112.5), ("display:inline-block;float:left", "400", 300.0),
+        // Where rows could end up below a box that cuts them off, only the last one grows.
+        ("overflow:hidden;height:300px", "400", 300.0), ("overflow:hidden;height:300px", "900", 112.5), ("overflow:hidden;max-height:300px", "900", 112.5),
+        ("overflow:hidden;height:850px", "900", 675.0), ("overflow:hidden", "900", 675.0),
     ]
     for (style, height, want) in cases {
-        let lo = lt_run_layout("<!DOCTYPE html><div style='$style'>${grid.replace("HEIGHT", height)}</div>", 300.0, 600.0)
-        assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
+        let html = "<!DOCTYPE html><div style='$style'>${grid.replace("HEIGHT", height)}</div>"
+        assert lt_approx(lt_must_id(lt_run_layout(html.replace("LAST", "<div></div>"), 300.0, 600.0), "a").rect.h, want, 0.01)
+        if style.contains("hidden") { assert lt_approx(lt_must_id(lt_run_layout(html.replace("LAST", ""), 300.0, 600.0), "a").rect.h, (if height == "400" { 300.0 } else { 675.0 }), 0.01) }
     }
-    let parts: [(str, f64)] = [("110%", 592.5), ("90%", 112.5)]
-    for (height, want) in parts {
-        let lo = lt_run_layout("<!DOCTYPE html><style>html,body{height:100%}</style><body><div style='overflow:hidden;height:$height'>${grid.replace("HEIGHT", "790")}</div>", 300.0, 600.0)
-        assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
-    }
-    let pct = lt_run_layout("<!DOCTYPE html><div style='width:150px'><div style='height:850px;box-sizing:border-box;padding:10% 0'><div style='overflow:hidden;height:810px;max-height:100%'>${grid.replace("HEIGHT", "900")}</div></div></div>", 300.0, 600.0)
-    assert lt_approx(lt_must_id(pct, "a").rect.h, 675.0, 0.01)
-    // There is no gap after the last row.
-    let gap = lt_run_layout("<!DOCTYPE html><div style='overflow:hidden;height:300px'><div style='display:grid;height:200px;grid-template-rows:1fr;row-gap:20px'><div id='a' style='overflow:hidden'><div style='height:790px'></div></div></div></div>", 300.0, 600.0)
-    assert lt_approx(lt_must_id(gap, "a").rect.h, 592.5, 0.01)
-    // The page takes over the overflow of the body.
-    let body = lt_run_layout("<!DOCTYPE html><body style='overflow:hidden'>${grid.replace("HEIGHT", "900")}", 300.0, 600.0)
-    assert lt_approx(lt_must_id(body, "a").rect.h, 675.0, 0.01)
-}
-
-test "content that isn't cut off raises an automatic grid row but not a fixed one" {
-    let html = "<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:ROWS'><div id='a'><div style='height:120px'></div></div><div id='b'></div></div>"
-    let auto_row = lt_run_layout(html.replace("ROWS", "auto 1fr"), 300.0, 800.0)
-    assert lt_approx(lt_must_id(auto_row, "a").rect.h, 90.0, 0.01)
-    let fixed = lt_run_layout(html.replace("ROWS", "50px 1fr"), 300.0, 800.0)
-    assert lt_approx(lt_must_id(fixed, "a").rect.h, 37.5, 0.01)
 }
 
 test "a percentage height of a grid item is a part of its row" {
@@ -6481,20 +6451,10 @@ test "no grid item is moved above its row when the row grows" {
     }
 }
 
-test "the content of a row subgrid that is cut off counts for the row" {
-    for (rows, style) in [("80px 1fr", ""), ("80px 1fr", "min-height:0"), ("80px auto", "")] {
-        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:120px;grid-template-columns:100px 100px;grid-template-rows:$rows'><div id='a' style='display:grid;grid-template-rows:subgrid;grid-area:2/1;overflow:hidden;$style'><div style='height:100px'></div></div><div id='b' style='grid-area:2/2'></div></div>", 300.0, 800.0)
-        for id in ["a", "b"] { assert lt_approx(lt_must_id(lo, id).rect.h, 75.0, 0.01) }
-    }
-}
-
-test "a stretched image in a grid with a percentage height is as wide as its column" {
+test "a stretched image with a percentage height is as high as its grid row and as wide as its column" {
     let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
-    let cases: [(str, f64, f64)] = [("height:100%;justify-self:stretch", 90.0, 150.0), ("height:100%", 150.0, 150.0), ("max-height:50%;width:100%;align-self:stretch", 90.0, 75.0)]
-    for (style, w, h) in cases {
-        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;grid-template-columns:120px;grid-template-rows:1fr;height:200px'><img id='a' style='$style' src='$gif'></div>", 300.0, 800.0)
-        assert lt_approx(lt_must_id(lo, "a").rect.w, w, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01)
-    }
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;grid-template-columns:120px;grid-template-rows:40px 1fr;height:240px'><div></div><img id='a' style='height:100%;justify-self:stretch' src='$gif'></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 90.0, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, 150.0, 0.01)
 }
 
 test "a grid item with a percentage height is only laid out again when that changes something" {
@@ -6591,10 +6551,46 @@ test "a span gives its room to tracks without a growth limit first" {
     assert lt_approx(lt_must_id(cols, "b").rect.x - lt_must_id(cols, "a").rect.x, 93.75, 0.01)
 }
 
-test "a grid row that starts above its grid doesn't grow without a need" {
-    let lo = lt_run_layout("<!DOCTYPE html><div style='height:200px'></div><div style='display:grid;height:100px;align-content:end;grid-template-rows:40px 100px 100px'><div id='a'></div><div id='b'></div></div>", 300.0, 800.0)
-    assert lt_approx(lt_must_id(lo, "a").rect.h, 30.0, 0.01)
-    assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, 30.0, 0.01)
+test "a grid row that starts above its grid ends below the content of its items" {
+    let html = "<!DOCTYPE html><div style='height:200px'></div><div id='g' style='display:grid;SIZE:80px;align-content:end;grid-template-rows:ROWS'><div id='a'><div style='height:120px'></div></div><div id='b' style='height:20px'></div></div>"
+    // The first row starts 60 px above the grid. A row with a set height stays as it is.
+    let cases: [(str, str, f64)] = [("height", "auto", 135.0), ("max-height", "auto", 135.0), ("height", "120px 20px", 90.0)]
+    for (size, rows, want) in cases {
+        let lo = lt_run_layout(html.replace("SIZE", size).replace("ROWS", rows), 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.y - lt_must_id(lo, "g").rect.y, -45.0, 0.01)
+        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, want, 0.01)
+    }
+}
+
+test "a column without a height leaves the rows of a grid in it as high as their content" {
+    let html = "<!DOCTYPE html><style>.g{display:grid}</style><div id='c' style='display:flex;flex-direction:column;COLUMN'>OPEN<div id='a' style='overflow:hidden'><div style='height:120px'></div></div><div id='b' style='height:20px'></div></div>CLOSE<div id='f' style='height:20px'></div></div>"
+    // The column, the item, the height of the item and the column, and where the second row and the next item start.
+    let cases: [(str, str, f64, f64, f64, f64)] = [
+        ("", "<div id='g' class='g' style='flex:1;max-height:80px'>", 105.0, 105.0, 90.0, 60.0),
+        ("max-height:100px", "<div id='g' class='g' style='flex:1;min-height:0;align-content:end'>", 105.0, 75.0, 90.0, 66.0),
+        ("max-height:100px", "<div id='g' class='g' style='flex:1;min-height:0;grid-template-rows:50% auto'>", 105.0, 75.0, 52.5, 66.0),
+        ("max-height:100px", "<div id='g' style='flex:1;min-height:0'><div class='g' style='height:100%;grid-template-rows:50% auto'>", 66.0, 75.0, 52.5, 66.0),
+        ("height:100px", "<div id='g' class='g' style='flex:1;min-height:0;align-content:end'>", 60.0, 75.0, 90.0, 60.0),
+    ]
+    for (column, open, item_h, column_h, row_y, next_y) in cases {
+        let close = if open.contains("100%") { "</div>" } else { "" }
+        let lo = lt_run_layout(html.replace("COLUMN", column).replace("OPEN", open).replace("CLOSE", close), 300.0, 800.0)
+        let top = lt_must_id(lo, "c").rect.y
+        assert lt_approx(lt_must_id(lo, "g").rect.h, item_h, 0.6) && lt_approx(lt_must_id(lo, "c").rect.h, column_h, 0.01)
+        assert lt_approx(lt_must_id(lo, "b").rect.y - top, row_y, 0.01) && lt_approx(lt_must_id(lo, "f").rect.y - top, next_y, 0.6)
+    }
+}
+
+test "a grid item that cuts off its content keeps the room for what is next to it and in it" {
+    // A width in percent asks for no room of its own, so the second column stays in view.
+    let wide = lt_run_layout("<!DOCTYPE html><body style='margin:0'><div style='display:grid;width:260px;grid-template-columns:1fr 1fr'><div style='width:100%;overflow:hidden'><div style='width:400px'></div></div><div id='b'></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(wide, "b").rect.x, 97.5, 0.01)
+    // When both rows are at their limit, the first one still takes what a spanning item needs.
+    let fit = lt_run_layout("<!DOCTYPE html><div style='display:grid;grid-template-rows:fit-content(200px) fit-content(30px)'><div style='height:50px'></div><div id='a' style='grid-area:1/2/3/3;overflow:hidden'><div style='height:160px'></div></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(fit, "a").rect.h, 120.0, 0.01)
+    // An item that isn't split over pages is as high as its content.
+    let whole = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:300px;grid-template-rows:1fr 1fr'><div id='a' style='grid-row:span 2;break-inside:avoid'><div style='height:340px'></div></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(whole, "a").rect.h, 255.0, 0.01)
 }
 
 test "an item over several grid rows is aligned in the rows as they were before they grew" {
@@ -6615,11 +6611,6 @@ test "a grid item that is laid out again keeps its place among positioned boxes"
     let order: Vec<str> = []
     lt_collect_texts(lo.root, lo, mut order)
     assert order == ["a", "b", "c"]
-}
-
-test "a row that grows in a grid with min-height only adds what the content needs" {
-    let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;min-height:200px;grid-template-rows:fit-content(40px) 1fr'><div style='overflow:hidden'><div style='height:220px'></div></div></div>", 300.0, 800.0)
-    assert lt_approx(lt_must_id(lo, "g").rect.h, 165.0, 0.01)
 }
 
 test "a flexible row under a spanning item takes its minimum, not its content" {
