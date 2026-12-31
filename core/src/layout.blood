@@ -215,6 +215,11 @@ priv fn style_has_any_background(s: ComputedStyle) -> bool {
     false
 }
 
+priv struct GridRows {
+    width: f64
+    heights: Vec<f64>
+}
+
 priv struct CounterEntry {
     name: str
     value: i32
@@ -267,6 +272,8 @@ priv struct LayoutState {
     // Heights of column items by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
+    // Heights of the rows of grids in items that fit their content, from the first time each is laid out at a width.
+    grid_rows: Map<u32, GridRows> = Map.new<u32, GridRows>()
     line_clamp_remaining: i32 = -1i32
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
@@ -15172,10 +15179,26 @@ priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f
     state.column_heights.insert(node_id, move known)
 }
 
+// Lays out a child again at the size it is stretched to. What it counts starts from what was counted before it.
+@inline(never)
+priv fn layout_again(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, avail_w: f64, avail_h: f64, href: str,
+    outer_w: f64, outer_h: f64, counters: [CounterEntry],
+) -> LayoutBox {
+    let start: Vec<CounterEntry> = []
+    for c in counters { start.push(c.clone()) }
+    let counted = std.mem.replace(mut state.counters, move start)
+    let b = layout_element_sized(mut state, mut fonts, node_id, avail_w, avail_h, href, .Some(outer_w), .Some(outer_h))
+    state.counters = move counted
+    b
+}
+
 @inline(never)
 priv fn leave_flex_box(mut state: LayoutState) {
     state.flex_depth -= 1u32
-    if state.flex_depth == 0u32 && !state.column_heights.is_empty() { state.column_heights = Map.new() }
+    if state.flex_depth != 0u32 { return }
+    if !state.column_heights.is_empty() { state.column_heights = Map.new() }
+    if !state.grid_rows.is_empty() { state.grid_rows = Map.new() }
 }
 
 priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool {
@@ -15292,8 +15315,7 @@ priv fn layout_flex_box_impl(
     // doubling again at each nested column.
     // With a `min-height` that reaches its `max-height` the column has a height to share.
     let has_one_height = !is_row && s.min_height.resolve_opt(avail_h) is .Some(mn) && s.max_height.resolve_opt(avail_h) is .Some(mx) && mn >= mx
-    let has_min_height = (s.min_height.resolve_opt(avail_h) ?? 0.0) > 0.0
-    let natural_column = !is_row && !constrained_column && !has_min_height
+    let natural_column = !is_row && !constrained_column && (s.min_height.resolve_opt(avail_h) ?? 0.0) <= 0.0
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -15703,6 +15725,7 @@ priv fn layout_flex_box_impl(
             || s_align_content == AlignContent.Stretch)
 
     let all_line_boxes: Vec<Vec<Option<LayoutBox>>> = Vec.with_capacity<Vec<Option<LayoutBox>>>(n_lines)
+    let counters_before: Vec<Vec<CounterEntry>> = Vec.filled<Vec<CounterEntry>>(items.len(), [])
     let line_cross_sizes: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_max_baselines: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_final_mains: Vec<f64> = Vec.with_capacity<f64>(n_lines)
@@ -15837,6 +15860,7 @@ priv fn layout_flex_box_impl(
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
 
+            counters_before[i] = state.counters.clone()
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
@@ -15946,22 +15970,19 @@ priv fn layout_flex_box_impl(
                 let content = std.f64.max(it.content_main, it.shrinks_from)
                 let has_content_height = content >= 1.0e9 || (content > it.declared_min + 0.001 && std.f64.abs(it.target_main - content) <= 0.001)
                 let has_limit_height = it.shrinks_from >= 0.0 || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
-                // In a column with a `min-height`, percentages in a grid count from the height it gets, whether that is
-                // more than its content or not.
-                let is_definite_grid = has_min_height && it.shrinks_from < 0.0 && (its.display == Display.Grid || its.display == Display.InlineGrid)
-                let item_box = if has_content_height && !is_definite_grid {
+                let item_box = if has_content_height {
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
                     let fitted = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
                     state.in_fitted_item = saved_in_fitted
                     fitted
-                } else if has_content_height || has_def_main || has_limit_height {
+                } else if has_def_main || has_limit_height {
                     let ip = resolve_padding(its, cw)
                     let ib = resolve_border(its)
                     let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
-                    if has_limit_height && !has_content_height {
+                    if has_limit_height {
                         layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < content - 0.001)
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
@@ -16212,7 +16233,7 @@ priv fn layout_flex_box_impl(
                     if target_h > b.rect.h + 0.01 && !it.is_anon_text && !it.is_pseudo
                         && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32))
                     {
-                        b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h))
+                        b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, it.target_main, target_h, counters_before[info_idx].view_of())
                     } else if target_h > b.rect.h + 0.01 {
                         stretch_box_height(mut state, mut fonts, mut b, target_h)
                     }
@@ -16245,7 +16266,7 @@ priv fn layout_flex_box_impl(
                             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
                             b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
                         } else {
-                            b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
+                            b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, target_w, cur_h, counters_before[info_idx].view_of())
                         }
                     }
                 }
@@ -17649,9 +17670,15 @@ priv fn layout_grid_box_impl(
         }
     }
 
+    // Percentages in an item count from its rows, once they are known.
+    let keeps_rows = state.in_fitted_item && child_avail_h < 0.0
+    let known_rows: Vec<f64> = if keeps_rows && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 && g.heights.len() == num_rows { g.heights.clone() } else { [] }
+    let has_known_rows = !known_rows.is_empty()
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
+    let counters_before: Vec<Vec<CounterEntry>> = []
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     for i in 0..placed.len() {
+        counters_before.push(state.counters.clone())
         let p = placed[i]
         let span_w = 0.0
         let active_span_cnt: u64 = 0
@@ -17744,7 +17771,11 @@ priv fn layout_grid_box_impl(
                 }
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
             }
-            let row_avail_h = if state.in_fitted_item && child_avail_h < 0.0 {
+            let row_avail_h = if has_known_rows {
+                let sum = s_row_gap * (p.row_span.to_f64() - 1.0)
+                for r in p.row..p.row + p.row_span { sum += known_rows[r] }
+                sum
+            } else if keeps_rows {
                 fixed_rows_height(p.row, p.row_span, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of(), s_row_gap)
             } else {
                 child_avail_h
@@ -18023,6 +18054,11 @@ priv fn layout_grid_box_impl(
         }
     }
 
+    if has_known_rows && definite_ch.is_none() {
+        row_h = known_rows
+    } else if keeps_rows && !has_known_rows {
+        state.grid_rows.insert(node_id, GridRows { width: cw, heights: row_h.clone() })
+    }
     let total_gh = total_row_gaps
     for r in 0..num_rows {
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
@@ -18144,7 +18180,7 @@ priv fn layout_grid_box_impl(
                     }
                     state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
                 }
-                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, .Some(b.rect.w), .Some(target_h))
+                b = layout_again(mut state, mut fonts, p.node_id, span_w, span_h, href, b.rect.w, target_h, counters_before[i].view_of())
                 if is_subgrid_c || is_subgrid_r {
                     state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
                 }
@@ -18180,7 +18216,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
+        apply_relative_offset(mut state, mut b, cw, if has_known_rows { span_h } else { definite_ch ?? -1.0 }, s_is_rtl)
         children_boxes.push(move b)
     }
 
