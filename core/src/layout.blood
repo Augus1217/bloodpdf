@@ -16872,6 +16872,14 @@ priv fn pct_item_height(s: ComputedStyle, e: BoxEdges, laid_h: f64, area_h: f64)
     clamp_content_height(s, ch, area_h, e.padding, e.border) + vc
 }
 
+// The height of an item with the box width `w` when nothing is in it and its row isn't known.
+@inline(never)
+priv fn empty_item_height(s: ComputedStyle, e: BoxEdges, w: f64) -> f64 {
+    let cw = w - e.padding.left - e.padding.right - e.border.left - e.border.right
+    let ch = resolve_block_final_ch(false, s, 0.0, cw, -1.0, e.padding, e.border, true)
+    ch + e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
+}
+
 // Whether the rows or the gaps in a flex or grid container depend on its height being known.
 @inline(never)
 priv fn rows_have_pct(s: ComputedStyle) -> bool {
@@ -17882,13 +17890,13 @@ priv fn layout_grid_box_impl(
                 .None
             }
             let without_pct = false
-            let without_content = false
+            let without_content = ps.container_type == ContainerType.Size
             // A percentage is a part of the row. Unless the row has a set height, it isn't known yet.
             if block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH {
                 let track = grid_row_track_at(p.row, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
                 item_avail_h = if p.row_span == 1u64 { set_track_size(track, definite_ch) ?? -1.0 } else { -1.0 }
                 without_pct = is_rep && item_avail_h < 0.0
-                without_content = item_avail_h < 0.0 && ps.container_type == ContainerType.Size
+                without_content = without_content && item_avail_h < 0.0
             }
             // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
             let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
@@ -17911,9 +17919,9 @@ priv fn layout_grid_box_impl(
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }
             if without_content {
-                // The content of a size container doesn't count in its height.
-                let e = state.edges.edges[laid.edges_id.to_u64()]
-                stretch_box_height(mut state, mut fonts, mut laid, e.padding.top + e.padding.bottom + e.border.top + e.border.bottom)
+                // The content of a size container doesn't count in its height, but its own sizes do.
+                let own_h = empty_item_height(state.styled.pool.styles[p.style_id.to_u64()], state.edges.edges[laid.edges_id.to_u64()], laid.rect.w)
+                stretch_box_height(mut state, mut fonts, mut laid, own_h)
             }
             laid
         }
@@ -18448,7 +18456,7 @@ priv fn layout_grid_box_impl(
             let target_h = if is_subgrid_r { std.f64.max(item_needs[i], raw_ch + ivc) } else if want_stretch { std.f64.max(least_h, clamped_h) } else { b.rect.h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
-                || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
+                || ((changes || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || content_needs_height(state, p.node_id, 0u32)))
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
         } else if has_pct && std.f64.abs(item_avail_hs[i] - span_h) > 0.01 {
