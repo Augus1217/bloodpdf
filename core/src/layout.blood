@@ -12356,6 +12356,10 @@ priv struct BlockFrame {
     has_non_self_collapsing_child: bool = false
     has_last_child_self_collapsing: bool = false
     last_child_is_self_collapsing: bool = false
+    // prev_margin_strut holds the margins of a self-collapsing child with clearance (and of
+    // self-collapsing siblings after it): they do not collapse with the parent's bottom
+    // margin (CSS 2.1 §8.3.1)
+    clear_strut: bool = false
     ol_step: i32
     ol_counter: i32
     ol_type_override: Option<ListStyleType>
@@ -12466,7 +12470,7 @@ priv fn finish_block_child(
             .Some(hv) => hv <= 0.0001
             .None => true
         }
-    let child_is_self_collapsing = !has_clearance && f.children_boxes[last_idx].rect.h <= 0.0001
+    let sc_shape = f.children_boxes[last_idx].rect.h <= 0.0001
         && last_e.padding.top == 0.0
         && last_e.padding.bottom == 0.0
         && last_e.border.top == 0.0
@@ -12477,9 +12481,57 @@ priv fn finish_block_child(
         && cs.overflow == Overflow.Visible
         && cs_h_zero_or_auto
         && cs.min_height.resolve(f.setup.child_avail_h) <= 0.0
+    let child_is_self_collapsing = !has_clearance && sc_shape
     let parent_st = state.styled.pool.styles[state.styled.node_style_id(f.node_id).to_u64()]
     let parent_is_rtl = parent_st.direction == Direction.Rtl
     let eff_flow_w = if child_avail_w > 0.0 { child_avail_w } else { f.setup.flow_w }
+
+    // A self-collapsing child with `clear` (CSS 2.1 §8.3.1 / §9.5.2, matched to Chrome):
+    // its hypothetical top border edge is after its top margin only. With clearance its
+    // border edge sits at the floats' bottom, and the content after it starts from its
+    // top margin edge with its margins still to collapse; those margins do not collapse
+    // with the parent's bottom margin. Blink also takes such a child as cleared when the
+    // floats it clears reach below the parent's content top plus the margins before it.
+    let no_float: f64 = -1.0e18
+    let clear_y = if sc_shape && cs.clear != ClearKind.None {
+        clear_float_bottom(f.active_floats.view_of(), cs.clear, no_float)
+    } else {
+        no_float
+    }
+    let hyp_adv = if f.has_prev_block {
+        MarginStrut.merge(f.prev_margin_strut, mt_strut).sum()
+    } else if prevent_top_collapse {
+        mt_strut.sum()
+    } else {
+        0.0
+    }
+    let self_cleared = child_is_self_collapsing
+        && clear_y > no_float
+        && (f.has_prev_block || prevent_top_collapse)
+        && clear_y >= f.setup.content_y + hyp_adv - 0.01
+    if (has_clearance && sc_shape) || self_cleared {
+        let top_y = std.f64.max(clear_y, orig_cursor_y + hyp_adv)
+        let child_x = if parent_is_rtl {
+            f.setup.content_x + float_extra_x + eff_flow_w - mr - f.children_boxes[last_idx].rect.w
+        } else {
+            f.setup.content_x + float_extra_x + ml
+        }
+        let dx = child_x - f.children_boxes[last_idx].rect.x
+        let dy = top_y - f.children_boxes[last_idx].rect.y
+        shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
+        shift_pending_abs_static(mut state, f.pending_child_abs_mark, f.pending_child_fixed_mark, dx, dy)
+        let rel_h = if f.setup.has_def_h { f.setup.child_avail_h } else { -1.0 }
+        apply_relative_offset(mut state, mut f.children_boxes[last_idx], f.setup.flow_w, rel_h, parent_is_rtl)
+        f.cursor_y = top_y - mt_strut.sum()
+        f.prev_margin_strut = MarginStrut.merge(mt_strut, mb_strut)
+        f.has_prev_block = true
+        f.clear_strut = true
+        if has_clearance {
+            f.has_inflow_content = true
+            f.has_non_self_collapsing_child = true
+        }
+        return
+    }
 
     if child_is_self_collapsing {
         let self_strut = MarginStrut.merge(mt_strut, mb_strut)
@@ -12605,6 +12657,7 @@ priv fn finish_block_child(
         f.has_non_self_collapsing_child = true
         f.has_prev_block = true
         f.prev_margin_strut = mb_strut
+        f.clear_strut = false
     }
 }
 
@@ -13145,6 +13198,7 @@ priv fn flush_block_frame_inline(
         frame.cursor_y = frame.cursor_y + frame.prev_margin_strut.sum()
         frame.has_prev_block = false
         frame.prev_margin_strut = MarginStrut.zero()
+        frame.clear_strut = false
     }
     let flush_atoms = std.mem.take(mut frame.pending_inline)
     let rel_h_il = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
@@ -13644,6 +13698,7 @@ priv fn finish_anon_table_child(
     f.has_non_self_collapsing_child = true
     f.has_prev_block = true
     f.prev_margin_strut = mb_strut
+    f.clear_strut = false
 }
 
 priv fn layout_block_step_children(
@@ -13990,7 +14045,7 @@ priv fn layout_block_push_into(
         } else {
             frame.pending_inline.truncate(0u64)
             if frame.has_prev_block {
-                if frame.setup.contains_end_margin {
+                if frame.setup.contains_end_margin || frame.clear_strut {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_strut.sum()
                 } else if !frame.setup.is_body_or_cell && !frame.setup.has_def_h {
                     // Blink block_layout_algorithm.cc:1450: only suppress bottom margin collapse
