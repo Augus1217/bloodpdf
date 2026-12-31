@@ -6953,3 +6953,78 @@ test "layout an empty list item is one marker line tall like Chrome" {
     assert lt_approx(lt_must_id(lo, "ne").rect.h, 0.0, 0.01)
     assert lt_approx(lt_must_id(lo, "nb").rect.y, lt_must_id(lo, "na").rect.y + line_h, 0.01)
 }
+
+priv fn lt_tbl_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_tbl_collect_runs(b.children[i], lo, mut out)
+    }
+}
+
+// Every run whose text contains `word`.
+priv fn lt_tbl_runs_with(lo: LayoutOutput, word: str) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    lt_tbl_collect_runs(lo.root, lo, mut runs)
+    let out: Vec<TextRun> = []
+    for i in 0..runs.len() {
+        if runs[i].text.contains(word) {
+            out.push(runs[i].clone())
+        }
+    }
+    out
+}
+
+test "before and after of tables rows and row groups go into anonymous cells" {
+    let html = """
+    <html><head><style>body{margin:0;counter-reset:n}
+    .a::before{content:"PreB "}.a::after{content:" PostA"}
+    .t::before{content:"TblBefore"}.t::after{content:"TblAfter";display:block}
+    tr.r::before{content:"RowPre"}tbody.g::before{content:"GroupPre"}
+    .c::before{counter-increment:n;content:"Num" counter(n) " "}
+    .d::before{content:attr(data-x)}
+    .abs{position:relative}.abs::before{content:"AbsOut";position:absolute}
+    </style></head><body>
+    <div class="a" style="display:table">tableText</div>
+    <table id="t" class="t"><tr><td id="c1">c1</td><td>c2</td></tr></table>
+    <table><tr class="r"><td id="r1">r1</td></tr></table>
+    <table><tbody class="g"><tr><td id="g1">g1</td></tr></tbody></table>
+    <div class="c" style="display:table">one</div><div class="c" style="display:table">two</div>
+    <div class="d" data-x="FromAttr" style="display:table">x</div>
+    <table class="abs"><tr><td>a1</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // An inline ::before / ::after shares the anonymous cell's line with the loose text.
+    let pre = lt_tbl_runs_with(lo, "PreB")
+    let txt = lt_tbl_runs_with(lo, "tableText")
+    let post = lt_tbl_runs_with(lo, "PostA")
+    assert pre.len() == 1u64 && txt.len() == 1u64 && post.len() == 1u64
+    assert lt_approx(pre[0].y, txt[0].y, 0.5) && lt_approx(post[0].y, txt[0].y, 0.5)
+    assert pre[0].x <= txt[0].x && post[0].x >= txt[0].x
+    // A table's ::before is an anonymous row above its rows, its ::after one below.
+    let c1 = lt_must_id(lo, "c1")
+    let tb = lt_tbl_runs_with(lo, "TblBefore")
+    let ta = lt_tbl_runs_with(lo, "TblAfter")
+    assert tb.len() == 1u64 && ta.len() == 1u64
+    assert tb[0].y < c1.rect.y
+    assert ta[0].y > c1.rect.y + c1.rect.h - 0.5
+    // A row's ::before is an anonymous cell left of the row's cells.
+    let rp = lt_tbl_runs_with(lo, "RowPre")
+    let r1 = lt_must_id(lo, "r1")
+    assert rp.len() == 1u64
+    assert rp[0].x + rp[0].width <= r1.rect.x + 0.5
+    assert rp[0].y >= r1.rect.y - 0.5 && rp[0].y < r1.rect.y + r1.rect.h
+    // A row group's ::before is an anonymous row above the group's rows.
+    let gp = lt_tbl_runs_with(lo, "GroupPre")
+    assert gp.len() == 1u64 && gp[0].y < lt_must_id(lo, "g1").rect.y
+    // Counters run once per ::before; attr() reads the host.
+    assert lt_tbl_runs_with(lo, "Num1").len() == 1u64
+    assert lt_tbl_runs_with(lo, "Num2").len() == 1u64
+    assert lt_tbl_runs_with(lo, "Num3").is_empty()
+    assert lt_tbl_runs_with(lo, "FromAttr").len() == 1u64
+    // Out-of-flow pseudo-elements are not cells.
+    assert lt_tbl_runs_with(lo, "AbsOut").is_empty()
+}
