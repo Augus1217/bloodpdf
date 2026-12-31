@@ -374,9 +374,31 @@ priv struct PdfObject {
     body: Vec<u8>
 }
 
+priv struct Type3CachedGlyph {
+    subset_slot: u32
+    code: u8
+    cp_obj_id: u32
+    width_1000: i32
+    bbox_min_x: i32
+    bbox_min_y: i32
+    bbox_max_x: i32
+    bbox_max_y: i32
+    unicode: u32
+    unicode_seq: str
+}
+
+priv struct Type3FontBucket {
+    font_id: u32
+    t3_idx: u64
+    obj_id: u32
+    glyphs: Vec<Type3CachedGlyph>
+    gid_to_code: Map<u64, u8>
+}
+
 priv struct PdfWriter {
     sources: Vec<TagSource> = []
     reserved_img_ids: Vec<u32> = []
+    t3_buckets: Vec<Type3FontBucket> = []
     objects: Vec<PdfObject>
     next_id: u32
     deflate: DeflateScratch
@@ -2722,8 +2744,31 @@ priv fn push_raw_font_path_ops(mut s: std.bytes.Bytes, ops: [PathOp]) -> () {
     }
 }
 
-priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compress: bool) -> u32 {
-    let cp_ids: Vec<u32> = Vec.with_capacity<u32>(glyphs.len())
+priv fn emit_type3_charproc(mut w: PdfWriter, g: Type3GlyphDef, compress: bool) -> u32 {
+    let cs = std.bytes.Bytes.new()
+    cs.push_i64(g.width_1000.to_i64())
+    cs.push_str(" 0 ")
+    cs.push_i64(g.bbox_min_x.to_i64())
+    cs.push_byte(32u8)
+    cs.push_i64(g.bbox_min_y.to_i64())
+    cs.push_byte(32u8)
+    cs.push_i64(g.bbox_max_x.to_i64())
+    cs.push_byte(32u8)
+    cs.push_i64(g.bbox_max_y.to_i64())
+    cs.push_str(" d1\n")
+    if !g.ops.is_empty() {
+        cs.push_str("31.25 w 1 j\n")
+        push_raw_font_path_ops(mut cs, g.ops.view_of())
+        cs.push_str("B\n")
+    }
+    pdf_add_stream_object(mut w, "", cs.view_of(), compress)
+}
+
+priv fn build_type3_font_dict_and_cmap(
+    mut w: PdfWriter,
+    glyphs: [Type3CachedGlyph],
+    compress: bool,
+) -> Vec<u8> {
     let fb_min_x = 0i32
     let fb_min_y = 0i32
     let fb_max_x = 0i32
@@ -2734,24 +2779,6 @@ priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compres
         if i == 0u64 || g.bbox_min_y < fb_min_y { fb_min_y = g.bbox_min_y }
         if i == 0u64 || g.bbox_max_x > fb_max_x { fb_max_x = g.bbox_max_x }
         if i == 0u64 || g.bbox_max_y > fb_max_y { fb_max_y = g.bbox_max_y }
-        let cs = std.bytes.Bytes.new()
-        cs.push_i64(g.width_1000.to_i64())
-        cs.push_str(" 0 ")
-        cs.push_i64(g.bbox_min_x.to_i64())
-        cs.push_byte(32u8)
-        cs.push_i64(g.bbox_min_y.to_i64())
-        cs.push_byte(32u8)
-        cs.push_i64(g.bbox_max_x.to_i64())
-        cs.push_byte(32u8)
-        cs.push_i64(g.bbox_max_y.to_i64())
-        cs.push_str(" d1\n")
-        if !g.ops.is_empty() {
-            cs.push_str("31.25 w 1 j\n")
-            push_raw_font_path_ops(mut cs, g.ops.view_of())
-            cs.push_str("B\n")
-        }
-        let cid = pdf_add_stream_object(mut w, "", cs.view_of(), compress)
-        cp_ids.push(cid)
     }
 
     // Build /ToUnicode CMap for single-byte Type3 codes 1..=N
@@ -2759,7 +2786,7 @@ priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compres
     cmap.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<01> <FF>\nendcodespacerange\n")
     let uni_cnt = 0u64
     for i in 0..glyphs.len() {
-        if glyphs[i].unicode != 0u32 { uni_cnt += 1u64 }
+        if glyphs[i].unicode != 0u32 || !glyphs[i].unicode_seq.is_empty() { uni_cnt += 1u64 }
     }
     if uni_cnt > 0u64 {
         let emitted = 0u64
@@ -2771,12 +2798,23 @@ priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compres
             let written = 0u64
             for i in 0..glyphs.len() {
                 let cp = glyphs[i].unicode
-                if cp == 0u32 { continue }
+                let has_seq = !glyphs[i].unicode_seq.is_empty()
+                if cp == 0u32 && !has_seq { continue }
                 if seen >= emitted && written < chunk {
                     cmap.push_byte(60u8)
                     push_hex_u8(mut cmap, glyphs[i].code)
                     cmap.push_str("> <")
-                    if cp <= 0xFFFFu32 {
+                    if has_seq {
+                        for sc in glyphs[i].unicode_seq.chars() {
+                            if sc <= 0xFFFFu32 {
+                                push_hex_u16(mut cmap, sc.to_u16())
+                            } else {
+                                let v = sc - 0x10000u32
+                                push_hex_u16(mut cmap, (0xD800u32 + (v >> 10u32)).to_u16())
+                                push_hex_u16(mut cmap, (0xDC00u32 + (v & 0x3FFu32)).to_u16())
+                            }
+                        }
+                    } else if cp <= 0xFFFFu32 {
                         push_hex_u16(mut cmap, cp.to_u16())
                     } else {
                         let v = cp - 0x10000u32
@@ -2809,7 +2847,7 @@ priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compres
         fd.push_str(" /g")
         fd.push_u64(glyphs[i].code.to_u64())
         fd.push_byte(32u8)
-        fd.push_u64(cp_ids[i].to_u64())
+        fd.push_u64(glyphs[i].cp_obj_id.to_u64())
         fd.push_str(" 0 R")
     }
     fd.push_str(" >> /Encoding << /Type /Encoding /Differences [1")
@@ -2827,7 +2865,116 @@ priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compres
     fd.push_str("] /ToUnicode ")
     fd.push_u64(tounicode_id.to_u64())
     fd.push_str(" 0 R >>")
-    pdf_add_object(mut w, std.bytes.Bytes.into_vec(move fd))
+    std.bytes.Bytes.into_vec(move fd)
+}
+
+priv fn emit_type3_synth_font(mut w: PdfWriter, glyphs: [Type3GlyphDef], compress: bool) -> u32 {
+    let cached: Vec<Type3CachedGlyph> = Vec.with_capacity<Type3CachedGlyph>(glyphs.len())
+    for i in 0..glyphs.len() {
+        let g = glyphs[i]
+        let cid = emit_type3_charproc(mut w, g, compress)
+        cached.push(Type3CachedGlyph {
+            subset_slot: g.subset_slot
+            code: g.code
+            cp_obj_id: cid
+            width_1000: g.width_1000
+            bbox_min_x: g.bbox_min_x
+            bbox_min_y: g.bbox_min_y
+            bbox_max_x: g.bbox_max_x
+            bbox_max_y: g.bbox_max_y
+            unicode: g.unicode
+            unicode_seq: g.unicode_seq.clone()
+        })
+    }
+    let body = build_type3_font_dict_and_cmap(mut w, cached.view_of(), compress)
+    pdf_add_object(mut w, move body)
+}
+
+// Document-wide O(unique glyphs) Type3 synthetic-bold font deduplication for streaming PDFs.
+priv fn intern_type3_run_in_bucket(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    font_id: u32,
+    glyphs: [Type3GlyphDef],
+    compress: bool,
+) -> (u64, Vec<u8>) {
+    let picked: Option<u64> = .None
+    for bi in 0..w.t3_buckets.len() {
+        if w.t3_buckets[bi].font_id != font_id { continue }
+        let new_cnt = 0u64
+        for gi in 0..glyphs.len() {
+            if w.t3_buckets[bi].gid_to_code.lookup(glyphs[gi].subset_slot.to_u64()).is_none() {
+                new_cnt += 1u64
+            }
+        }
+        if w.t3_buckets[bi].glyphs.len() + new_cnt <= 254u64 {
+            picked = .Some(bi)
+            break
+        }
+    }
+    let bi = match picked {
+        .Some(idx) => idx
+        .None => {
+            let obj_id = pdf_alloc_id(mut w)
+            let t3_idx = tr.t3_obj_ids.len()
+            tr.t3_obj_ids.push(obj_id)
+            let idx = w.t3_buckets.len()
+            w.t3_buckets.push(Type3FontBucket {
+                font_id
+                t3_idx
+                obj_id
+                glyphs: []
+                gid_to_code: Map.new()
+            })
+            idx
+        }
+    }
+    let remap: Vec<u8> = Vec.with_capacity<u8>(glyphs.len())
+    for gi in 0..glyphs.len() {
+        let g = glyphs[gi]
+        let key = g.subset_slot.to_u64()
+        let code = match w.t3_buckets[bi].gid_to_code.lookup(key) {
+            .Some(existing) => existing
+            .None => {
+                let c = (w.t3_buckets[bi].glyphs.len() + 1u64).to_u8()
+                let cid = emit_type3_charproc(mut w, g, compress)
+                w.t3_buckets[bi].glyphs.push(Type3CachedGlyph {
+                    subset_slot: g.subset_slot
+                    code: c
+                    cp_obj_id: cid
+                    width_1000: g.width_1000
+                    bbox_min_x: g.bbox_min_x
+                    bbox_min_y: g.bbox_min_y
+                    bbox_max_x: g.bbox_max_x
+                    bbox_max_y: g.bbox_max_y
+                    unicode: g.unicode
+                    unicode_seq: g.unicode_seq.clone()
+                })
+                w.t3_buckets[bi].gid_to_code.insert(key, c)
+                c
+            }
+        }
+        remap.push(code)
+    }
+    (w.t3_buckets[bi].t3_idx, move remap)
+}
+
+priv fn flush_type3_buckets(mut w: PdfWriter, compress: bool) -> () {
+    let buckets = std.mem.take(mut w.t3_buckets)
+    for b in move buckets {
+        let body = build_type3_font_dict_and_cmap(mut w, b.glyphs.view_of(), compress)
+        pdf_set_object(mut w, b.obj_id, move body)
+    }
+}
+
+priv fn remap_t3_code(local_code: u8, remap: [u8]) -> u8 {
+    if !remap.is_empty() && local_code > 0u8 {
+        let idx = (local_code - 1u8).to_u64()
+        if idx < remap.len() {
+            return remap[idx]
+        }
+    }
+    local_code
 }
 
 priv fn emit_type3_text_run(
@@ -2838,9 +2985,15 @@ priv fn emit_type3_text_run(
     run: TextRun,
     page_h: f64,
 ) -> () {
-    let t3_obj = emit_type3_synth_font(mut w, run.t3_glyphs.view_of(), true)
-    let t3_idx = tr.t3_obj_ids.len()
-    tr.t3_obj_ids.push(t3_obj)
+    let (t3_idx, code_remap) = if tr.shared_font_dict_id != 0u32 {
+        intern_type3_run_in_bucket(mut w, mut tr, run.font_id, run.t3_glyphs.view_of(), true)
+    } else {
+        let t3_obj = emit_type3_synth_font(mut w, run.t3_glyphs.view_of(), true)
+        let idx = tr.t3_obj_ids.len()
+        tr.t3_obj_ids.push(t3_obj)
+        let empty_remap: Vec<u8> = []
+        (idx, move empty_remap)
+    }
 
     end_text_if_open(mut st, mut s)
     s.push_str("q\n")
@@ -2896,7 +3049,7 @@ priv fn emit_type3_text_run(
                 cur_ts = want_ts
             }
             if !open_tj { s.push_str("[<"); open_tj = true } else { s.push_byte(60u8) }
-            push_hex_u8(mut s, run.t3_codes[i])
+            push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
             s.push_byte(62u8)
             if i + 1u64 < run.t3_codes.len() {
                 let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
@@ -2915,7 +3068,7 @@ priv fn emit_type3_text_run(
         let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
         s.push_str("[<")
         for i in 0..run.t3_codes.len() {
-            push_hex_u8(mut s, run.t3_codes[i])
+            push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
             if i + 1u64 < run.t3_codes.len() {
                 let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
                 let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
@@ -2931,7 +3084,7 @@ priv fn emit_type3_text_run(
     } else {
         s.push_byte(60u8)
         for i in 0..run.t3_codes.len() {
-            push_hex_u8(mut s, run.t3_codes[i])
+            push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
         }
         s.push_str("> Tj\n")
     }
@@ -2950,7 +3103,7 @@ priv fn emit_type3_text_run(
             s.push_byte(32u8)
             push_num_10k(mut s, ym - ty_m)
             s.push_str(" Td<")
-            push_hex_u8(mut s, run.t3_mark_codes[mc_idx])
+            push_hex_u8(mut s, remap_t3_code(run.t3_mark_codes[mc_idx], code_remap.view_of()))
             s.push_str(">Tj\n")
             tx_m = xm
             ty_m = ym
@@ -6165,6 +6318,8 @@ priv fn sw_emit_fonts_and_images(
         font_obj_ids.push(obj_id)
         sw_flush_objs(mut sw)
     }
+    flush_type3_buckets(mut sw.w, sw.compress)
+    sw_flush_objs(mut sw)
     let n_t3 = sw.res_tr.t3_obj_ids.len()
     let fb = std.bytes.Bytes.with_capacity((font_res_ids.len() + n_t3) * 16u64 + 16u64)
     fb.push_str("<<")

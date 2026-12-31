@@ -131,6 +131,44 @@ priv fn t3_ops_bbox(ops: [PathOp], pad: i32) -> (i32, i32, i32, i32) {
     )
 }
 
+priv fn t3_push_bmp_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn t3_resolve_unicode(raw_cp: u32, seqs: [str]) -> (u32, str) {
+    if raw_cp == 0u32 || raw_cp == COMPOSITE_ONLY_CP {
+        return (0u32, "")
+    }
+    if (raw_cp & TO_UNI_SEQ_FLAG) != 0u32 && (raw_cp & LIGA_PAIR_FLAG) == 0u32 {
+        let si = (raw_cp & 0x3FFF_FFFFu32).to_u64()
+        if si < seqs.len() {
+            return (0u32, seqs[si].clone())
+        }
+        return (0u32, "")
+    }
+    if (raw_cp & LIGA_PAIR_FLAG) != 0u32 {
+        let c1 = (raw_cp >> 15u32) & 0x7FFFu32
+        let c2 = raw_cp & 0x7FFFu32
+        let out = std.bytes.Bytes.new()
+        t3_push_bmp_utf8(mut out, c1)
+        t3_push_bmp_utf8(mut out, c2)
+        return (0u32, out.into_str_lossy())
+    }
+    if raw_cp <= 0x10FFFFu32 {
+        return (raw_cp, "")
+    }
+    (0u32, "")
+}
+
 // Build a PDF Type3 font glyph set for synthetic-bold TrueType runs so Poppler
 // and PDF viewers render unhinted symmetric 1/32 em bold outlines via the exact
 // Type3 d1 pipeline Chrome/Skia uses, with native /ToUnicode text extraction.
@@ -166,7 +204,9 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
                 let adv = src.gid_adv_override[slot]
                 let width = if adv == 65535u16 { ttf_glyph_advance_1000(src.ttf, orig) } else { adv }
                 let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 32)
+                let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[slot], src.to_unicode_seqs.view_of())
                 glyphs.push(Type3GlyphDef {
+                    subset_slot: slot.to_u32()
                     code: c
                     width_1000: width.to_i32()
                     bbox_min_x: min_x
@@ -174,7 +214,8 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
                     bbox_max_x: max_x
                     bbox_max_y: max_y
                     ops: move g_ops
-                    unicode: src.gid_primary_cp[slot]
+                    unicode: uni_cp
+                    unicode_seq: move uni_seq
                 })
                 slot_to_code.insert(slot, c)
                 c
@@ -202,7 +243,9 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
                     let adv = src.gid_adv_override[mslot]
                     let width = if adv == 65535u16 { ttf_glyph_advance_1000(src.ttf, morig) } else { adv }
                     let (min_x, min_y, max_x, max_y) = t3_ops_bbox(m_ops.view_of(), 32)
+                    let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[mslot], src.to_unicode_seqs.view_of())
                     glyphs.push(Type3GlyphDef {
+                        subset_slot: mslot.to_u32()
                         code: c
                         width_1000: width.to_i32()
                         bbox_min_x: min_x
@@ -210,7 +253,8 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
                         bbox_max_x: max_x
                         bbox_max_y: max_y
                         ops: move m_ops
-                        unicode: src.gid_primary_cp[mslot]
+                        unicode: uni_cp
+                        unicode_seq: move uni_seq
                     })
                     slot_to_code.insert(mslot, c)
                     c
