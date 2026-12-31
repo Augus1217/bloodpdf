@@ -11968,6 +11968,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
     let limit = max_out - 1u64
     cmd_save_transform(mut out, Matrix2D.translate(ox, oy))
     let blend_skip_depth: u32 = 0u32
+    let is_text_clip = false
     for i in 0..src.len() {
         if blend_skip_depth > 0u32 {
             match src[i] {
@@ -11988,7 +11989,24 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 }
             }
             DrawCommand.SaveState => cmd_save(mut out)
-            DrawCommand.RestoreState => cmd_restore(mut out)
+            DrawCommand.RestoreState => {
+                is_text_clip = false
+                cmd_restore(mut out)
+            }
+            // Text filled with a gradient has the shadow of its letters, not of the area behind them.
+            DrawCommand.ClipText { runs } => {
+                is_text_clip = true
+                for run in runs {
+                    if out.len() < limit {
+                        let r = run.clone()
+                        r.color = sh_color
+                        r.stroke_color = .None
+                        cmd_draw_text(mut out, move r)
+                    }
+                }
+            }
+            DrawCommand.BeginSoftMask { is_alpha, mask_cmds } => cmd_begin_soft_mask(mut out, is_alpha, mask_cmds.clone())
+            DrawCommand.EndSoftMask => cmd_end_soft_mask(mut out)
             DrawCommand.Transform { matrix } => { if out.len() < limit { cmd_transform(mut out, matrix) } }
             DrawCommand.ClipRect { rect, radii } => {
                 if out.len() < limit {
@@ -12016,6 +12034,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
             DrawCommand.FillLinearGradient { rect, radii, .. }
             | DrawCommand.FillRadialGradient { rect, radii, .. }
             | DrawCommand.FillConicGradient { rect, radii, .. } => {
+                if is_text_clip { continue }
                 if out.len() + 18u64 <= limit {
                     emit_gaussian_blur_rect(mut out, rect, radii, sh_color, blur)
                 } else if out.len() < limit {

@@ -2422,6 +2422,39 @@ test "svg gradient transparency combines with opacity and with a mask" {
         let groups = pdf.split("/S /Transparency").len() - 1
         assert groups == (if group { 3 } else { 1 })
     }
+    // Gradient text, blurred shapes and images can set one too. A form is drawn for the group, or for the mask alone.
+    for (node, group) in [
+        ("<text y='30' fill='url(#g)'>Sample</text>", true), ("<rect width='30' height='30' fill='red' filter='url(#b)'/>", true)
+        ("<image width='30' height='30' href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='/>", true)
+        ("<text y='30'>Sample</text>", false)
+    ] {
+        let got = render_html_to_pdf("""
+        <svg viewBox="0 0 60 60" width="60" height="60">$mask
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><filter id="b"><feGaussianBlur stdDeviation="2"/></filter>
+          <g mask="url(#m)">$node</g>
+        </svg>
+        """, opts)
+        assert engine_test_bytes_contains_ascii(got.pdf_bytes.view_of(), "/S /Transparency /I true") == group
+    }
+}
+
+test "a drop shadow keeps the mask and the letters of what it is for" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for fill in ["black", "url(#g)"] {
+        let got = render_html_to_pdf("""
+        <div style="filter: drop-shadow(5px 5px 0 #00ff00)"><svg viewBox="0 0 60 60" width="60" height="60">
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+          <mask id="m"><rect width="30" height="60" fill="white"/></mask>
+          <text y="30" fill="$fill" mask="url(#m)">Sample</text>
+        </svg></div>
+        """, opts)
+        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
+        assert pdf.split("/S /Luminosity").len() == 3
+        // The shadow in green is text, and not a box.
+        let parts = pdf.split("0 1 0 rg")
+        assert parts.len() == 2 && parts[1].trim().starts_with("BT")
+    }
 }
 
 test "text far off the page does not stop the render" {
