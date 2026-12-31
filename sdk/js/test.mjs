@@ -1191,6 +1191,28 @@ async function main() {
     assert.ok(res.pageCount >= 1);
   });
 
+  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack and print their text', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    assert.ok(engine.memoryBytes < 2 * 1024 * 1024, `an engine starts at ${engine.memoryBytes} bytes`);
+    const kinds = [
+      'display:grid', 'display:inline-grid', 'display:flex', 'display:inline-flex', 'display:table',
+      'display:inline-table', 'display:table-cell', 'display:inline-block', 'float:left', 'position:absolute',
+    ];
+    const check = (styles, name) => {
+      const html = styles.map((style) => `<div style="${style}">t `).join('') + 'End' + '</div>'.repeat(styles.length);
+      const pdf = Buffer.from(engine.render(html, { compress: false })).toString('latin1');
+      assert.ok(pdf.includes('End)'), `${name} nested ${styles.length} deep loses its text`);
+    };
+    for (const [i, a] of kinds.entries()) {
+      check(Array(120).fill(a), a);
+      // Not with absolute positioning: such a child of a display:table is dropped at any depth.
+      const b = kinds[(i + 3) % (kinds.length - 1)];
+      if (a !== 'position:absolute') check(Array(60).fill([a, b]).flat(), `${a} and ${b}`);
+    }
+    check(Array(13).fill(kinds.slice(0, 9)).flat(), 'a mix');
+    engine.dispose();
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
