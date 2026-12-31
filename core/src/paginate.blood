@@ -15138,6 +15138,13 @@ priv fn place_first_top(mut p: Paginator, inset: f64, root_mt: f64, gap: f64, ha
     if p.pages_alike { top - old_top } else { 0.0 }
 }
 
+// Count one more row at `y` towards the height that the first content of a table needs.
+priv fn add_first_need(row: LayoutBox, run_pool: TextRunPool, spacing_v: f64, mut y: f64, mut need: f64, mut has_height: bool) {
+    need = std.f64.max(need, y + box_extent(row, run_pool, row.rect.y))
+    has_height = has_height || row.rect.h > 0.0
+    if row.rect.h > 0.0 || !row.children.is_empty() { y = y + row.rect.h + spacing_v }
+}
+
 // Add that space if the first content, laid out `need` high, still fits on the page below it.
 priv fn add_first_space(mut p: Paginator, mut wrappers: Vec<OpenWrapperFrame>, mut space: f64, need: f64) {
     if p.cur_page == 0u32 && need + space <= p.remaining_h() + FIT_SLACK {
@@ -15583,14 +15590,20 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let y = top_cap_h + table_top_inset + thead_h + spacing_v * (1.0 + headers.len().to_f64())
     let need = y
     let has_height = false
-    while !has_height && (first_space != 0.0 || (r0_grp_len == 1u64 && first_rows.is_empty())) {
-        let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), 0.0, spacing_v, reserve_tfoot_h, true, mut fonts, mut images)
+    for pb in pre_bodies {
+        if pb.kind == BoxKind.TableRow && !has_height { add_first_need(pb, p.run_pool, spacing_v, mut y, mut need, mut has_height) }
+        for row in pb.children {
+            if pb.kind != BoxKind.TableRow && !has_height { add_first_need(row, p.run_pool, spacing_v, mut y, mut need, mut has_height) }
+        }
+    }
+    while (!has_height && first_space != 0.0) || (r0_grp_len == 1u64 && first_rows.is_empty()) {
+        // No room, so that even rows without a height come one at a time
+        let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, true, mut fonts, mut images)
         if rows.is_empty() { break }
+        let open = !has_height
         for row in move rows {
-            if first_space != 0.0 { need = std.f64.max(need, y + box_extent(row, p.run_pool, row.rect.y)) }
-            has_height = has_height || row.rect.h > 0.0
-            if row.rect.h > 0.0 || !row.children.is_empty() { y = y + row.rect.h + spacing_v }
-            first_rows.push(move row)
+            if open { add_first_need(row, p.run_pool, spacing_v, mut y, mut need, mut has_height) }
+            box_push(mut first_rows, move row)
         }
     }
     if has_height && first_space != 0.0 { add_first_space(mut p, mut open_wrappers, mut first_space, need + spacing_v + reserve_tfoot_h) }
@@ -15599,7 +15612,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && start_h <= p.page_content_h() + FIT_SLACK {
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
-        if p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64() {
+        // Laying out a row drops the cells of the rows above it, so more than one row can't be laid out again.
+        if !p.pages_alike && p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64() {
             first_rows = []
             p.run_pool.rewind(table_run_mark)
             p.extras.truncate(table_extras_mark)
@@ -16094,6 +16108,8 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     let n_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_count(lazy, sess.sec_idx) } else { 0u64 }
     let ri: u64 = 0u64
     while ri < n_rows {
+        // The first rows can't be laid out again, and only pages of another size need that.
+        let keep_rows = sess.p.pages_alike && !first_rows.is_empty()
         let batch_rows: Vec<LayoutBox> = if !first_rows.is_empty() {
             std.mem.take(mut first_rows)
         } else {
@@ -16163,7 +16179,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                     mut sess,
                     if need_break_before { row_brk_before } else { BreakValue.Auto },
                     will_emit_tfoot,
-                    true,
+                    !keep_rows,
                     mut fonts,
                     images.view_of(),
                 )
@@ -16225,7 +16241,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
 
             if is_forced_break(row_brk_after) {
                 let did_rw = sess_advance_table_page(
-                    mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, true, mut fonts, images.view_of(),
+                    mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, !keep_rows, mut fonts, images.view_of(),
                 )
                 if did_rw && bi + 1u64 < batch_n {
                     next_ri = cur_ri + 1u64
