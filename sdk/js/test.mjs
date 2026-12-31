@@ -271,10 +271,13 @@ function buildNoisyRgbPng(width, height) {
     seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
     raw[i] = i % rowStride === 0 ? 0 : seed >>> 24;
   }
+  const z = deflateSync(raw, { level: 1 });
+  const half = z.length >> 1;
   const chunks = [
     new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
     makePngChunk('IHDR', ihdrData),
-    makePngChunk('IDAT', deflateSync(raw, { level: 1 })),
+    makePngChunk('IDAT', z.subarray(0, half)),
+    makePngChunk('IDAT', z.subarray(half)),
     makePngChunk('IEND', new Uint8Array(0)),
   ];
   return Uint8Array.from(Buffer.concat(chunks));
@@ -1506,9 +1509,64 @@ async function main() {
       } finally {
         viaData.dispose();
       }
-
     } finally {
       engine.dispose();
+    }
+  });
+
+  await test('registerImage: a large picture is given in parts and held once in linear memory; same PDF; trap recovery', async () => {
+    // Over the 4 MiB content cache, which keeps a copy of smaller registered files as its key.
+    const big = buildNoisyRgbPng(1500, 1100);
+    assert.ok(big.length > 4 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%">';
+    const parted = await createEngine(rawWasmBytes);
+    const oneSlice = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof parted._e.bloodpdf_image_begin, 'function');
+      // The one-slice path, as with a module without bloodpdf_image_begin.
+      oneSlice._e = { ...oneSlice._e, bloodpdf_image_begin: undefined };
+      const start = parted.memoryBytes;
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(oneSlice.registerImage('big', big), 1);
+      const afterRegister = parted.memoryBytes;
+      assert.ok(
+        afterRegister < oneSlice.memoryBytes,
+        `in parts ${afterRegister} should be below one slice ${oneSlice.memoryBytes} after registering`
+      );
+      assert.ok(afterRegister - start < big.length * 1.5, `registering took ${afterRegister - start} for ${big.length} bytes`);
+
+      const a = parted.renderDetailed(html);
+      const b = oneSlice.renderDetailed(html);
+      assertValidPdf(a.pdf, 'registered noisy PNG');
+      assert.deepEqual(a.warnings, []);
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'both registration paths give the same PDF');
+      const uri = `data:image/png;base64,${Buffer.from(big).toString('base64')}`;
+      const viaData = await createEngine(rawWasmBytes);
+      try {
+        assert.equal(sha256(viaData.renderDetailed(html.replace('bloodpdf://big', uri)).pdf), sha256(a.pdf));
+      } finally {
+        viaData.dispose();
+      }
+
+      // Registering again under the same name replaces the picture.
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(sha256(parted.renderDetailed(html).pdf), sha256(a.pdf));
+
+      // A trap re-instantiates the engine and registers the picture again, in parts.
+      const trap = () => {
+        throw new WebAssembly.RuntimeError('memory access out of bounds');
+      };
+      parted._e = { ...parted._e, bloodpdf_render: trap, bloodpdf_render_input: trap };
+      assert.throws(
+        () => parted.render(html),
+        (err) => err instanceof BloodPdfError && /recovered cleanly/i.test(err.message)
+      );
+      const recovered = parted.renderDetailed(html);
+      assert.deepEqual(recovered.warnings, []);
+      assert.equal(sha256(recovered.pdf), sha256(a.pdf), 'recovered engine must still have the registered image');
+    } finally {
+      parted.dispose();
+      oneSlice.dispose();
     }
   });
 
