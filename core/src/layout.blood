@@ -34,7 +34,22 @@ pub struct LazyTableSection {
     reported_rows: u64 = 0u64
     col_x: Vec<f64>
     col_w: Vec<f64>
+    pre_collapse_col_w: Vec<f64> = []
+    col_collapsed: Vec<bool> = []
     col_bgs: Vec<Color>
+    anon_pool: Vec<u32> = []
+    table_sid: u32 = 0u32
+    sec_sid: u32 = 0u32
+    col_spans: Vec<(u64, u64, u32)> = []
+    colgroup_spans: Vec<(u64, u64, u32)> = []
+    has_col_bg_or_bdr: bool = false
+    has_rich_collapse: bool = false
+    batch_collapsed_grid: Option<CollapsedBorderGrid> = .None
+    col_bg_layers: Vec<TablePartBgLayer> = []
+    base_avail_w: f64 = 0.0
+    table_is_pct_w: bool = false
+    table_min_h: f64 = 0.0
+    table_break_inside_avoid: bool = false
     spacing_h: f64
     spacing_v: f64
     is_collapse: bool
@@ -100,6 +115,16 @@ pub struct LazyTableContext {
     edge_mru_a_id: u32
     edge_mru_b: BoxEdges
     edge_mru_b_id: u32
+    pub late_fixed: Vec<LayoutBox> = []
+    pub late_icb_abs: Vec<LayoutBox> = []
+    pub fn_id_base: u32 = 0u32
+    pub run_id_base: u32 = 0u32
+    pub footnote_counter: u32 = 0u32
+    pub footnote_w_inset: f64 = 0.0
+    pub late_footnotes: Vec<FootnoteBoxEntry> = []
+    pub late_running_elements: Vec<RunningElementEntry> = []
+    pub collect_anchor_texts: bool = false
+    pub anchor_texts: Map<str, str> = Map.new()
 }
 
 pub struct RelayoutContext {
@@ -233,6 +258,8 @@ priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 priv struct LayoutState {
     print_reflow: bool = false
     record_relayout_nodes: bool = false
+    record_toc_nodes: bool = false
+    saw_target_ref: bool = false
     next_inline_span_id: u32 = 1u32
     dom: DomTree
     styled: StyledTree
@@ -280,6 +307,7 @@ priv struct LayoutState {
     edge_mru_b: BoxEdges
     edge_mru_b_id: u32
     footnotes: Vec<FootnoteBoxEntry> = []
+    fn_id_offset: u32 = 0u32
     footnote_counter: u32 = 0u32
     in_footnote_layout: bool = false
     active_footnote_marker_node: u32 = DOM_NONE
@@ -290,12 +318,14 @@ priv struct LayoutState {
     active_footnote_marker_fn_id: u32 = 0xFFFF_FFFFu32
     footnote_w_inset: f64 = 0.0
     running_elements: Vec<RunningElementEntry> = []
+    run_id_offset: u32 = 0u32
     in_running_layout: bool = false
     // The page number and page count, once pagination knows them
     running_page: Option<(u32, u32)> = .None
     saw_page_counter: bool = false
     running_page_entries: Vec<RunningPageEntry> = []
     target_pages: Map<str, u32> = Map.new()
+    target_texts: Map<str, str> = Map.new()
     id_node_map: Map<str, u32> = Map.new()
     id_map_built: bool = false
 }
@@ -2060,6 +2090,7 @@ priv fn eval_target_counter_stack_at(
 }
 
 priv fn eval_target_token(mut state: LayoutState, tok: ContentToken, node_id: u32) -> str {
+    state.saw_target_ref = true
     match tok {
         ContentToken.TargetCounter { href_attr, literal_url, counter, style } => {
             let anchor = resolve_target_anchor_id(state.dom, node_id, href_attr, literal_url)
@@ -2099,7 +2130,21 @@ priv fn eval_target_token(mut state: LayoutState, tok: ContentToken, node_id: u3
             let anchor = resolve_target_anchor_id(state.dom, node_id, href_attr, literal_url)
             if anchor.is_empty() { return "" }
             ensure_id_node_map(mut state)
-            let .Some(tid) = state.id_node_map.lookup(anchor) else { return "" }
+            let .Some(tid) = state.id_node_map.lookup(anchor) else {
+                if state.target_texts.lookup(anchor) is .Some(cached) {
+                    return match mode {
+                        TargetTextMode.FirstLetter => {
+                            if !cached.is_empty() {
+                                let (_, step) = layout_utf8_next(cached, 0u64)
+                                cached[0..step].clone()
+                            } else { "" }
+                        }
+                        TargetTextMode.Content => cached.clone()
+                        _ => ""
+                    }
+                }
+                return ""
+            }
             match mode {
                 TargetTextMode.Content => {
                     let acc = ""
@@ -6265,7 +6310,8 @@ priv fn layout_footnote_entry(
     let (call_uses_c, call_cs, call_pre, call_suf) = extract_footnote_counter_template(state, call_st, call_st.content.view_of(), node_id)
     let (mark_uses_c, mark_cs, mark_pre, mark_suf) = extract_footnote_counter_template(state, marker_st, marker_st.content.view_of(), node_id)
 
-    let fn_id = state.footnotes.len().to_u32()
+    let local_fn_idx = state.footnotes.len()
+    let fn_id = state.fn_id_offset + local_fn_idx.to_u32()
     state.footnotes.push(FootnoteBoxEntry {
         id: fn_id
         number: fn_num
@@ -6336,7 +6382,7 @@ priv fn layout_footnote_entry(
     state.active_footnote_marker_sid = prev_m_sid
     state.active_footnote_marker_fn_id = prev_m_fn_id
 
-    state.footnotes[fn_id.to_u64()].box = move fn_box
+    state.footnotes[local_fn_idx].box = move fn_box
     fn_id
 }
 
@@ -6454,7 +6500,7 @@ priv fn layout_running_entry(
     sid: u32,
     inherited_href: str,
 ) -> u32 {
-    let rid = state.running_elements.len().to_u32()
+    let rid = state.run_id_offset + state.running_elements.len().to_u32()
     let entry = RunningPageEntry {
         rid
         node_id
@@ -12693,6 +12739,8 @@ priv struct BlockFrame {
     prev_clamped_w: f64 = 0.0
     prev_clamped_h: f64 = 0.0
     prev_clamped_boxes: Option<Rect> = .None
+    allow_lazy_descendant: bool = false
+    child_saved_target_ref: bool = false
     pushed_line_clamp: bool = false
     did_first_letter: bool = false
     did_first_line: bool = false
@@ -12751,10 +12799,17 @@ priv fn finish_block_child(
         if named_page_raw_dims(state, cid) is .Some(npd) {
             state.extras[eidx].laid_page_w = npd.0
         }
-    } else if named_page_raw_dims(state, cid) is .Some(npd) {
-        let eidx = box_extra_ensure(mut f.children_boxes[last_idx], mut state.extras)
-        state.extras[eidx].laid_page_w = npd.0
+    } else {
+        if state.record_toc_nodes && state.saw_target_ref {
+            let eidx = box_extra_ensure(mut f.children_boxes[last_idx], mut state.extras)
+            state.extras[eidx].node_id = .Some(cid)
+        }
+        if named_page_raw_dims(state, cid) is .Some(npd) {
+            let eidx = box_extra_ensure(mut f.children_boxes[last_idx], mut state.extras)
+            state.extras[eidx].laid_page_w = npd.0
+        }
     }
+    state.saw_target_ref = f.child_saved_target_ref || state.saw_target_ref
     if cs_disp == Display.ListItem {
         layout_block_apply_list_marker(
             mut state, mut fonts, cid, mut f.children_boxes[last_idx],
@@ -13150,6 +13205,24 @@ priv fn push_block_frame_or_leaf(
     let next_cid = state.dom.first_child(node_id)
     let margin = setup.margin
     let has_inflow_init = !children_boxes.is_empty()
+    let allow_lazy_descendant = if frames.is_empty() {
+        state.lazy_tables_enabled && state.layout_depth == 0u32 && setup.mc_cols == 1u64
+    } else {
+        let pf = frames[frames.len() - 1u64]
+        let fs = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+        pf.allow_lazy_descendant
+            && pf.active_floats.is_empty()
+            && setup.mc_cols == 1u64
+            && fs.position == Position.Static
+            && fs.height.is_auto()
+            && fs.min_height.resolve(-1.0) <= 0.0
+            && fs.break_inside != BreakValue.Avoid
+            && fs.overflow == Overflow.Visible
+            && !fs.has_any_transform()
+            && fs.opacity >= 0.999
+            && fs.filters.is_empty()
+            && fs.mix_blend_mode == BlendMode.Normal
+    }
     frames.push(BlockFrame {
         node_id
         avail_w
@@ -13195,6 +13268,7 @@ priv fn push_block_frame_or_leaf(
         prev_clamped_boxes: std.mem.take(mut state.clamped_boxes)
         pushed_line_clamp
         parent_first_line_sid
+        allow_lazy_descendant
     })
     state.clamped_w = 0.0
     state.clamped_h = 0.0
@@ -14379,21 +14453,21 @@ priv fn layout_block_step_children(
             frame.pending_child_avail_w = eff_w
             frame.pending_child_abs_mark = state.pending_abs.len()
             frame.pending_child_fixed_mark = state.pending_fixed.len()
+            frame.child_saved_target_ref = state.saw_target_ref
+            state.saw_target_ref = false
             return .Some((cid, eff_w, eff_h, frame.href.clone(), move child_floats))
         }
         frame.pending_child_abs_mark = state.pending_abs.len()
         frame.pending_child_fixed_mark = state.pending_fixed.len()
+        frame.child_saved_target_ref = state.saw_target_ref
+        state.saw_target_ref = false
         let saved_d = state.layout_depth
         state.layout_depth = saved_d + cur_depth
         if state.layout_depth >= MAX_LAYOUT_DEPTH {
             push_depth_fallback_box(mut frame.children_boxes)
         } else {
             let saved_lazy = state.allow_lazy_table_here
-            state.allow_lazy_table_here = state.lazy_tables_enabled
-                && saved_d == 0u32
-                && cur_depth == 1u32
-                && frame.setup.mc_cols == 1u64
-                && frame.active_floats.is_empty()
+            state.allow_lazy_table_here = frame.allow_lazy_descendant && frame.active_floats.is_empty()
             layout_element_push_non_block(
                 mut state, mut fonts, cid, eff_w, eff_h, frame.href, .None, .None, mut frame.children_boxes,
             )
@@ -19669,10 +19743,9 @@ priv fn layout_table_box_from_children(
     let s = state.styled.pool.styles[sid.to_u64()]
     let table_allow_lazy = state.allow_lazy_table_here
         && node_id != DOM_NONE
-        && s.height.is_auto()
-        && s.min_height.resolve(avail_h) <= 0.0
-        && s.break_inside != BreakValue.Avoid
-        && s.position == Position.Static
+        && (s.position == Position.Static || s.position == Position.Relative)
+    let table_is_pct_w = s.width.kind == LengthKind.Percent
+    let table_break_inside_avoid = s.break_inside == BreakValue.Avoid
     state.allow_lazy_table_here = false
     let pad = resolve_padding(s, avail_w)
     let border = resolve_border(s)
@@ -19773,17 +19846,9 @@ priv fn layout_table_box_from_children(
     let total_rows: u64 = 0u64
     let has_large_body_sec = false
     let has_tr_or_sec_borders = false
-    let has_any_collapsed = for c in 0..col_collapsed.len() {
-        if col_collapsed[c] { break true }
-    } else {
-        false
-    }
     for si in 0..ordered_secs.len() {
         let nr = ordered_secs[si].rows.len()
         total_rows = total_rows + nr
-        if ordered_secs[si].is_collapsed {
-            has_any_collapsed = true
-        }
         if ordered_secs[si].kind == BoxKind.TableBodyGroup && nr >= 128u64 {
             has_large_body_sec = true
         }
@@ -19795,9 +19860,6 @@ priv fn layout_table_box_from_children(
         }
         if nr < 256u64 {
             for ri in 0..nr {
-                if ordered_secs[si].rows[ri].is_collapsed {
-                    has_any_collapsed = true
-                }
                 let rn = ordered_secs[si].rows[ri].node_id
                 if is_collapse && rn != DOM_NONE {
                     let rsid = state.styled.node_style_id(rn)
@@ -19808,10 +19870,7 @@ priv fn layout_table_box_from_children(
             }
         }
     }
-    if has_col_bg_or_bdr || has_tr_or_sec_borders || has_any_collapsed || !anon_pool.is_empty() {
-        table_allow_lazy = false
-    }
-
+    let has_rich_collapse = is_collapse && (has_col_bg_or_bdr || has_tr_or_sec_borders)
     let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl
     let use_collapsed_grid = is_collapse && total_rows > 0u64 && !(table_allow_lazy && has_large_body_sec)
     let collapsed_grid_opt: Option<CollapsedBorderGrid> = if use_collapsed_grid {
@@ -20378,6 +20437,8 @@ priv fn layout_table_box_from_children(
         sec_row_metas.push(move rmetas)
     }
 
+    // Populate extra streaming metadata on any LazyTableSection created for this table!
+    let lazy_sec_start_idx = state.lazy_sections.len()
     let sections_start_idx = section_boxes.len()
     let empty_sides: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())
     let prev_nonempty_idx: Option<u64> = .None
@@ -20513,10 +20574,34 @@ priv fn layout_table_box_from_children(
         }
         if !base_col_layers.is_empty() {
             for sbi in sections_start_idx..sections_end_idx {
+                if section_boxes[sbi].flags == BOX_FLAG_LAZY_TABLE {
+                    let l_idx = section_boxes[sbi].run_start.to_u64()
+                    if l_idx < state.lazy_sections.len() {
+                        for li in 0..base_col_layers.len() {
+                            state.lazy_sections[l_idx].col_bg_layers.push(base_col_layers[li].clone())
+                        }
+                    }
+                }
                 let eidx = box_extra_ensure(mut section_boxes[sbi], mut state.extras)
                 for li in 0..base_col_layers.len() {
                     state.extras[eidx].table_part_bgs.push(base_col_layers[li].clone())
                 }
+            }
+        }
+    }
+    if state.lazy_sections.len() > lazy_sec_start_idx {
+        for li in lazy_sec_start_idx..state.lazy_sections.len() {
+            state.lazy_sections[li].has_col_bg_or_bdr = has_col_bg_or_bdr
+            state.lazy_sections[li].has_rich_collapse = has_rich_collapse
+            state.lazy_sections[li].base_avail_w = avail_w
+            state.lazy_sections[li].table_is_pct_w = table_is_pct_w
+            state.lazy_sections[li].table_min_h = tbl_min_ch
+            state.lazy_sections[li].table_break_inside_avoid = table_break_inside_avoid
+            for ci in 0..col_spans.len() {
+                state.lazy_sections[li].col_spans.push(col_spans[ci])
+            }
+            for cgi in 0..colgroup_spans.len() {
+                state.lazy_sections[li].colgroup_spans.push(colgroup_spans[cgi])
             }
         }
     }
@@ -22154,6 +22239,10 @@ priv fn lazy_ctx_into_layout_state(
         edge_mru_a_id: lazy.edge_mru_a_id
         edge_mru_b: lazy.edge_mru_b.clone()
         edge_mru_b_id: lazy.edge_mru_b_id
+        fn_id_offset: lazy.fn_id_base
+        footnote_counter: lazy.footnote_counter
+        footnote_w_inset: lazy.footnote_w_inset
+        run_id_offset: lazy.run_id_base
     }
 }
 
@@ -22165,7 +22254,46 @@ priv fn layout_state_back_to_lazy_ctx(
     mut run_pool: TextRunPool,
     mut extras: Vec<LayoutExtra>,
     mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
 ) -> () {
+    if !state.pending_fixed.is_empty() {
+        let pf_list = std.mem.take(mut state.pending_fixed)
+        for pf in move pf_list {
+            push_fixed_box_from_pending(mut state, mut fonts, pf, false)
+        }
+    }
+    if !state.fixed_boxes.is_empty() {
+        let fb_list = std.mem.take(mut state.fixed_boxes)
+        for fb in move fb_list {
+            lazy.late_fixed.push(move fb)
+        }
+    }
+    if !state.footnotes.is_empty() {
+        let fn_list = std.mem.take(mut state.footnotes)
+        for fne in move fn_list {
+            lazy.late_footnotes.push(move fne)
+            lazy.fn_id_base += 1u32
+        }
+    }
+    lazy.footnote_counter = state.footnote_counter
+    if !state.running_elements.is_empty() {
+        let re_list = std.mem.take(mut state.running_elements)
+        for ree in move re_list {
+            lazy.late_running_elements.push(move ree)
+            lazy.run_id_base += 1u32
+        }
+    }
+    if !state.pending_abs.is_empty() {
+        let root_abs: Vec<PendingAbs> = []
+        while !state.pending_abs.is_empty() {
+            let opt: Option<PendingAbs> = try { .Some(state.pending_abs.pop()?) } catch { std.NotFound { .. } => .None }
+            if opt is .Some(pa) {
+                root_abs.push(move pa)
+            }
+        }
+        let icb_rect = state.initial_cb
+        drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
+    }
     lazy.unresolved = state.unresolved
     lazy.dom = move state.dom
     lazy.warnings = move state.warnings
@@ -22192,6 +22320,159 @@ priv fn layout_state_back_to_lazy_ctx(
     })
 }
 
+priv fn ensure_lazy_batch_collapsed_grid(
+    state: LayoutState,
+    mut lazy: LazyTableContext,
+    sec_idx: u64,
+) -> () {
+    if sec_idx >= lazy.sections.len() {
+        return
+    }
+    if !lazy.sections[sec_idx].has_rich_collapse || lazy.sections[sec_idx].batch_collapsed_grid.is_some() {
+        return
+    }
+    let n_rows = lazy.sections[sec_idx].rows.len()
+    let num_cols = lazy.sections[sec_idx].col_w.len()
+    if n_rows == 0u64 || num_cols == 0u64 {
+        return
+    }
+    let rows_tmp = std.mem.take(mut lazy.sections[sec_idx].rows)
+    let t_sid = lazy.sections[sec_idx].table_sid
+    let tbl_style = if t_sid.to_u64() < state.styled.pool.styles.len() {
+        state.styled.pool.styles[t_sid.to_u64()]
+    } else {
+        state.styled.pool.styles[0]
+    }
+    let one_sec: Vec<TableSectionInfo> = [TableSectionInfo {
+        kind: BoxKind.TableBodyGroup
+        node_id: .None
+        style_id: lazy.sections[sec_idx].sec_sid
+        rows: move rows_tmp
+    }]
+    let grid = build_collapsed_border_grid(
+        state,
+        one_sec.view_of(),
+        lazy.sections[sec_idx].col_spans.view_of(),
+        lazy.sections[sec_idx].colgroup_spans.view_of(),
+        tbl_style,
+        num_cols,
+        n_rows,
+        lazy.sections[sec_idx].is_rtl,
+    )
+    lazy.sections[sec_idx].rows = std.mem.take(mut one_sec[0].rows)
+    if lazy.sections[sec_idx].has_prev_sec {
+        let pbot = lazy.sections[sec_idx].prev_sec_bot.view_of()
+        let lim = std.num.min(num_cols, pbot.len())
+        for c in 0..lim {
+            grid_edge_merge(mut grid.h_edges[c], pbot[c], 0u32)
+        }
+    }
+    if lazy.sections[sec_idx].has_next_sec {
+        let ntop = lazy.sections[sec_idx].next_sec_top.view_of()
+        let lim = std.num.min(num_cols, ntop.len())
+        let base_h = n_rows * num_cols
+        for c in 0..lim {
+            grid_edge_merge(mut grid.h_edges[base_h + c], ntop[c], 0u32)
+        }
+    }
+    lazy.sections[sec_idx].batch_collapsed_grid = .Some(move grid)
+}
+
+priv fn attach_lazy_row_col_bgs(
+    mut state: LayoutState,
+    mut row_box: LayoutBox,
+    col_bg_layers: [TablePartBgLayer],
+) -> () {
+    if col_bg_layers.is_empty() || row_box.rect.h <= 0.0 {
+        return
+    }
+    let reidx = box_extra_ensure(mut row_box, mut state.extras)
+    for li in 0..col_bg_layers.len() {
+        let layer = col_bg_layers[li].clone()
+        layer.rect.y = row_box.rect.y
+        layer.rect.h = row_box.rect.h
+        state.extras[reidx].table_part_bgs.push(move layer)
+    }
+}
+
+priv fn lazy_rowspan_group_end(rows: [TableRowInfo], start_ri: u64) -> u64 {
+    let n = rows.len()
+    let end_r = std.num.min(n, start_ri + 1u64)
+    let r = start_ri
+    while r < end_r {
+        let cells = rows[r].cells
+        for ci in 0..cells.len() {
+            let rs = cells[ci].rowspan.to_u64()
+            if rs > 1u64 {
+                let se = std.num.min(n, r + rs)
+                if se > end_r { end_r = se }
+            }
+        }
+        r += 1u64
+    }
+    end_r
+}
+
+pub fn lazy_table_row_group_len(lazy: LazyTableContext, sec_idx: u64, ri: u64) -> u64 {
+    if sec_idx >= lazy.sections.len() || ri >= lazy.sections[sec_idx].rows.len() {
+        return 1u64
+    }
+    lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri) - ri
+}
+
+pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
+    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].table_min_h } else { 0.0 }
+}
+
+pub fn lazy_table_break_inside_avoid(lazy: LazyTableContext, sec_idx: u64) -> bool {
+    sec_idx < lazy.sections.len() && lazy.sections[sec_idx].table_break_inside_avoid
+}
+
+pub fn lazy_table_rescale_width(mut lazy: LazyTableContext, sec_idx: u64, new_avail_w: f64) -> () {
+    if sec_idx >= lazy.sections.len() || !lazy.sections[sec_idx].table_is_pct_w {
+        return
+    }
+    let old_w = lazy.sections[sec_idx].base_avail_w
+    if old_w <= 0.5 || new_avail_w <= 0.5 || std.f64.abs(new_avail_w - old_w) <= 0.5 {
+        return
+    }
+    let ratio = new_avail_w / old_w
+    let num_cols = lazy.sections[sec_idx].col_w.len()
+    for c in 0..num_cols {
+        lazy.sections[sec_idx].col_w[c] = lazy.sections[sec_idx].col_w[c] * ratio
+        if c < lazy.sections[sec_idx].pre_collapse_col_w.len() {
+            lazy.sections[sec_idx].pre_collapse_col_w[c] = lazy.sections[sec_idx].pre_collapse_col_w[c] * ratio
+        }
+    }
+    let sp_h = lazy.sections[sec_idx].spacing_h
+    let cur_x = lazy.sections[sec_idx].row_x
+    if lazy.sections[sec_idx].is_rtl {
+        let c = num_cols
+        while c > 0u64 {
+            c -= 1u64
+            lazy.sections[sec_idx].col_x[c] = cur_x
+            let is_cc = c < lazy.sections[sec_idx].col_collapsed.len() && lazy.sections[sec_idx].col_collapsed[c]
+            if !is_cc {
+                cur_x = cur_x + lazy.sections[sec_idx].col_w[c] + sp_h
+            }
+        }
+    } else {
+        for c in 0..num_cols {
+            lazy.sections[sec_idx].col_x[c] = cur_x
+            let is_cc = c < lazy.sections[sec_idx].col_collapsed.len() && lazy.sections[sec_idx].col_collapsed[c]
+            if !is_cc {
+                cur_x = cur_x + lazy.sections[sec_idx].col_w[c] + sp_h
+            }
+        }
+    }
+    lazy.sections[sec_idx].table_w = lazy.sections[sec_idx].table_w * ratio
+    lazy.sections[sec_idx].base_avail_w = new_avail_w
+    for li in 0..lazy.sections[sec_idx].col_bg_layers.len() {
+        lazy.sections[sec_idx].col_bg_layers[li].rect.x = lazy.sections[sec_idx].col_bg_layers[li].rect.x * ratio
+        lazy.sections[sec_idx].col_bg_layers[li].rect.w = lazy.sections[sec_idx].col_bg_layers[li].rect.w * ratio
+    }
+}
+
 priv fn layout_one_lazy_row_in_state(
     mut state: LayoutState,
     mut lazy: LazyTableContext,
@@ -22199,9 +22480,9 @@ priv fn layout_one_lazy_row_in_state(
     ri: u64,
     mut fonts: FontRegistry,
 ) -> LayoutBox {
+    ensure_lazy_batch_collapsed_grid(state, mut lazy, sec_idx)
     let warning_mark = state.warnings.len()
-    let empty_cc: Vec<bool> = []
-    let empty_ap: Vec<u32> = []
+    let grid_opt = std.mem.take(mut lazy.sections[sec_idx].batch_collapsed_grid)
     let row = layout_table_single_row_placed(
         mut state,
         mut fonts,
@@ -22209,11 +22490,15 @@ priv fn layout_one_lazy_row_in_state(
         ri,
         lazy.sections[sec_idx].col_x.view_of(),
         lazy.sections[sec_idx].col_w.view_of(),
-        lazy.sections[sec_idx].col_w.view_of(),
-        empty_cc.view_of(),
+        if !lazy.sections[sec_idx].pre_collapse_col_w.is_empty() {
+            lazy.sections[sec_idx].pre_collapse_col_w.view_of()
+        } else {
+            lazy.sections[sec_idx].col_w.view_of()
+        },
+        lazy.sections[sec_idx].col_collapsed.view_of(),
         lazy.sections[sec_idx].col_bgs.view_of(),
-        empty_ap.view_of(),
-        0u32,
+        lazy.sections[sec_idx].anon_pool.view_of(),
+        lazy.sections[sec_idx].table_sid,
         lazy.sections[sec_idx].spacing_h,
         lazy.sections[sec_idx].is_collapse,
         lazy.sections[sec_idx].is_rtl,
@@ -22231,10 +22516,12 @@ priv fn layout_one_lazy_row_in_state(
         lazy.sections[sec_idx].row_x,
         0.0,
         mut lazy.cell_style_cache,
-        .None,
-        0u64,
-        false,
+        grid_opt,
+        ri,
+        lazy.sections[sec_idx].has_col_bg_or_bdr,
     )
+    lazy.sections[sec_idx].batch_collapsed_grid = move grid_opt
+    attach_lazy_row_col_bgs(mut state, mut row, lazy.sections[sec_idx].col_bg_layers.view_of())
     // Rows are visited in order, but a page break can force the same row to be laid out again.
     if ri < lazy.sections[sec_idx].reported_rows {
         state.warnings.truncate(warning_mark)
@@ -22242,6 +22529,210 @@ priv fn layout_one_lazy_row_in_state(
         lazy.sections[sec_idx].reported_rows = ri + 1u64
     }
     row
+}
+
+priv fn layout_lazy_rowspan_group_in_state(
+    mut state: LayoutState,
+    mut lazy: LazyTableContext,
+    sec_idx: u64,
+    start_ri: u64,
+    end_ri: u64,
+    mut fonts: FontRegistry,
+) -> Vec<LayoutBox> {
+    ensure_lazy_batch_collapsed_grid(state, mut lazy, sec_idx)
+    let grp_n = end_ri - start_ri
+    let grid_opt = std.mem.take(mut lazy.sections[sec_idx].batch_collapsed_grid)
+    let rows_all = lazy.sections[sec_idx].rows.view_of()
+    let col_x = lazy.sections[sec_idx].col_x.view_of()
+    let col_w = lazy.sections[sec_idx].col_w.view_of()
+    let pre_cw = if !lazy.sections[sec_idx].pre_collapse_col_w.is_empty() {
+        lazy.sections[sec_idx].pre_collapse_col_w.view_of()
+    } else {
+        col_w
+    }
+    let col_collapsed = lazy.sections[sec_idx].col_collapsed.view_of()
+    let col_bgs = lazy.sections[sec_idx].col_bgs.view_of()
+    let anon_pool = lazy.sections[sec_idx].anon_pool.view_of()
+    let table_sid = lazy.sections[sec_idx].table_sid
+    let spacing_h = lazy.sections[sec_idx].spacing_h
+    let spacing_v = lazy.sections[sec_idx].spacing_v
+    let is_collapse = lazy.sections[sec_idx].is_collapse
+    let is_rtl = lazy.sections[sec_idx].is_rtl
+    let has_prev = lazy.sections[sec_idx].has_prev_sec
+    let has_next = lazy.sections[sec_idx].has_next_sec
+    let prev_bot = lazy.sections[sec_idx].prev_sec_bot.view_of()
+    let next_top = lazy.sections[sec_idx].next_sec_top.view_of()
+    let tbl_bt = lazy.sections[sec_idx].tbl_bt
+    let tbl_bb = lazy.sections[sec_idx].tbl_bb
+    let tbl_bl = lazy.sections[sec_idx].tbl_bl
+    let tbl_br = lazy.sections[sec_idx].tbl_br
+    let table_w = lazy.sections[sec_idx].table_w
+    let avail_h = lazy.sections[sec_idx].avail_h
+    let href = lazy.sections[sec_idx].inherited_href
+    let row_x = lazy.sections[sec_idx].row_x
+    let rec_spans = lazy.sections[sec_idx].has_col_bg_or_bdr
+    let num_cols = col_w.len()
+
+    let row_h: Vec<f64> = Vec.filled<f64>(grp_n, 0.0)
+    let row_constrained: Vec<bool> = Vec.filled<bool>(grp_n, false)
+    let row_has_rs: Vec<bool> = Vec.filled<bool>(grp_n, false)
+    let row_cells_list: Vec<Vec<LayoutBox>> = Vec.with_capacity<Vec<LayoutBox>>(grp_n)
+    let warning_mark = state.warnings.len()
+
+    for li in 0..grp_n {
+        let ri = start_ri + li
+        let tr = rows_all[ri]
+        if tr.is_collapsed {
+            row_h[li] = 0.0
+            row_cells_list.push([])
+            continue
+        }
+        let (cells_out, cur_rh) = layout_table_row_cells(
+            mut state, mut fonts, rows_all, ri, col_x, col_w, pre_cw, col_collapsed, col_bgs, anon_pool, table_sid,
+            spacing_h, is_collapse, is_rtl, true,
+            has_prev, has_next, prev_bot, next_top,
+            tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, href, mut lazy.cell_style_cache,
+            grid_opt, ri, rec_spans,
+        )
+        row_h[li] = cur_rh
+        if tr.node_id != DOM_NONE {
+            let tr_st = state.styled.pool.styles[state.styled.node_style_id(tr.node_id).to_u64()]
+            if tr_st.height.kind == LengthKind.Pt { row_constrained[li] = true }
+        }
+        for ci in 0..tr.cells.len() {
+            let cell = tr.cells[ci]
+            let eff_rs = std.num.min(cell.rowspan.to_u64(), end_ri - ri)
+            if eff_rs > 1u64 {
+                row_has_rs[li] = true
+            } else if !cell.is_anon {
+                let cs = state.styled.pool.styles[state.styled.node_style_id(cell.node_id).to_u64()]
+                if cs.height.kind == LengthKind.Pt { row_constrained[li] = true }
+            }
+        }
+        row_cells_list.push(move cells_out)
+    }
+
+    let rspan_cells: Vec<(u64, u64, u64, f64)> = []
+    for li in 0..grp_n {
+        let tr = rows_all[start_ri + li]
+        if tr.is_collapsed { continue }
+        for ci in 0..tr.cells.len() {
+            let cell = tr.cells[ci]
+            let rspan = std.num.min(cell.rowspan.to_u64(), grp_n - li)
+            if rspan > 1u64 && ci < row_cells_list[li].len() {
+                rspan_cells.push((li, li + rspan, rspan, row_cells_list[li][ci].rect.h))
+            }
+        }
+    }
+    for i in 1..rspan_cells.len() {
+        let key = rspan_cells[i]
+        let j = i
+        while j > 0u64 && (rspan_cells[j - 1u64].1 > key.1 || (rspan_cells[j - 1u64].1 == key.1 && rspan_cells[j - 1u64].2 > key.2)) {
+            rspan_cells[j] = rspan_cells[j - 1u64]
+            j -= 1u64
+        }
+        rspan_cells[j] = key
+    }
+    for k in 0..rspan_cells.len() {
+        let (li, end_l, _, ch) = rspan_cells[k]
+        let span_h = 0.0
+        let vis_in: u64 = 0u64
+        for r in li..end_l {
+            if !rows_all[start_ri + r].is_collapsed {
+                span_h = span_h + row_h[r]
+                vis_in += 1u64
+            }
+        }
+        if vis_in > 1u64 { span_h = span_h + spacing_v * (vis_in - 1u64).to_f64() }
+        if ch <= span_h + 0.001 || end_l <= li { continue }
+        let excess = ch - span_h
+        let orig_rs: u64 = 0u64
+        for r in (li + 1u64)..end_l {
+            if !rows_all[start_ri + r].is_collapsed && row_has_rs[r] { orig_rs += 1u64 }
+        }
+        if orig_rs > 0u64 {
+            let add = excess / orig_rs.to_f64()
+            for r in (li + 1u64)..end_l {
+                if !rows_all[start_ri + r].is_collapsed && row_has_rs[r] { row_h[r] = row_h[r] + add }
+            }
+            continue
+        }
+        let unconst_sum = 0.0
+        let non_empty_sum = 0.0
+        for r in li..end_l {
+            if rows_all[start_ri + r].is_collapsed { continue }
+            if row_h[r] > 0.001 {
+                non_empty_sum = non_empty_sum + row_h[r]
+                if !row_constrained[r] { unconst_sum = unconst_sum + row_h[r] }
+            }
+        }
+        if unconst_sum > 0.001 {
+            for r in li..end_l {
+                if !rows_all[start_ri + r].is_collapsed && !row_constrained[r] && row_h[r] > 0.001 {
+                    row_h[r] = row_h[r] + excess * (row_h[r] / unconst_sum)
+                }
+            }
+        } else if non_empty_sum <= 0.001 {
+            let target_r = end_l - 1u64
+            while target_r > li && rows_all[start_ri + target_r].is_collapsed { target_r -= 1u64 }
+            if !rows_all[start_ri + target_r].is_collapsed { row_h[target_r] = row_h[target_r] + excess }
+        } else {
+            for r in li..end_l {
+                if !rows_all[start_ri + r].is_collapsed && row_h[r] > 0.001 {
+                    row_h[r] = row_h[r] + excess * (row_h[r] / non_empty_sum)
+                }
+            }
+        }
+    }
+
+    let out_rows: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(grp_n)
+    let li: u64 = 0u64
+    for cells_in in move row_cells_list {
+        let ri = start_ri + li
+        let tr = rows_all[ri]
+        let rh = row_h[li]
+        let row_sid = if tr.node_id != DOM_NONE { state.styled.node_style_id(tr.node_id) } else { 0u32 }
+        if tr.is_collapsed {
+            out_rows.push(make_layout_box(BoxKind.TableRow, Rect { x: row_x, y: 0.0, w: table_w, h: 0.0 }, row_sid, 0u32, 0u32, 0u16, []))
+            li += 1u64
+            continue
+        }
+        for ci in 0..cells_in.len() {
+            if (cells_in[ci].flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 { continue }
+            let cell = tr.cells[ci]
+            let end_l = std.num.min(grp_n, li + cell.rowspan.to_u64())
+            let target_h = 0.0
+            let vis_c: u64 = 0u64
+            for r in li..end_l {
+                if !rows_all[start_ri + r].is_collapsed {
+                    target_h = target_h + row_h[r]
+                    vis_c += 1u64
+                }
+            }
+            if vis_c > 1u64 { target_h = target_h + spacing_v * (vis_c - 1u64).to_f64() }
+            place_aligned_table_cell(mut state, mut fonts, mut cells_in[ci], cell, num_cols, col_x, is_rtl, target_h, 0.0)
+        }
+        let row_box = make_layout_box(BoxKind.TableRow, Rect { x: row_x, y: 0.0, w: table_w, h: rh }, row_sid, 0u32, 0u32, 0u16, move cells_in)
+        // Ensure rowspan group rows bypass plain-row background batching so spanning cell bgs paint in CSS order.
+        let reidx = box_extra_ensure(mut row_box, mut state.extras)
+        if grid_opt is .Some(grid) {
+            state.extras[reidx].collapsed_row_edges = .Some(make_row_collapsed_edges(grid, ri, col_x, col_w, is_rtl))
+        }
+        if tr.node_id != DOM_NONE {
+            attach_node_metadata(mut state, mut row_box, tr.node_id, href)
+            attach_bg_image(mut state, mut fonts, mut row_box)
+        }
+        attach_lazy_row_col_bgs(mut state, mut row_box, lazy.sections[sec_idx].col_bg_layers.view_of())
+        out_rows.push(move row_box)
+        li += 1u64
+    }
+    lazy.sections[sec_idx].batch_collapsed_grid = move grid_opt
+    if end_ri <= lazy.sections[sec_idx].reported_rows {
+        state.warnings.truncate(warning_mark)
+    } else {
+        lazy.sections[sec_idx].reported_rows = end_ri
+    }
+    out_rows
 }
 
 // Lay out a page-worth of lazy table rows in ONE LayoutState unpack/repack (40x fewer swaps!).
@@ -22277,30 +22768,74 @@ pub fn layout_lazy_table_rows_for_page(
         if ri > start_ri && need_bb {
             break
         }
+        let grp_end = lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri)
         let r_mark = state.runs.mark()
         let e_mark = state.extras.len()
-        let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
-        let rh = row_box.rect.h
-        let fits = (acc_h + rh + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
-        if ri > start_ri && !fits {
-            state.runs.rewind(r_mark)
-            state.extras.truncate(e_mark)
-            break
-        }
-        if ri >= 2u64 {
-            lazy.sections[sec_idx].rows[ri - 2u64].cells = []
-        }
-        let brk_after = state.styled.pool.styles[row_box.style_id.to_u64()].break_after
-        let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
-        out.push(move row_box)
-        acc_h = acc_h + rh + spacing_v
-        ri += 1u64
-        if need_ba || (ri == start_ri + 1u64 && can_break_first && (need_bb || !fits)) {
-            break
+        let f_mark = state.fixed_boxes.len()
+        let pf_mark = state.pending_fixed.len()
+        let pa_mark = state.pending_abs.len()
+        if grp_end > ri + 1u64 {
+            let grp_rows = layout_lazy_rowspan_group_in_state(mut state, mut lazy, sec_idx, ri, grp_end, mut fonts)
+            let grp_h = 0.0
+            let last_ba = BreakValue.Auto
+            for gi in 0..grp_rows.len() {
+                let rh_g = grp_rows[gi].rect.h
+                let is_col_g = lazy.sections[sec_idx].rows[ri + gi].is_collapsed
+                if !is_col_g {
+                    grp_h = grp_h + rh_g + (if gi + 1u64 < grp_rows.len() { spacing_v } else { 0.0 })
+                }
+                if gi + 1u64 == grp_rows.len() {
+                    last_ba = state.styled.pool.styles[grp_rows[gi].style_id.to_u64()].break_after
+                }
+            }
+            let fits = (acc_h + grp_h + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
+            if ri > start_ri && !fits {
+                state.runs.rewind(r_mark)
+                state.extras.truncate(e_mark)
+                state.fixed_boxes.truncate(f_mark)
+                state.pending_fixed.truncate(pf_mark)
+                state.pending_abs.truncate(pa_mark)
+                break
+            }
+            for gr in move grp_rows {
+                out.push(move gr)
+            }
+            acc_h = acc_h + grp_h + spacing_v
+            let need_ba = last_ba == BreakValue.Always || last_ba == BreakValue.Left || last_ba == BreakValue.Right || last_ba == BreakValue.Recto || last_ba == BreakValue.Verso
+            ri = grp_end
+            if need_ba || (ri == grp_end && start_ri == ri - (grp_end - start_ri) && can_break_first && (need_bb || !fits)) {
+                break
+            }
+        } else {
+            let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
+            let is_col_r = lazy.sections[sec_idx].rows[ri].is_collapsed
+            let rh = if is_col_r { 0.0 } else { row_box.rect.h }
+            let fits = (acc_h + rh + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
+            if ri > start_ri && !fits {
+                state.runs.rewind(r_mark)
+                state.extras.truncate(e_mark)
+                state.fixed_boxes.truncate(f_mark)
+                state.pending_fixed.truncate(pf_mark)
+                state.pending_abs.truncate(pa_mark)
+                break
+            }
+            if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
+                lazy.sections[sec_idx].rows[ri - 2u64].cells = []
+            }
+            let brk_after = state.styled.pool.styles[row_box.style_id.to_u64()].break_after
+            let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
+            out.push(move row_box)
+            if !is_col_r {
+                acc_h = acc_h + rh + spacing_v
+            }
+            ri += 1u64
+            if need_ba || (ri == start_ri + 1u64 && can_break_first && (need_bb || !fits)) {
+                break
+            }
         }
     }
     layout_state_back_to_lazy_ctx(
-        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
     out
 }
@@ -22320,11 +22855,11 @@ pub fn layout_lazy_table_row(
         mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 1u32,
     )
     let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
-    if ri >= 2u64 {
+    if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
         lazy.sections[sec_idx].rows[ri - 2u64].cells = []
     }
     layout_state_back_to_lazy_ctx(
-        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
     row_box
 }
@@ -22414,13 +22949,13 @@ pub fn lazy_table_take_dom_and_styles(
     (move dom, move ns, move bs, move af)
 }
 
-// Collect <tr> children of `tbody_id` into TableRowInfo without needing full LayoutState!
+// Collect <tr> children of `tbody_id` into TableRowInfo (with rowspan, visibility:collapse, and anonymous cells)!
 priv fn collect_streaming_tbody_rows(
     dom: DomTree,
     node_style: [u32],
     style_pool: StylePool,
     tbody_id: u32,
-) -> Vec<TableRowInfo> {
+) -> (Vec<TableRowInfo>, Vec<u32>) {
     let tr_ids: Vec<u32> = []
     let rk = dom.first_child(tbody_id)
     while rk != DOM_NONE {
@@ -22428,18 +22963,25 @@ priv fn collect_streaming_tbody_rows(
         if r_u < dom.nodes.len() && dom.nodes[r_u].kind == NodeKind.Element {
             let sid = if r_u < node_style.len() { node_style[r_u].to_u64() } else { 0u64 }
             let disp = if sid < style_pool.styles.len() { style_pool.styles[sid].display } else { Display.Block }
-            if dom.node_tag_is(rk, "tr") || disp == Display.TableRow {
+            if disp != Display.None && (dom.node_tag_is(rk, "tr") || disp == Display.TableRow) {
                 tr_ids.push(rk)
             }
         }
         rk = dom.next_sibling(rk)
     }
-    let rows: Vec<TableRowInfo> = Vec.with_capacity<TableRowInfo>(tr_ids.len())
-    for ri in 0..tr_ids.len() {
+    let n_tr = tr_ids.len()
+    let rows: Vec<TableRowInfo> = Vec.with_capacity<TableRowInfo>(n_tr)
+    let occ_rem: Vec<u16> = []
+    let anon_pool: Vec<u32> = []
+    for ri in 0..n_tr {
         let tr_id = tr_ids[ri]
+        let tr_u = tr_id.to_u64()
+        let tr_sid = if tr_u < node_style.len() { node_style[tr_u].to_u64() } else { 0u64 }
+        let is_collapsed = tr_sid < style_pool.styles.len() && style_pool.styles[tr_sid].visibility == Visibility.Collapse
         let cells: Vec<TableCellInfo> = []
         let col: u64 = 0
         let ck = dom.first_child(tr_id)
+        let pending_anon_start: u64 = anon_pool.len()
         while ck != DOM_NONE {
             let c_u = ck.to_u64()
             if c_u < dom.nodes.len() && dom.nodes[c_u].kind == NodeKind.Element {
@@ -22447,24 +22989,81 @@ priv fn collect_streaming_tbody_rows(
                 let c_disp = if csid < style_pool.styles.len() { style_pool.styles[csid].display } else { Display.Block }
                 let c_va = if csid < style_pool.styles.len() { style_pool.styles[csid].vertical_align } else { VerticalAlign.Middle }
                 if c_disp != Display.None && (dom.node_tag_is(ck, "td") || dom.node_tag_is(ck, "th") || c_disp == Display.TableCell) {
+                    if anon_pool.len() > pending_anon_start {
+                        while col < occ_rem.len() && occ_rem[col] > 0u16 { col += 1u64 }
+                        cells.push(TableCellInfo {
+                            node_id: pending_anon_start.to_u32()
+                            col: col.to_u32()
+                            colspan: 1u16
+                            rowspan: 1u16
+                            row_in_group: ri.to_u32()
+                            vertical_align: VerticalAlign.Middle
+                            is_anon: true
+                            anon_len: (anon_pool.len() - pending_anon_start).to_u32()
+                        })
+                        col += 1u64
+                        pending_anon_start = anon_pool.len()
+                    }
+                    while col < occ_rem.len() && occ_rem[col] > 0u16 {
+                        col += 1u64
+                    }
                     let cspan = parse_attr_col_span(dom, ck, "colspan")
+                    let rspan: u64 = 1u64
+                    if dom.node_get_attr(ck, "rowspan") is .Some(raw_rs) {
+                        if parse_u64_ascii(raw_rs.trim()) is .Some(v) {
+                            rspan = if v == 0u64 { n_tr - ri } else { std.num.min(v, 65534u64) }
+                        }
+                    }
+                    if rspan > 1u64 {
+                        let end_c = col + cspan
+                        if occ_rem.len() < end_c {
+                            occ_rem.reserve(end_c - occ_rem.len())
+                            while occ_rem.len() < end_c { occ_rem.push(0u16) }
+                        }
+                        let rs_u16 = std.num.min(rspan, 65534u64).to_u16()
+                        for oc in col..end_c {
+                            if rs_u16 > occ_rem[oc] { occ_rem[oc] = rs_u16 }
+                        }
+                    }
                     cells.push(TableCellInfo {
                         node_id: ck
                         col: col.to_u32()
                         colspan: cspan.to_u16()
-                        rowspan: 1u16
+                        rowspan: std.num.min(rspan, 65534u64).to_u16()
                         row_in_group: ri.to_u32()
                         vertical_align: c_va
                         is_anon: false
                     })
                     col = col + cspan
+                } else if c_disp != Display.None {
+                    anon_pool.push(ck)
+                }
+            } else if c_u < dom.nodes.len() && dom.nodes[c_u].kind == NodeKind.Text {
+                if !is_ascii_whitespace_only(dom.node_text(ck)) {
+                    anon_pool.push(ck)
                 }
             }
             ck = dom.next_sibling(ck)
         }
-        rows.push(TableRowInfo { node_id: tr_id, cells: move cells })
+        if anon_pool.len() > pending_anon_start {
+            while col < occ_rem.len() && occ_rem[col] > 0u16 { col += 1u64 }
+            cells.push(TableCellInfo {
+                node_id: pending_anon_start.to_u32()
+                col: col.to_u32()
+                colspan: 1u16
+                rowspan: 1u16
+                row_in_group: ri.to_u32()
+                vertical_align: VerticalAlign.Middle
+                is_anon: true
+                anon_len: (anon_pool.len() - pending_anon_start).to_u32()
+            })
+        }
+        for oc in 0..occ_rem.len() {
+            if occ_rem[oc] > 0u16 { occ_rem[oc] -= 1u16 }
+        }
+        rows.push(TableRowInfo { node_id: tr_id, cells: move cells, is_collapsed })
     }
-    rows
+    (move rows, move anon_pool)
 }
 
 // Reload DomTree + newly styled 128-row batch into LazyTableContext and return last row's bottom borders!
@@ -22481,7 +23080,7 @@ pub fn lazy_table_load_streaming_batch(
     move next_sec_top_override: Vec<BorderSide>,
     is_final_batch: bool,
 ) -> Vec<BorderSide> {
-    let rows = collect_streaming_tbody_rows(dom, node_style.view_of(), style_pool, tbody_id)
+    let (rows, anon_pool) = collect_streaming_tbody_rows(dom, node_style.view_of(), style_pool, tbody_id)
     let n_rows = rows.len()
     let num_cols = if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].col_w.len() } else { 0u64 }
     let is_collapse = sec_idx < lazy.sections.len() && lazy.sections[sec_idx].is_collapse
@@ -22507,6 +23106,8 @@ pub fn lazy_table_load_streaming_batch(
             lazy.sections[sec_idx].next_sec_top = []
         }
         lazy.sections[sec_idx].rows = move rows
+        lazy.sections[sec_idx].anon_pool = move anon_pool
+        lazy.sections[sec_idx].batch_collapsed_grid = .None
         lazy.sections[sec_idx].reported_rows = 0u64
     }
     lazy.dom = move dom
@@ -22516,12 +23117,62 @@ pub fn lazy_table_load_streaming_batch(
     next_prev_bot
 }
 
-// At EOF of a streaming table, check for any trailing <tfoot> inside <table> (after <tbody>)
-// and any trailing <body> sibling elements (after <table>) whose node_id >= min_node_id!
-pub fn lazy_table_layout_eof_tail(
+priv fn collect_dom_anchor_texts_from(dom: DomTree, start_nid: u64, mut out: Map<str, str>) -> () {
+    for ni in start_nid..dom.nodes.len() {
+        if dom.nodes[ni].kind != NodeKind.Element { continue }
+        let nid = ni.to_u32()
+        if dom.node_get_attr(nid, "id") is .Some(id_v) {
+            let trimmed = id_v.trim()
+            if !trimmed.is_empty() {
+                let acc = ""
+                collect_dom_plain_text(dom, nid, mut acc, 0u32)
+                out.insert(trimmed.clone(), acc.trim())
+            }
+        }
+    }
+}
+
+pub fn lazy_table_collect_anchor_texts(mut lazy: LazyTableContext, min_node_id: u32) -> () {
+    if !lazy.collect_anchor_texts { return }
+    collect_dom_anchor_texts_from(lazy.dom, min_node_id.to_u64(), mut lazy.anchor_texts)
+}
+
+pub fn lazy_layout_deferred_toc_box(
     mut lazy: LazyTableContext,
-    sec_idx: u64,
-    tbody_id: u32,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    move target_pages: Map<str, u32>,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> Option<LayoutBox> {
+    if node_id == DOM_NONE || node_id.to_u64() >= lazy.dom.nodes.len() {
+        return .None
+    }
+    let state = lazy_ctx_into_layout_state(
+        mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 0u32,
+    )
+    state.target_pages = move target_pages
+    state.target_texts = lazy.anchor_texts.clone()
+    let out: Vec<LayoutBox> = []
+    layout_element_into(mut state, mut fonts, node_id, avail_w, avail_h, "", .None, mut out)
+    layout_state_back_to_lazy_ctx(
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
+    )
+    for b in move out {
+        return .Some(move b)
+    }
+    .None
+}
+
+// Lay out a batch of top-level streaming block children of `body_id` (node_id >= min_node_id).
+pub fn lazy_layout_block_batch(
+    mut lazy: LazyTableContext,
+    body_id: u32,
     min_node_id: u32,
     content_w: f64,
     content_h: f64,
@@ -22531,12 +23182,88 @@ pub fn lazy_table_layout_eof_tail(
     mut extras: Vec<LayoutExtra>,
     mut images: Vec<DecodedImage>,
     mut fonts: FontRegistry,
-) -> (Vec<LayoutBox>, Vec<LayoutBox>, Vec<BorderSide>) {
+) -> Vec<LayoutBox> {
+    let out: Vec<LayoutBox> = []
+    let state = lazy_ctx_into_layout_state(
+        mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 0u32,
+    )
+    let bsib = state.dom.first_child(body_id)
+    while bsib != DOM_NONE {
+        if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
+            let bsid = state.styled.node_style_id(bsib)
+            let bst = state.styled.pool.styles[bsid.to_u64()]
+            if bst.display != Display.None {
+                if bst.position == Position.Fixed {
+                    let fb = position_absolute_box(
+                        mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+                    )
+                    state.fixed_boxes.push(move fb)
+                } else if bst.position == Position.Absolute {
+                    let ab = position_absolute_box(
+                        mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+                    )
+                    ab.flags |= BOX_FLAG_ICB_ABS
+                    out.push(move ab)
+                } else if !bst.running_name.is_empty() {
+                    let rid = layout_running_entry(mut state, mut fonts, bsib, bsid, "")
+                    let marker = empty_box_sid(BoxKind.Block, bsid)
+                    let meidx = box_extra_ensure(mut marker, mut state.extras)
+                    state.extras[meidx].running_id = rid
+                    out.push(move marker)
+                } else {
+                    let first_new = out.len()
+                    layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut out)
+                    for ti in first_new..out.len() {
+                        let dx = box_margin(out[ti], state.edges).left - out[ti].rect.x
+                        if std.f64.abs(dx) > 0.0001 {
+                            shift_box_tree(mut state, mut out[ti], dx, 0.0)
+                        }
+                    }
+                }
+            }
+        }
+        bsib = state.dom.next_sibling(bsib)
+    }
+    layout_state_back_to_lazy_ctx(
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
+    )
+    out
+}
+
+pub fn lazy_table_reload_block_batch(
+    mut lazy: LazyTableContext,
+    move dom: DomTree,
+    move node_style: Vec<u32>,
+    move before_styles: Map<u32, u32>,
+    move after_styles: Map<u32, u32>,
+) -> () {
+    lazy.dom = move dom
+    lazy.node_style = move node_style
+    lazy.before_styles = move before_styles
+    lazy.after_styles = move after_styles
+}
+
+// At EOF of a streaming table (possibly inside nested block wrappers), lay out trailing <tfoot>
+// and trailing siblings at every ancestor wrapper level from `table_id` up to `body`!
+pub fn lazy_table_layout_eof_tail_wrapped(
+    mut lazy: LazyTableContext,
+    sec_idx: u64,
+    tbody_id: u32,
+    min_node_id: u32,
+    wrapper_ws: [f64],
+    content_h: f64,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> (Vec<LayoutBox>, Vec<Vec<LayoutBox>>, Vec<BorderSide>) {
     let extra_footers: Vec<LayoutBox> = []
-    let trailing_body: Vec<LayoutBox> = []
+    let trailing_levels: Vec<Vec<LayoutBox>> = []
     let tfoot_top: Vec<BorderSide> = []
     if sec_idx >= lazy.sections.len() {
-        return (move extra_footers, move trailing_body, move tfoot_top)
+        return (move extra_footers, move trailing_levels, move tfoot_top)
     }
 
     let state = lazy_ctx_into_layout_state(
@@ -22610,37 +23337,103 @@ pub fn lazy_table_layout_eof_tail(
             }
             sib = state.dom.next_sibling(sib)
         }
-        // Lay out any trailing <body> siblings after <table> (content_w is the body's content
-        // width; the paginator places them at its content edge). Each box goes after its own
-        // left margin there, as the body's block layout puts it (auto margins too: a
-        // `margin-left: auto` totals block stays at the right).
-        let bsib = state.dom.next_sibling(table_id)
-        while bsib != DOM_NONE {
-            if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
-                let bsid = state.styled.node_style_id(bsib)
-                if state.styled.pool.styles[bsid.to_u64()].display != Display.None {
-                    let first_new = trailing_body.len()
-                    layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut trailing_body)
-                    for ti in first_new..trailing_body.len() {
-                        let dx = box_margin(trailing_body[ti], state.edges).left - trailing_body[ti].rect.x
-                        if std.f64.abs(dx) > 0.0001 {
-                            shift_box_tree(mut state, mut trailing_body[ti], dx, 0.0)
+        // Walk up from `table_id` through every ancestor wrapper up to `body`, laying out
+        // trailing siblings at each level with that level's exact content width!
+        let cur_anchor = table_id
+        let lvl: u64 = 0u64
+        while cur_anchor != DOM_NONE && lvl < 64u64 {
+            let par_opt = state.dom.node_parent(cur_anchor)
+            let lvl_w = if lvl < wrapper_ws.len() {
+                wrapper_ws[lvl]
+            } else if !wrapper_ws.is_empty() {
+                wrapper_ws[wrapper_ws.len() - 1u64]
+            } else {
+                state.initial_cb.w
+            }
+            let level_boxes: Vec<LayoutBox> = []
+            let bsib = state.dom.next_sibling(cur_anchor)
+            while bsib != DOM_NONE {
+                if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
+                    let bsid = state.styled.node_style_id(bsib)
+                    let bst = state.styled.pool.styles[bsid.to_u64()]
+                    if bst.display != Display.None {
+                        if bst.position == Position.Fixed {
+                            let fb = position_absolute_box(
+                                mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+                            )
+                            state.fixed_boxes.push(move fb)
+                        } else if bst.position == Position.Absolute {
+                            let ab = position_absolute_box(
+                                mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+                            )
+                            ab.flags |= BOX_FLAG_ICB_ABS
+                            level_boxes.push(move ab)
+                        } else if !bst.running_name.is_empty() {
+                            let rid = layout_running_entry(mut state, mut fonts, bsib, bsid, "")
+                            let marker = empty_box_sid(BoxKind.Block, bsid)
+                            let meidx = box_extra_ensure(mut marker, mut state.extras)
+                            state.extras[meidx].running_id = rid
+                            level_boxes.push(move marker)
+                        } else {
+                            let first_new = level_boxes.len()
+                            layout_element_into(mut state, mut fonts, bsib, lvl_w, content_h, "", .None, mut level_boxes)
+                            for ti in first_new..level_boxes.len() {
+                                let dx = box_margin(level_boxes[ti], state.edges).left - level_boxes[ti].rect.x
+                                if std.f64.abs(dx) > 0.0001 {
+                                    shift_box_tree(mut state, mut level_boxes[ti], dx, 0.0)
+                                }
+                            }
                         }
                     }
                 }
+                bsib = state.dom.next_sibling(bsib)
             }
-            bsib = state.dom.next_sibling(bsib)
+            trailing_levels.push(move level_boxes)
+            let .Some(par_id) = par_opt else { break }
+            if state.dom.node_tag_is(par_id, "body") || state.dom.node_tag_is(par_id, "html") || par_id == 0u32 {
+                break
+            }
+            cur_anchor = par_id
+            lvl += 1u64
         }
     }
 
     layout_state_back_to_lazy_ctx(
-        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images,
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
     if !tfoot_top.is_empty() {
         lazy.sections[sec_idx].has_next_sec = true
         lazy.sections[sec_idx].next_sec_top = move tfoot_top
+        lazy.sections[sec_idx].batch_collapsed_grid = .None
     }
-    (move extra_footers, move trailing_body, [])
+    (move extra_footers, move trailing_levels, [])
+}
+
+// Legacy wrapper for direct <body><table> callers
+pub fn lazy_table_layout_eof_tail(
+    mut lazy: LazyTableContext,
+    sec_idx: u64,
+    tbody_id: u32,
+    min_node_id: u32,
+    content_w: f64,
+    content_h: f64,
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> (Vec<LayoutBox>, Vec<LayoutBox>, Vec<BorderSide>) {
+    let ws: Vec<f64> = [content_w]
+    let (ef, lvls, tb) = lazy_table_layout_eof_tail_wrapped(
+        mut lazy, sec_idx, tbody_id, min_node_id, ws.view_of(), content_h,
+        mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
+    )
+    let flat: Vec<LayoutBox> = []
+    for lv in move lvls {
+        for b in move lv { flat.push(move b) }
+    }
+    (move ef, move flat, move tb)
 }
 
 priv fn empty_dom_tree() -> DomTree {
@@ -22779,68 +23572,66 @@ priv fn layout_table_section(
         return make_layout_box(sec.kind, Rect { x: row_x, y: 0.0, w: table_w, h: 0.0 }, sec.style_id, 0u32, 0u32, 0u16, move empty_rows)
     }
 
-    // Defer large TableBodyGroup (>= 128 rows, no rowspan, no break-avoid chains) to O(1) on-demand row streaming!
-    if allow_lazy && sec.kind == BoxKind.TableBodyGroup && n_rows >= 128u64 && !any_rowspan {
-        let has_avoid = for ri in 0..n_rows {
-            if sec.rows[ri].node_id == DOM_NONE { continue }
-            let rsid = state.styled.node_style_id(sec.rows[ri].node_id).to_u64()
-            if state.styled.pool.styles[rsid].break_after == BreakValue.Avoid
-                || state.styled.pool.styles[rsid].break_before == BreakValue.Avoid
-            {
-                break true
-            }
-        } else {
-            false
-        }
-        if !has_avoid {
-            let tbody_bg = state.styled.pool.styles[sec.style_id.to_u64()].background_color
-            let col_x_v: Vec<f64> = Vec.with_capacity<f64>(col_x.len())
-            for i in 0..col_x.len() { col_x_v.push(col_x[i]) }
-            let col_w_v: Vec<f64> = Vec.with_capacity<f64>(col_w.len())
-            for i in 0..col_w.len() { col_w_v.push(col_w[i]) }
-            let col_bgs_v: Vec<Color> = Vec.with_capacity<Color>(col_bgs.len())
-            for i in 0..col_bgs.len() { col_bgs_v.push(col_bgs[i]) }
-            let prev_bot_v: Vec<BorderSide> = Vec.with_capacity<BorderSide>(prev_sec_bot.len())
-            for i in 0..prev_sec_bot.len() { prev_bot_v.push(prev_sec_bot[i]) }
-            let next_top_v: Vec<BorderSide> = Vec.with_capacity<BorderSide>(next_sec_top.len())
-            for i in 0..next_sec_top.len() { next_top_v.push(next_sec_top[i]) }
-            let lazy_idx = state.lazy_sections.len().to_u32()
-            state.lazy_sections.push(LazyTableSection {
-                rows: move sec.rows
-                col_x: move col_x_v
-                col_w: move col_w_v
-                col_bgs: move col_bgs_v
-                spacing_h
-                spacing_v
-                is_collapse
-                is_rtl
-                has_prev_sec
-                has_next_sec
-                prev_sec_bot: move prev_bot_v
-                next_sec_top: move next_top_v
-                tbl_bt
-                tbl_bb
-                tbl_bl
-                tbl_br
-                table_w
-                avail_h
-                inherited_href: inherited_href.clone()
-                row_x
-                tbody_bg
-            })
-            let est_h = n_rows.to_f64() * 20.0
-            let placeholder = make_layout_box(
-                BoxKind.TableBodyGroup,
-                Rect { x: row_x, y: 0.0, w: table_w, h: est_h },
-                sec.style_id,
-                0u32,
-                lazy_idx,
-                0u16,
-                [],
-            )
-            placeholder.flags = BOX_FLAG_LAZY_TABLE
-            return placeholder
-        }
+    // Stream ALL large TableBodyGroups (>= 128 rows) on-demand — including rowspan, break-avoid, rich collapsed borders, and collapsed cols/rows!
+    if allow_lazy && sec.kind == BoxKind.TableBodyGroup && n_rows >= 128u64 {
+        let tbody_bg = state.styled.pool.styles[sec.style_id.to_u64()].background_color
+        let col_x_v: Vec<f64> = Vec.with_capacity<f64>(col_x.len())
+        for i in 0..col_x.len() { col_x_v.push(col_x[i]) }
+        let col_w_v: Vec<f64> = Vec.with_capacity<f64>(col_w.len())
+        for i in 0..col_w.len() { col_w_v.push(col_w[i]) }
+        let pre_cw_v: Vec<f64> = Vec.with_capacity<f64>(pre_collapse_col_w.len())
+        for i in 0..pre_collapse_col_w.len() { pre_cw_v.push(pre_collapse_col_w[i]) }
+        let col_col_v: Vec<bool> = Vec.with_capacity<bool>(col_collapsed.len())
+        for i in 0..col_collapsed.len() { col_col_v.push(col_collapsed[i]) }
+        let col_bgs_v: Vec<Color> = Vec.with_capacity<Color>(col_bgs.len())
+        for i in 0..col_bgs.len() { col_bgs_v.push(col_bgs[i]) }
+        let anon_v: Vec<u32> = Vec.with_capacity<u32>(anon_pool.len())
+        for i in 0..anon_pool.len() { anon_v.push(anon_pool[i]) }
+        let prev_bot_v: Vec<BorderSide> = Vec.with_capacity<BorderSide>(prev_sec_bot.len())
+        for i in 0..prev_sec_bot.len() { prev_bot_v.push(prev_sec_bot[i]) }
+        let next_top_v: Vec<BorderSide> = Vec.with_capacity<BorderSide>(next_sec_top.len())
+        for i in 0..next_sec_top.len() { next_top_v.push(next_sec_top[i]) }
+        let lazy_idx = state.lazy_sections.len().to_u32()
+        state.lazy_sections.push(LazyTableSection {
+            rows: move sec.rows
+            col_x: move col_x_v
+            col_w: move col_w_v
+            pre_collapse_col_w: move pre_cw_v
+            col_collapsed: move col_col_v
+            col_bgs: move col_bgs_v
+            anon_pool: move anon_v
+            table_sid
+            sec_sid: sec.style_id
+            spacing_h
+            spacing_v
+            is_collapse
+            is_rtl
+            has_prev_sec
+            has_next_sec
+            prev_sec_bot: move prev_bot_v
+            next_sec_top: move next_top_v
+            tbl_bt
+            tbl_bb
+            tbl_bl
+            tbl_br
+            table_w
+            avail_h
+            inherited_href: inherited_href.clone()
+            row_x
+            tbody_bg
+        })
+        let est_h = n_rows.to_f64() * 20.0
+        let placeholder = make_layout_box(
+            BoxKind.TableBodyGroup,
+            Rect { x: row_x, y: 0.0, w: table_w, h: est_h },
+            sec.style_id,
+            0u32,
+            lazy_idx,
+            0u16,
+            [],
+        )
+        placeholder.flags = BOX_FLAG_LAZY_TABLE
+        return placeholder
     }
 
     let cell_style_cache: Vec<CellStyleCacheEntry> = []
@@ -23506,6 +24297,8 @@ priv fn layout_document_impl(
     enable_relayout: bool = false,
     footnote_w_inset: f64 = 0.0,
     move target_pages: Map<str, u32> = Map.new(),
+    always_return_lazy_ctx: bool = false,
+    record_toc_nodes: bool = false,
     measure: str = "",
 ) -> LayoutOutput {
     let base_scale = normalize_print_scale(user_scale)
@@ -23549,6 +24342,7 @@ priv fn layout_document_impl(
     state.named_page_dims = move named_page_dims
     state.lazy_tables_enabled = enable_lazy_tables
     state.record_relayout_nodes = enable_relayout && !enable_lazy_tables
+    state.record_toc_nodes = record_toc_nodes
     state.footnote_w_inset = footnote_w_inset
     state.target_pages = move target_pages
     state.measure = measure.clone()
@@ -23578,6 +24372,7 @@ priv fn layout_document_impl(
             next.initial_cb = fixed_page_area(w / eff_scale, h / eff_scale)
             next.print_reflow = true
             next.record_relayout_nodes = state.record_relayout_nodes
+            next.record_toc_nodes = state.record_toc_nodes
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
             next.lazy_tables_enabled = enable_lazy_tables
@@ -23687,7 +24482,7 @@ priv fn layout_document_impl(
     }
     let lazy_ctx: Option<LazyTableContext> = .None
     let relayout_ctx: Option<RelayoutContext> = .None
-    if !state.lazy_sections.is_empty() {
+    if !state.lazy_sections.is_empty() || always_return_lazy_ctx {
         lazy_ctx = .Some(LazyTableContext {
             dom: move state.dom
             warnings: []
@@ -23706,6 +24501,11 @@ priv fn layout_document_impl(
             edge_mru_a_id: state.edge_mru_a_id
             edge_mru_b: state.edge_mru_b
             edge_mru_b_id: state.edge_mru_b_id
+            fn_id_base: state.footnotes.len().to_u32()
+            run_id_base: state.running_elements.len().to_u32()
+            footnote_counter: state.footnote_counter
+            footnote_w_inset
+            collect_anchor_texts: record_toc_nodes
         })
     } else if state.record_relayout_nodes {
         relayout_ctx = .Some(RelayoutContext {
@@ -23988,6 +24788,8 @@ pub fn layout_document_with_pages_and_cache(
         varying,
         fn_w_inset,
         move target_pages,
+        false,
+        false,
         options.measure,
     )
 }
@@ -24020,6 +24822,28 @@ pub fn layout_document_with_pages(
     )
 }
 
+priv fn compute_footnote_w_inset(sheet: Stylesheet, options: RenderOptions) -> f64 {
+    let fn_w_inset = 0.0
+    let (p0_w, _) = page_area_dimensions(sheet, options, 0u32, "", false)
+    let has_footnote_area = false
+    for r in sheet.page_rules {
+        if r.footnote_area.is_some() { has_footnote_area = true }
+    }
+    if has_footnote_area {
+        let p0_spec = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
+        if p0_spec.footnote_area is .Some(fa) {
+            let bl = if fa.border_left.style == BorderStyle.None || fa.border_left.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, fa.border_left.width) }
+            let br = if fa.border_right.style == BorderStyle.None || fa.border_right.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, fa.border_right.width) }
+            fn_w_inset = std.f64.max(0.0, fa.margin_left.resolve(p0_w))
+                + std.f64.max(0.0, fa.margin_right.resolve(p0_w))
+                + std.f64.max(0.0, fa.padding_left.resolve(p0_w))
+                + std.f64.max(0.0, fa.padding_right.resolve(p0_w))
+                + bl + br
+        }
+    }
+    fn_w_inset
+}
+
 pub fn layout_document_with_pages_streaming_and_cache(
     move dom: DomTree,
     move styled: StyledTree,
@@ -24032,8 +24856,10 @@ pub fn layout_document_with_pages_streaming_and_cache(
     sheet: Stylesheet,
     options: RenderOptions,
     move target_pages: Map<str, u32> = Map.new(),
+    record_toc_nodes: bool = false,
 ) -> LayoutOutput {
     let named_dims = build_named_page_dims(sheet, options)
+    let fn_w_inset = compute_footnote_w_inset(sheet, options)
     layout_document_impl(
         move dom,
         move styled,
@@ -24048,8 +24874,47 @@ pub fn layout_document_with_pages_streaming_and_cache(
         true,
         options.scale,
         false,
-        0.0,
+        fn_w_inset,
         move target_pages,
+        false,
+        record_toc_nodes,
+    )
+}
+
+pub fn layout_document_blocks_streaming_and_cache(
+    move dom: DomTree,
+    move styled: StyledTree,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    content_w: f64,
+    content_h: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    sheet: Stylesheet,
+    options: RenderOptions,
+    move target_pages: Map<str, u32> = Map.new(),
+    record_toc_nodes: bool = false,
+) -> LayoutOutput {
+    let named_dims = build_named_page_dims(sheet, options)
+    let fn_w_inset = compute_footnote_w_inset(sheet, options)
+    layout_document_impl(
+        move dom,
+        move styled,
+        mut fonts,
+        mut ext_images,
+        content_w,
+        content_h,
+        viewport_w,
+        viewport_h,
+        .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
+        move named_dims,
+        false,
+        options.scale,
+        false,
+        fn_w_inset,
+        move target_pages,
+        true,
+        record_toc_nodes,
     )
 }
 
