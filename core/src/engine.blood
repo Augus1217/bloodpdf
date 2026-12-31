@@ -16,8 +16,8 @@ priv fn parse_and_resolve_sheets(
     styles: [str],
     options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let init_vw = if options.landscape { options.page_height } else { options.page_width }
+    let init_vh = if options.landscape { options.page_width } else { options.page_height }
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -38,8 +38,10 @@ priv fn parse_and_resolve_sheets(
 
     let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
-    let viewport_w = page0.width / scale
-    let viewport_h = page0.height / scale
+    // Like in Chrome, the viewport is in whole CSS pixels, rounded down. The size of the PDF page can be larger.
+    let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
+    let viewport = fixed_page_area(raw0.width / scale, raw0.height / scale)
+    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
     if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
@@ -116,6 +118,7 @@ priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImag
                     }
                 }
                 if move payload is .Some(data) {
+                    warn_unsupported_image(data, "margin image", mut warnings)
                     if move data is DataUriPayload.Image { image } {
                         layers[i].image_id = .Some(next)
                         ids.insert(move url, next)
@@ -269,7 +272,11 @@ priv fn render_dom_impl(
     fonts.set_forbid_std14(std_cfg.standard.requires_embedded_fonts())
     fonts.set_require_unicode(std_cfg.standard.requires_unicode())
 
-    let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    let sess = CssStyleSession.new(sheet, viewport_w, viewport_h)
+    sess.ch_faces = fonts.ch_faces()
+    sess.style_initial(dom)
+    let styled = sess.into_styled_tree()
+    sheet_set_page_root(mut sheet, dom, styled.pool, styled.node_style.view_of())
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
@@ -342,9 +349,7 @@ priv fn render_dom_impl(
         options,
         target_pages.clone(),
     )
-    for w in move layout_out.warnings {
-        warnings.push(move w)
-    }
+    merge_layout_warnings(mut warnings, move layout_out.warnings)
     prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
     let templates = PageTemplates.prepare(
         options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
@@ -388,9 +393,7 @@ priv fn render_dom_impl(
                 options,
                 move paged.anchor_pages,
             )
-            for w in move layout_out.warnings {
-                warnings.push(move w)
-            }
+            merge_layout_warnings(mut warnings, move layout_out.warnings)
             prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
             templates = PageTemplates.prepare(
                 options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
@@ -438,6 +441,7 @@ priv fn render_dom_impl(
             move layout_out.images,
             move paged.outlines,
             compress,
+            ext_images.named.view_of(),
         )?
     } catch {
         PdfError { message } => {
@@ -532,6 +536,9 @@ priv fn sr_process_batch(
         r.parser.disable_streaming()
         return
     }
+    // The rows of the <tbody> after this batch: its last row here is no :last-child.
+    let more_rows = r.parser.rows_after_batch()
+    let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
         // The direct writer cannot allocate shading resources for deferred
@@ -557,9 +564,13 @@ priv fn sr_process_batch(
             }
         }
         // Also check CSS rules for float: footnote / position: running(...) / target-counter(..., page)
+        let declares_fixed = false
         for rule in sheet.rules {
             for decl in rule.declarations {
                 let dn = decl.property
+                if dn == "position" && std.text.eq_ignore_ascii_case(decl.value.trim(), "fixed") {
+                    declares_fixed = true
+                }
                 if (dn == "float" && std.text.eq_ignore_ascii_case(decl.value.trim(), "footnote"))
                     || (dn == "position" && std.text.ascii_lower_str(decl.value.trim()).starts_with("running("))
                     || (dn == "content" && (decl.value.contains("target-counter") || decl.value.contains("target-text"))) {
@@ -578,7 +589,12 @@ priv fn sr_process_batch(
         r.content_h = content_h
 
         let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
+        css.more_rows_parent = more_rows_parent
+        css.more_rows = more_rows
+        css.ch_faces = fonts.ch_faces()
         css.style_initial(dom)
+        sheet_set_page_root(mut sheet, dom, css.pool, css.node_style.view_of())
+        css.more_rows_parent = DOM_NONE
         sheet.rules = []
 
         let styled = StyledTree {
@@ -592,7 +608,12 @@ priv fn sr_process_batch(
                 break true
             }
         } else { false }
-        if has_gcpm_styles {
+        // A fixed box repeats on every page. If it comes after the table, the first pages would be
+        // written before the parser reaches it.
+        let fixed_may_follow = declares_fixed && for st in styled.pool.styles {
+            if st.position == Position.Fixed { break false }
+        } else { true }
+        if has_gcpm_styles || fixed_may_follow {
             r.parser.disable_streaming()
             fonts.reset_render_state()
             return
@@ -613,8 +634,17 @@ priv fn sr_process_batch(
             sheet,
             r.options,
         )
-        for w in move layout_out.warnings {
-            r.warnings.push(move w)
+        merge_layout_warnings(mut r.warnings, move layout_out.warnings)
+        // A document shrunk to fit is laid out on a wider page area. The
+        // content after the streamed table is laid out later, at that width too.
+        let root_eid = layout_out.root.extra_id.to_u64()
+        if root_eid < layout_out.extras.len() {
+            let print_scale = layout_out.extras[root_eid].print_scale
+            if print_scale != normalize_print_scale(r.options.scale) {
+                let (area_w, area_h) = page_area_dimensions(sheet, r.options, 0u32, "", false)
+                r.content_w = blink_ceil_px_pt(area_w / print_scale)
+                r.content_h = blink_ceil_px_pt(area_h / print_scale)
+            }
         }
         prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut r.warnings)
         r.templates = PageTemplates.prepare(
@@ -665,7 +695,10 @@ priv fn sr_process_batch(
     let dom = r.parser.take_dom_for_batch()
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
+            css.more_rows_parent = more_rows_parent
+            css.more_rows = more_rows
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
+            css.more_rows_parent = DOM_NONE
             sess.tag_batch(mut r.tags, mut dom, batch_node_start, css)
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
@@ -710,6 +743,25 @@ pub fn StreamingRenderer.push_html_chunk_with_registries(
         return
     }
     r.parser.feed_bytes(chunk)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
+// Feeds a whole in-memory document without copying it into the parser's buffer (a large data:
+// URI is then never re-copied while the parser waits for the end of its attribute).
+pub fn StreamingRenderer.push_html_owned_with_registries(
+    mut r: StreamingRenderer,
+    move html: str,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> () {
+    if html.is_empty() || r.finish_stage != 0u8 {
+        return
+    }
+    r.parser.feed_owned_str(move html)
+    sr_drain_parser(mut r, mut fonts, mut ext_images)
+}
+
+priv fn sr_drain_parser(mut r: StreamingRenderer, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
     while true {
         match r.parser.step(false) {
             HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
@@ -764,9 +816,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
             let res = render_dom_impl(move dom, move opts, mut fonts, mut ext_images, r.register_option_fonts)
             r.fallback_bytes = move res.pdf_bytes
             r.fallback_page_count = res.page_count
-            for w in move res.warnings {
-                r.warnings.push(move w)
-            }
+            merge_layout_warnings(mut r.warnings, move res.warnings)
             r.finish_stage = 3u8
             return false
         }
@@ -841,7 +891,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
     }
     if std.mem.take(mut r.sess) is .Some(sess) {
         let tags = std.mem.replace(mut r.tags, TagTree { nodes: [], lang: "" })
-        sess.finish_trailer(move tags, move std_cfg, r.meta, font_resources.view_of(), r.images.view_of())
+        sess.finish_trailer(move tags, move std_cfg, r.meta, font_resources.view_of(), mut r.images, ext_images.named.view_of())
         r.sess = .Some(move sess)
     }
     r.images = []
@@ -906,27 +956,40 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
-priv fn ascii_contains_ci(haystack: str, needle_lower: str) -> bool {
-    let hn = haystack.len()
-    let nn = needle_lower.len()
-    if nn == 0 || nn > hn { return false }
-    let first = needle_lower.byte(0)
-    let lim = hn - nn
-    let i: u64 = 0
-    while i <= lim {
-        let c0 = haystack.byte(i)
-        let l0 = if c0 >= 65u8 && c0 <= 90u8 { c0 + 32u8 } else { c0 }
-        if l0 == first {
-            let matched = for j in 1..nn {
-                let cj = haystack.byte(i + j)
-                let lj = if cj >= 65u8 && cj <= 90u8 { cj + 32u8 } else { cj }
-                if lj != needle_lower.byte(j) { break false }
-            } else { true }
-            if matched { return true }
+// Names of features that need the whole document before the first page is written.
+priv const WHOLE_DOCUMENT_NAMES: [str; 4] = ["footnote", "running(", "target-counter", "target-text"]
+
+// Whether the document has one of these names in it, in any case. A window of eight bytes moves
+// through the text, and its last byte tells how far it can jump without passing a name.
+priv fn needs_whole_document(html: str) -> bool {
+    let jump = [8u8; 128]
+    for name in WHOLE_DOCUMENT_NAMES {
+        for i in 0..8u64 {
+            let c = name.byte(i).to_u64()
+            jump[c] = std.num.min(jump[c], (7u64 - i).to_u8())
         }
-        i += 1
+    }
+    let end: u64 = 7
+    while end < html.len() {
+        let c = html.byte(end)
+        let step = if c >= 128u8 { 8u8 } else { jump[ascii_lower_byte(c).to_u64()] }
+        if step == 0u8 {
+            for name in WHOLE_DOCUMENT_NAMES {
+                if starts_with_ascii_ci(html, end - 7u64, name) { return true }
+            }
+            step = 1u8
+        }
+        end += step.to_u64()
     }
     false
+}
+
+priv fn starts_with_ascii_ci(text: str, at: u64, lower: str) -> bool {
+    if at + lower.len() > text.len() { return false }
+    for i in 0..lower.len() {
+        if ascii_lower_byte(text.byte(at + i)) != lower.byte(i) { return false }
+    }
+    true
 }
 
 priv fn render_html_impl(
@@ -939,45 +1002,17 @@ priv fn render_html_impl(
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
     // on ALL documents (51p, 101p, 1,001p, and all small docs)!
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
-    if ascii_contains_ci(html, "footnote")
-        || ascii_contains_ci(html, "running(")
-        || ascii_contains_ci(html, "target-counter")
-        || ascii_contains_ci(html, "target-text")
-    {
+    if needs_whole_document(html) {
         r.parser.disable_streaming()
     }
-    let out = std.bytes.Bytes.new()
-    let n = html.len()
-    let pos: u64 = 0
-    while pos < n {
-        let end = std.num.min(n, pos + 65536u64)
-        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
-            end = end + 1u64
-        }
-        let sub: view str = html[pos..end]
-        let chunk = std.bytes.of_str(sub)
-        r.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-        pos = end
-    }
-    html = ""
-    while r.finish_step_with_registries(mut fonts, mut ext_images) {
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-    }
-    let pdf_bytes = if !r.active && out.is_empty() {
+    r.push_html_owned_with_registries(move html, mut fonts, mut ext_images)
+    // The whole PDF accumulates in the writer's own buffer and is moved out once at the end
+    // (taking chunks into a second growing buffer would hold the output twice).
+    while r.finish_step_with_registries(mut fonts, mut ext_images) {}
+    let pdf_bytes = if !r.active {
         std.mem.take(mut r.fallback_bytes)
     } else {
-        if r.output_len() > 0u64 {
-            let c = r.take_output_chunk()
-            out.push_bytes(c.view_of())
-        }
-        std.bytes.Bytes.into_vec(move out)
+        r.take_output_chunk()
     }
     let page_count = r.page_count()
     let warnings = std.mem.take(mut r.warnings)
@@ -985,6 +1020,21 @@ priv fn render_html_impl(
         pdf_bytes: move pdf_bytes
         page_count
         warnings: move warnings
+    }
+}
+
+// Page-margin boxes inherit from the page context, which inherits from the root element
+// (CSS Paged Media 3 §3.3, §5.3): keep <html>'s computed style for them.
+priv fn sheet_set_page_root(mut sheet: Stylesheet, dom: DomTree, pool: StylePool, node_style: [u32]) {
+    let has_boxes = for pr in sheet.page_rules {
+        if !pr.margin_boxes.is_empty() { break true }
+    } else { false }
+    if !has_boxes { return }
+    let hid = dom_find_html(dom).to_u64()
+    if hid >= node_style.len() { return }
+    let sid = node_style[hid].to_u64()
+    if sid < pool.styles.len() {
+        sheet.page_root = [pool.styles[sid].clone()]
     }
 }
 
