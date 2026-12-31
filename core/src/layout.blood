@@ -4661,6 +4661,9 @@ priv struct InlineAtom {
     footnote_id: u32 = 0xFFFF_FFFFu32
     footnote_marker_id: u32 = 0xFFFF_FFFFu32
     running_id: u32 = 0xFFFF_FFFFu32
+    // The source text when the word draws other characters (synthesized small caps draw
+    // capitals for lowercase letters); it goes to the PDF text layer as /ActualText.
+    actual_text: str = ""
 }
 
 priv fn inline_has_chrome_w(s: ComputedStyle, avail_w: f64) -> bool {
@@ -4793,18 +4796,20 @@ priv fn push_small_caps_word_atoms(
     while i < n {
         let cp = cps[i]
         let is_low = is_small_caps_lowercase_cp(cp)
-        let is_sc = is_low || (all_caps && is_small_caps_upper_cp(cp))
+        // all-small-caps draws every character (capitals, digits, punctuation) small, like Blink
+        let is_sc = is_low || all_caps
         let seg: Vec<u32> = [cp]
         i = i + 1u64
         while i < n {
             let c2 = cps[i]
             let l2 = is_small_caps_lowercase_cp(c2)
-            let sc2 = l2 || (all_caps && is_small_caps_upper_cp(c2))
+            let sc2 = l2 || all_caps
             if sc2 != is_sc || l2 != is_low { break }
             seg.push(c2)
             i = i + 1u64
         }
         let raw_seg = encode_utf8_codepoints(seg)
+        let actual = if is_low { raw_seg.clone() } else { "" }
         let txt_seg = if is_low { transform_text_locale(raw_seg, TextTransform.Uppercase, s.lang) } else { raw_seg }
         let eff_sz = if is_sc { blink_small_caps_size_pt(s.font_size) } else { s.font_size }
         let seg_props = extract_inline_props_synth(fonts, font_id, s)
@@ -4836,6 +4841,7 @@ priv fn push_small_caps_word_atoms(
             span_pad_bottom: pad_b
             rel_dx: 0.0
             rel_dy: 0.0
+            actual_text: actual
         })
     }
 }
@@ -4972,7 +4978,10 @@ priv fn push_word_atom_fallback(
             }
         }
     }
-    if fonts.text_all_in_font(primary_fid, word) {
+    // synthesized small caps draw capitals: they need the capitals, not the lowercase letters
+    let sc_in_font = s.font_variant != FontVariant.Normal
+        && fonts.text_all_in_font(primary_fid, transform_text_locale(word, TextTransform.Uppercase, s.lang))
+    if sc_in_font || fonts.text_all_in_font(primary_fid, word) {
         if s.font_variant == FontVariant.SmallCaps || s.font_variant == FontVariant.AllSmallCaps {
             push_small_caps_word_atoms(mut atoms, mut fonts, word, s, style_id, primary_fid, link_href, span_chrome, dec_sid, pctx, 0.0, 0.0, pad_t, pad_b)
         } else {
@@ -8692,6 +8701,8 @@ priv enum BidiVisItemKind {
     EmptySpan
     Run {
         text: str
+        // source text for the text layer ("" unless a word draws other characters)
+        actual: str
         font_id: u32
         props: InlineTextProps
         span_style_id: u32
@@ -8804,12 +8815,12 @@ priv fn emit_ltr_line_atoms(
                         if !chrome_stack.is_empty() {
                             let top = chrome_stack.len() - 1u64
                             let _ = emit_inline_text_run(
-                                mut state, mut fonts, a.font_id, rep_str, a.props, a.span_style_id, a.link_href,
+                                mut state, mut fonts, a.font_id, rep_str, "", a.props, a.span_style_id, a.link_href,
                                 lgeom, x_first, ctx, mut chrome_stack[top].children, mut line_run_indices,
                             )
                         } else {
                             let _ = emit_inline_text_run(
-                                mut state, mut fonts, a.font_id, rep_str, a.props, a.span_style_id, a.link_href,
+                                mut state, mut fonts, a.font_id, rep_str, "", a.props, a.span_style_id, a.link_href,
                                 lgeom, x_first, ctx, mut line_children, mut line_run_indices,
                             )
                         }
@@ -8862,8 +8873,11 @@ priv fn emit_ltr_line_atoms(
                 let run_fn_mid = a.footnote_marker_id
 
                 let txt = ""
+                // the run's source text when a word in it draws other characters (small caps)
+                let act = ""
+                let has_act = false
                 let run_w = 0.0
-                let justified_chrome_segs: Vec<(f64, str)> = []
+                let justified_chrome_segs: Vec<(f64, str, str)> = []
                 let seg_pen_x = run_start_x + (if run_chrome { run_pad_l } else { 0.0 })
 
                 while k < le {
@@ -8890,12 +8904,22 @@ priv fn emit_ltr_line_atoms(
                                     break
                                 }
                             }
+                            // a word with /ActualText starts its own run (its span then covers words only)
+                            if !cur.actual_text.is_empty() && !txt.is_empty() && !has_act {
+                                break
+                            }
                             if run_chrome && (extra_space_w > 0.0 || extra_cjk_w > 0.0) && run_props.emoji_gid == 0 {
-                                justified_chrome_segs.push((seg_pen_x, text.clone()))
+                                justified_chrome_segs.push((seg_pen_x, text.clone(), cur.actual_text.clone()))
                                 seg_pen_x = seg_pen_x + cur.width
                                 run_w = seg_pen_x - (run_start_x + run_pad_l)
                             } else {
                                 txt.push(text)
+                                if cur.actual_text.is_empty() {
+                                    act.push(text)
+                                } else {
+                                    act.push(cur.actual_text)
+                                    has_act = true
+                                }
                                 run_w = run_w + cur.width
                             }
                             prev_emit_word_k = k
@@ -8921,7 +8945,8 @@ priv fn emit_ltr_line_atoms(
                                 }
                                 continue
                             }
-                            if extra_space_w > 0.0 && !txt.is_empty() {
+                            // a run with /ActualText ends at a space, so its span covers one word (as in Chrome)
+                            if (extra_space_w > 0.0 || has_act) && !txt.is_empty() {
                                 break
                             }
                             if extra_space_w > 0.0 {
@@ -8931,6 +8956,7 @@ priv fn emit_ltr_line_atoms(
                                 continue
                             }
                             txt.push(text)
+                            act.push(text)
                             run_w = run_w + cur.width
                             if cur.span_pad_right > 0.0 {
                                 run_pad_r = cur.span_pad_right
@@ -8957,7 +8983,7 @@ priv fn emit_ltr_line_atoms(
                     let sp_r_start = state.runs.len().to_u32()
                     let sp_r_len: u16 = 0u16
                     for seg in move justified_chrome_segs {
-                        let (sx, stxt) = move seg
+                        let (sx, stxt, sact) = move seg
                         let r_idx = fonts.shape_run_into(
                             mut state.runs,
                             run_font,
@@ -8972,6 +8998,9 @@ priv fn emit_ltr_line_atoms(
                             run_props.ligatures, run_props.numeric,
                         )
                         state.runs.tag_run(r_idx, a.tag_id)
+                        if !sact.is_empty() && fonts.is_truetype(run_font) {
+                            state.runs.mark_actual_text(r_idx, sact)
+                        }
                         sp_r_len = sp_r_len + 1u16
                     }
                     let span_w = run_w + run_pad_l + run_pad_r
@@ -9016,12 +9045,12 @@ priv fn emit_ltr_line_atoms(
                     if !chrome_stack.is_empty() {
                         let top = chrome_stack.len() - 1u64
                         pen_x = emit_inline_text_run(
-                            mut state, mut fonts, run_font, txt, run_props, run_span_sid, run_href,
+                            mut state, mut fonts, run_font, txt, if has_act { act.clone() } else { "" }, run_props, run_span_sid, run_href,
                             geom_cur, run_start_x, ctx, mut chrome_stack[top].children, mut line_run_indices,
                         )
                     } else {
                         pen_x = emit_inline_text_run(
-                            mut state, mut fonts, run_font, txt, run_props, run_span_sid, run_href,
+                            mut state, mut fonts, run_font, txt, if has_act { act.clone() } else { "" }, run_props, run_span_sid, run_href,
                             geom_cur, run_start_x, ctx, mut line_children, mut line_run_indices,
                         )
                     }
@@ -9195,6 +9224,8 @@ priv fn emit_inline_text_run(
     mut fonts: FontRegistry,
     run_font: u32,
     txt: str,
+    // source text for the PDF text layer when `txt` draws other characters ("" when it does not)
+    actual_txt: str,
     run_props: InlineTextProps,
     run_span_sid: u32,
     run_href: str,
@@ -9239,6 +9270,10 @@ priv fn emit_inline_text_run(
         }
         if run_props.synthetic_bold || run_props.synthetic_oblique_x2000 != 0 {
             state.runs.set_synthesis(ri_out, run_props.synthetic_bold, run_props.synthetic_oblique_x2000.to_f64() / 2000.0)
+        }
+        // An ellipsis box truncates by the recorded text, which must stay the drawn text.
+        if !actual_txt.is_empty() && !ctx.do_ellipsis && fonts.is_truetype(run_font) {
+            state.runs.mark_actual_text(ri_out, actual_txt)
         }
         ri_out
     }
@@ -9528,6 +9563,9 @@ priv fn emit_bidi_line_atoms(
         let run_rel_dx = a.rel_dx
         let run_rel_dy = a.rel_dy
         let txt = ""
+        let act = ""
+        let has_act = false
+        let act_ok = true
         let est_w = 0.0
 
         while si < sn {
@@ -9552,6 +9590,14 @@ priv fn emit_bidi_line_atoms(
                     } else {
                         txt.push(text[cs.byte_start..cs.byte_end])
                     }
+                    if cur.actual_text.is_empty() {
+                        act.push(if is_whole { text } else { text[cs.byte_start..cs.byte_end] })
+                    } else if is_whole {
+                        act.push(cur.actual_text)
+                        has_act = true
+                    } else {
+                        act_ok = false
+                    }
                     let seg_pr = if cs.byte_end == text.len() { cur.span_pad_right } else { 0.0 }
                     if seg_pr > 0.0 {
                         run_pad_r = seg_pr
@@ -9571,6 +9617,7 @@ priv fn emit_bidi_line_atoms(
                 anc_spans: move sg_spans
                 kind: BidiVisItemKind.Run {
                     text: txt
+                    actual: if has_act && act_ok { act } else { "" }
                     font_id: run_font
                     props: run_props
                     span_style_id: run_span_sid
@@ -9738,12 +9785,12 @@ priv fn emit_bidi_line_atoms(
                             if !chrome_stack.is_empty() {
                                 let top = chrome_stack.len() - 1u64
                                 let _ = emit_inline_text_run(
-                                    mut state, mut fonts, la.font_id, rep_str, la.props, la.span_style_id, la.link_href,
+                                    mut state, mut fonts, la.font_id, rep_str, "", la.props, la.span_style_id, la.link_href,
                                     lgeom, x_first, ctx, mut chrome_stack[top].children, mut line_run_indices,
                                 )
                             } else {
                                 let _ = emit_inline_text_run(
-                                    mut state, mut fonts, la.font_id, rep_str, la.props, la.span_style_id, la.link_href,
+                                    mut state, mut fonts, la.font_id, rep_str, "", la.props, la.span_style_id, la.link_href,
                                     lgeom, x_first, ctx, mut line_children, mut line_run_indices,
                                 )
                             }
@@ -9755,7 +9802,7 @@ priv fn emit_bidi_line_atoms(
             BidiVisItemKind.Gap { width } => {
                 pen_x = pen_x + width
             }
-            BidiVisItemKind.Run { text, font_id, props, span_style_id, link_href, geom } => {
+            BidiVisItemKind.Run { text, actual, font_id, props, span_style_id, link_href, geom } => {
                 if !geom.has_chrome && link_href.is_empty() && is_all_format_ignorable(text) {
                     continue
                 }
@@ -9786,12 +9833,12 @@ priv fn emit_bidi_line_atoms(
                 if !chrome_stack.is_empty() {
                     let top = chrome_stack.len() - 1u64
                     pen_x = emit_inline_text_run(
-                        mut state, mut fonts, font_id, eff_txt, props, span_style_id, link_href,
+                        mut state, mut fonts, font_id, eff_txt, actual, props, span_style_id, link_href,
                         geom, pen_x, ctx, mut chrome_stack[top].children, mut line_run_indices,
                     )
                 } else {
                     pen_x = emit_inline_text_run(
-                        mut state, mut fonts, font_id, eff_txt, props, span_style_id, link_href,
+                        mut state, mut fonts, font_id, eff_txt, actual, props, span_style_id, link_href,
                         geom, pen_x, ctx, mut line_children, mut line_run_indices,
                     )
                 }
