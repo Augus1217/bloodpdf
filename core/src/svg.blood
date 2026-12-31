@@ -1156,7 +1156,7 @@ priv fn svg_is_valid(prop: str, value: str) -> bool {
 }
 
 // Leaves out the declarations that can't be read, and those that a later reset such as `inherit` takes back.
-priv fn svg_apply_resets(mut st: SvgState, tag: str, decls: [(str, str)]) -> Vec<(str, str)> {
+priv fn svg_apply_resets(mut st: SvgState, decls: [(str, str)]) -> Vec<(str, str)> {
     let kept: Vec<(str, str)> = []
     let reset = ";"
     let i = decls.len()
@@ -1164,7 +1164,7 @@ priv fn svg_apply_resets(mut st: SvgState, tag: str, decls: [(str, str)]) -> Vec
         i -= 1
         let (p, v) = decls[i]
         let is_initial = svg_lower_ascii(v.trim()) == "initial"
-        if p == "all" && svg_is_reset(v) {
+        if (p == "all" && svg_is_reset(v)) || (p == "var()" && v == "all") {
             if is_initial {
                 let fresh = svg_default_state(st.ctm, Color.black())
                 fresh.font_size = 16.0
@@ -1174,8 +1174,6 @@ priv fn svg_apply_resets(mut st: SvgState, tag: str, decls: [(str, str)]) -> Vec
                 fresh.mask_opacity = st.mask_opacity
                 st = move fresh
             }
-            // The size of these shapes is a style too, so nothing of them is left.
-            if packed_str_has(";rect;circle;ellipse;path;", svg_lower_ascii(tag)) { st.display_none = true }
             break
         }
         // The cascade marks a value from a variable, which can't be ignored.
@@ -1183,7 +1181,11 @@ priv fn svg_apply_resets(mut st: SvgState, tag: str, decls: [(str, str)]) -> Vec
         let name = if is_var { v } else { p }
         if packed_str_has(reset, name) || !packed_str_has(SVG_PROP_NAMES, name) { continue }
         if is_var || svg_is_reset(v) { reset = "$reset$name;" }
-        if !is_var && (is_initial || (!svg_is_reset(v) && svg_is_valid(p, v))) { kept.push((p.clone(), v.clone())) }
+        if is_initial && p == "font-size" {
+            kept.push((p.clone(), "16px"))
+        } else if !is_var && (is_initial || (!svg_is_reset(v) && svg_is_valid(p, v))) {
+            kept.push((p.clone(), v.clone()))
+        }
     }
     kept.reverse()
     kept
@@ -1191,7 +1193,7 @@ priv fn svg_apply_resets(mut st: SvgState, tag: str, decls: [(str, str)]) -> Vec
 
 // Applies the styles of a mask, of what is in it, or of an element around it.
 priv fn svg_apply_mask_decls(mut st: SvgState, dom: DomTree, node_id: u32, vb_diag: f64, styled: StyledTree) {
-    let decls = svg_apply_resets(mut st, dom.node_tag(node_id), svg_node_decls(dom, node_id, styled).view_of())
+    let decls = svg_apply_resets(mut st, svg_node_decls(dom, node_id, styled).view_of())
     // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
     for (p, v) in decls { if p == "color" { svg_apply_prop(mut st, p, v, vb_diag) } }
     for (p, v) in decls { if p != "color" { svg_apply_prop(mut st, p, v, vb_diag) } }
@@ -1998,13 +2000,14 @@ priv fn svg_mask_keyword(dom: DomTree, node_id: u32, prop: str, styled: StyledTr
     let nid = node_id
     while nid != DOM_NONE {
         let last = ""
-        for (p, v) in svg_node_decls(dom, nid, styled) {
+        // The cascade only keeps these for SVG. Of an HTML element around it, the inline style counts.
+        for (p, v) in if dom.nodes[nid.to_u64()].is_svg { svg_node_decls(dom, nid, styled) } else { svg_own_decls(dom, nid) } {
             if p == prop {
                 // There can be a mode for every layer of a mask. An SVG element has one.
                 let modes = split_ascii_byte(svg_lower_ascii(v), ',')
                 let is_known = (is_mode || modes.len() == 1) && for m in modes { if !packed_str_has(known, m.trim()) { break false } } else { true }
                 if is_known || svg_is_reset(v) { last = modes[0].trim() }
-            } else if p == "var()" && v == prop {
+            } else if p == "var()" && (v == prop || v == "all") {
                 last = ""
             } else if (p == "all" && svg_is_reset(v)) || (p == "mask" && is_mode) {
                 last = svg_lower_ascii(v.trim())
