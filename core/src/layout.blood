@@ -11819,6 +11819,130 @@ priv fn mc_split_block_at(
     (.Some(move head_box), .Some(move tail_box))
 }
 
+priv fn mc_can_fragment_float(b: LayoutBox, styles: [ComputedStyle]) -> bool {
+    let st = styles[b.style_id.to_u64()]
+    b.kind == BoxKind.Block
+        && st.break_inside != BreakValue.Avoid
+        && !st.has_any_transform()
+        && st.overflow == Overflow.Visible
+}
+
+priv fn mc_float_min_head_h(item: LayoutBox, st: ComputedStyle, edges: EdgePool) -> f64 {
+    let fe = edges.edges[item.edges_id.to_u64()]
+    let top_in = fe.border.top + fe.padding.top
+    if !item.children.is_empty() {
+        return std.f64.min(item.rect.h, top_in + item.children[0].rect.h)
+    }
+    if item.run_len > 0u16 {
+        let lh = if st.line_height_is_normal {
+            st.font_size * 1.2
+        } else if st.line_height_is_mult {
+            st.line_height * st.font_size
+        } else {
+            st.line_height
+        }
+        return std.f64.min(item.rect.h, top_in + lh)
+    }
+    std.f64.min(item.rect.h, top_in)
+}
+
+priv fn mc_split_float_at(
+    mut state: LayoutState,
+    move item: LayoutBox,
+    avail_h: f64,
+) -> (LayoutBox, LayoutBox) {
+    let e = state.edges.edges[item.edges_id.to_u64()]
+    let top_inset = e.border.top + e.padding.top
+    let bot_inset = e.border.bottom + e.padding.bottom
+    let cr = box_content_rect(item, state.edges, state.extras.view_of())
+    let orig_run_start = item.run_start
+    let orig_run_len = item.run_len
+    let all_kids = std.mem.take(mut item.children)
+    let head_kids: Vec<LayoutBox> = []
+    let tail_kids: Vec<LayoutBox> = []
+    let split_y = item.rect.y + avail_h
+    for ch in move all_kids {
+        if tail_kids.is_empty() && ch.rect.y + ch.rect.h <= split_y + 0.5 {
+            head_kids.push(move ch)
+        } else {
+            tail_kids.push(move ch)
+        }
+    }
+    let head_h = avail_h
+    if !head_kids.is_empty() {
+        let last = head_kids[head_kids.len() - 1u64]
+        head_h = std.f64.min(item.rect.h, std.f64.max(head_h, (last.rect.y + last.rect.h) - item.rect.y))
+    }
+    let head_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: head_h }
+    let head_cr = Rect { x: cr.x, y: cr.y, w: cr.w, h: std.f64.max(0.0, head_h - top_inset) }
+    let head_box = mc_clone_slice_shell(mut state, item, head_rect, head_cr, true, false, move head_kids)
+    head_box.run_start = orig_run_start
+    head_box.run_len = orig_run_len
+
+    let rem_h = std.f64.max(0.0, item.rect.h - head_h)
+    let tail_h = rem_h
+    if !tail_kids.is_empty() {
+        let first_y = tail_kids[0].rect.y
+        let dy = std.f64.max(-head_h, item.rect.y - first_y)
+        for tk in mut tail_kids {
+            shift_box_tree(mut state, mut tk, 0.0, dy)
+        }
+        let last_t = tail_kids[tail_kids.len() - 1u64]
+        let content_end = (last_t.rect.y + last_t.rect.h) - item.rect.y
+        tail_h = std.f64.max(rem_h, content_end + bot_inset)
+    }
+    let tail_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: tail_h }
+    let tail_cr = Rect { x: cr.x, y: item.rect.y, w: cr.w, h: std.f64.max(0.0, tail_h - bot_inset) }
+    let tail_box = mc_clone_slice_shell(mut state, item, tail_rect, tail_cr, false, true, move tail_kids)
+    (move head_box, move tail_box)
+}
+
+priv fn mc_flush_float_tails(
+    mut state: LayoutState,
+    mut pending_float_tails: Vec<LayoutBox>,
+    col_idx: u64,
+    mc_cols: u64,
+    mc_col_w: f64,
+    mc_gap: f64,
+    content_x: f64,
+    seg_top_y: f64,
+    target_h: f64,
+    is_rtl: bool,
+    allow_overflow_cols: bool,
+    mut col_float_bot: f64,
+    mut max_col_h: f64,
+    mut max_used_col: u64,
+    mut out_boxes: Vec<LayoutBox>,
+) -> () {
+    if pending_float_tails.is_empty() { return }
+    let tails = std.mem.take(mut pending_float_tails)
+    let vis_col_f = if is_rtl { (mc_cols.to_f64() - 1.0) - col_idx.to_f64() } else { col_idx.to_f64() }
+    for ft in move tails {
+        let ft_h = ft.rect.h
+        let can_next = allow_overflow_cols || col_idx + 1u64 < mc_cols
+        if can_next && ft_h > target_h + 0.5 && mc_can_fragment_float(ft, state.styled.pool.styles.view_of()) {
+            let (fh, ftail) = mc_split_float_at(mut state, move ft, target_h)
+            let rel_x = fh.rect.x - content_x
+            let target_x = content_x + vis_col_f * (mc_col_w + mc_gap) + rel_x
+            shift_box_tree(mut state, mut fh, target_x - fh.rect.x, seg_top_y - fh.rect.y)
+            col_float_bot = std.f64.max(col_float_bot, seg_top_y + fh.rect.h)
+            max_col_h = std.f64.max(max_col_h, col_float_bot - seg_top_y)
+            max_used_col = std.num.max(max_used_col, col_idx)
+            out_boxes.push(move fh)
+            pending_float_tails.push(move ftail)
+        } else {
+            let ft_m = box_margin(ft, state.edges)
+            let rel_x = ft.rect.x - content_x
+            let target_x = content_x + vis_col_f * (mc_col_w + mc_gap) + rel_x
+            shift_box_tree(mut state, mut ft, target_x - ft.rect.x, seg_top_y - ft.rect.y)
+            col_float_bot = std.f64.max(col_float_bot, seg_top_y + ft.rect.h + std.f64.max(0.0, ft_m.bottom))
+            max_col_h = std.f64.max(max_col_h, col_float_bot - seg_top_y)
+            max_used_col = std.num.max(max_used_col, col_idx)
+            out_boxes.push(move ft)
+        }
+    }
+}
+
 priv fn layout_multicol_segment(
     mut state: LayoutState,
     move seg_items: Vec<LayoutBox>,
@@ -11838,6 +11962,7 @@ priv fn layout_multicol_segment(
 ) -> f64 {
     if seg_items.is_empty() { return 0.0 }
     let flow_h = 0.0
+    let float_total_h = 0.0
     let min_unit_h = 0.0
     let prev_mb_flow = 0.0
     let styles_view = state.styled.pool.styles.view_of()
@@ -11846,7 +11971,18 @@ priv fn layout_multicol_segment(
         let ih = item.rect.h
         let im = box_margin(item, state.edges)
         if styles_view[item.style_id.to_u64()].float != FloatKind.None {
-            min_unit_h = std.f64.max(min_unit_h, ih + std.f64.max(0.0, im.top) + std.f64.max(0.0, im.bottom))
+            let fl_st = styles_view[item.style_id.to_u64()]
+            let full_fl_h = ih + std.f64.max(0.0, im.top) + std.f64.max(0.0, im.bottom)
+            float_total_h = float_total_h + full_fl_h
+            if mc_can_fragment_float(item, styles_view) {
+                let first_h = std.f64.max(0.0, im.top) + mc_float_min_head_h(item, fl_st, state.edges)
+                min_unit_h = std.f64.max(min_unit_h, first_h)
+                for ci in 0..item.children.len() {
+                    min_unit_h = std.f64.max(min_unit_h, item.children[ci].rect.h)
+                }
+            } else {
+                min_unit_h = std.f64.max(min_unit_h, full_fl_h)
+            }
             continue
         }
         if mc_can_split_block(item, styles_view) {
@@ -11866,7 +12002,7 @@ priv fn layout_multicol_segment(
         }
         prev_mb_flow = im.bottom
     }
-    let raw_h = flow_h
+    let raw_h = std.f64.max(flow_h, float_total_h)
     let s = state.styled.pool.styles[sid.to_u64()]
     let is_rtl = s.direction == Direction.Rtl
     let explicit_h_opt: Option<f64> = if !has_spanners {
@@ -11941,6 +12077,7 @@ priv fn layout_multicol_segment(
     let queue: Vec<LayoutBox> = move seg_items
     let qi: u64 = 0u64
     let pending_tail: Option<LayoutBox> = .None
+    let pending_float_tails: Vec<LayoutBox> = []
     let allow_overflow_cols = s.column_fill_auto && explicit_h_opt.is_some()
     let guard: u32 = 0u32
     while (pending_tail.is_some() || qi < queue.len()) && guard < 4096u32 {
@@ -11957,7 +12094,15 @@ priv fn layout_multicol_segment(
             let ih_fl = item.rect.h
             let im_fl = box_margin(item, state.edges)
             let fl_gap = if col_has_item { std.f64.max(0.0, col_prev_mb) + std.f64.max(0.0, im_fl.top) } else { std.f64.max(0.0, im_fl.top) }
-            if (allow_overflow_cols || col_idx + 1u64 < mc_cols) && col_has_item && (col_y - seg_top_y) + fl_gap + ih_fl > target_h + 0.5 {
+            let can_next = allow_overflow_cols || col_idx + 1u64 < mc_cols
+            let can_frag = mc_can_fragment_float(item, state.styled.pool.styles.view_of())
+            let min_fl_head = if can_frag {
+                mc_float_min_head_h(item, item_st, state.edges)
+            } else {
+                ih_fl
+            }
+            let rem_fl_h = target_h - (col_y - seg_top_y) - fl_gap
+            if can_next && col_has_item && min_fl_head > rem_fl_h + 0.5 {
                 max_col_h = std.f64.max(max_col_h, std.f64.max(col_y, col_float_bot) - seg_top_y)
                 col_idx += 1u64
                 col_y = seg_top_y
@@ -11967,11 +12112,30 @@ priv fn layout_multicol_segment(
                 col_prev_ba = BreakValue.Auto
                 in_col = 0u64
                 fl_gap = std.f64.max(0.0, im_fl.top)
+                mc_flush_float_tails(
+                    mut state, mut pending_float_tails, col_idx, mc_cols, mc_col_w, mc_gap,
+                    content_x, seg_top_y, target_h, is_rtl, allow_overflow_cols,
+                    mut col_float_bot, mut max_col_h, mut max_used_col, mut out_boxes,
+                )
+                rem_fl_h = target_h - fl_gap
             }
             let vis_col_f = if is_rtl { (mc_cols.to_f64() - 1.0) - col_idx.to_f64() } else { col_idx.to_f64() }
+            let fl_y = col_y + fl_gap
+            let can_next_now = allow_overflow_cols || col_idx + 1u64 < mc_cols
+            if can_next_now && can_frag && rem_fl_h > 0.5 && ih_fl > rem_fl_h + 0.5 && rem_fl_h + 0.5 >= min_fl_head {
+                let (fh, ftail) = mc_split_float_at(mut state, move item, rem_fl_h)
+                let rel_x = fh.rect.x - content_x
+                let target_x = content_x + vis_col_f * (mc_col_w + mc_gap) + rel_x
+                shift_box_tree(mut state, mut fh, target_x - fh.rect.x, fl_y - fh.rect.y)
+                col_float_bot = std.f64.max(col_float_bot, fl_y + fh.rect.h)
+                max_col_h = std.f64.max(max_col_h, col_float_bot - seg_top_y)
+                max_used_col = std.num.max(max_used_col, col_idx)
+                out_boxes.push(move fh)
+                pending_float_tails.push(move ftail)
+                continue
+            }
             let rel_x = item.rect.x - content_x
             let target_x = content_x + vis_col_f * (mc_col_w + mc_gap) + rel_x
-            let fl_y = col_y + fl_gap
             shift_box_tree(mut state, mut item, target_x - item.rect.x, fl_y - item.rect.y)
             col_float_bot = std.f64.max(col_float_bot, fl_y + ih_fl + std.f64.max(0.0, im_fl.bottom))
             max_col_h = std.f64.max(max_col_h, col_float_bot - seg_top_y)
@@ -12003,11 +12167,17 @@ priv fn layout_multicol_segment(
             max_col_h = std.f64.max(max_col_h, col_y - seg_top_y + std.f64.max(0.0, col_prev_mb))
             col_idx += 1u64
             col_y = seg_top_y
+            col_float_bot = seg_top_y
             col_has_item = false
             col_prev_mb = 0.0
             col_prev_ba = BreakValue.Auto
             in_col = 0u64
             gap_y = std.f64.max(0.0, im.top)
+            mc_flush_float_tails(
+                mut state, mut pending_float_tails, col_idx, mc_cols, mc_col_w, mc_gap,
+                content_x, seg_top_y, target_h, is_rtl, allow_overflow_cols,
+                mut col_float_bot, mut max_col_h, mut max_used_col, mut out_boxes,
+            )
         }
 
         let col_rem = target_h - (col_y - seg_top_y) - gap_y
@@ -12029,10 +12199,16 @@ priv fn layout_multicol_segment(
                 if tail_opt is .Some(tail) {
                     col_idx += 1u64
                     col_y = seg_top_y
+                    col_float_bot = seg_top_y
                     col_has_item = false
                     col_prev_mb = 0.0
                     col_prev_ba = BreakValue.Auto
                     in_col = 0u64
+                    mc_flush_float_tails(
+                        mut state, mut pending_float_tails, col_idx, mc_cols, mc_col_w, mc_gap,
+                        content_x, seg_top_y, target_h, is_rtl, allow_overflow_cols,
+                        mut col_float_bot, mut max_col_h, mut max_used_col, mut out_boxes,
+                    )
                     pending_tail = .Some(move tail)
                 } else {
                     col_has_item = true
@@ -12046,10 +12222,16 @@ priv fn layout_multicol_segment(
                 max_col_h = std.f64.max(max_col_h, col_y - seg_top_y)
                 col_idx += 1u64
                 col_y = seg_top_y
+                col_float_bot = seg_top_y
                 col_has_item = false
                 col_prev_mb = 0.0
                 col_prev_ba = BreakValue.Auto
                 in_col = 0u64
+                mc_flush_float_tails(
+                    mut state, mut pending_float_tails, col_idx, mc_cols, mc_col_w, mc_gap,
+                    content_x, seg_top_y, target_h, is_rtl, allow_overflow_cols,
+                    mut col_float_bot, mut max_col_h, mut max_used_col, mut out_boxes,
+                )
                 pending_tail = .Some(move whole_back)
                 continue
             } else {
@@ -12072,6 +12254,11 @@ priv fn layout_multicol_segment(
             col_prev_ba = BreakValue.Auto
             in_col = 0u64
             gap_y = 0.0
+            mc_flush_float_tails(
+                mut state, mut pending_float_tails, col_idx, mc_cols, mc_col_w, mc_gap,
+                content_x, seg_top_y, target_h, is_rtl, allow_overflow_cols,
+                mut col_float_bot, mut max_col_h, mut max_used_col, mut out_boxes,
+            )
         }
         col_y = col_y + gap_y
         let vis_col_f = if is_rtl { (mc_cols.to_f64() - 1.0) - col_idx.to_f64() } else { col_idx.to_f64() }
@@ -12091,6 +12278,17 @@ priv fn layout_multicol_segment(
         col_prev_ba = item_ba
         in_col += 1u64
         out_boxes.push(move item)
+    }
+    let fl_flush_guard: u32 = 0u32
+    while !pending_float_tails.is_empty() && (allow_overflow_cols || col_idx + 1u64 < mc_cols) && fl_flush_guard < 64u32 {
+        fl_flush_guard += 1u32
+        col_idx += 1u64
+        col_float_bot = seg_top_y
+        mc_flush_float_tails(
+            mut state, mut pending_float_tails, col_idx, mc_cols, mc_col_w, mc_gap,
+            content_x, seg_top_y, target_h, is_rtl, allow_overflow_cols,
+            mut col_float_bot, mut max_col_h, mut max_used_col, mut out_boxes,
+        )
     }
     if col_has_item && col_prev_mb > 0.0 {
         max_col_h = std.f64.max(max_col_h, (col_y - seg_top_y) + col_prev_mb)
