@@ -2936,7 +2936,8 @@ priv fn measure_text_intrinsic(
         return IntrinsicWidths { min_w: min_r, max_w: max_line }
     }
     if s.white_space == WhiteSpace.Nowrap {
-        let w = measure_text_with_fallback(fonts, font_id, s, collapsed)
+        let raw_w = measure_text_with_fallback(fonts, font_id, s, collapsed)
+        let w = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(raw_w) } else { raw_w }
         return IntrinsicWidths { min_w: w, max_w: w }
     }
     if s.white_space == WhiteSpace.Pre {
@@ -2946,7 +2947,8 @@ priv fn measure_text_intrinsic(
             let lw = measure_text_with_fallback(fonts, font_id, s, lines[i])
             max_line = std.f64.max(max_line, lw)
         }
-        return IntrinsicWidths { min_w: max_line, max_w: max_line }
+        let cw_pre = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(max_line) } else { max_line }
+        return IntrinsicWidths { min_w: cw_pre, max_w: cw_pre }
     }
 
     // Normal / PreWrap / PreLine: min_w = widest word or soft-hyphen segment + "-", max_w = widest line
@@ -3057,7 +3059,8 @@ priv fn measure_text_intrinsic(
             }
         }
     }
-    IntrinsicWidths { min_w: max_word, max_w: max_line, first_w, last_w, unbroken }
+    let eff_max_w = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(max_line) } else { max_line }
+    IntrinsicWidths { min_w: max_word, max_w: eff_max_w, first_w, last_w, unbroken }
 }
 
 // A style boundary is not a soft wrap opportunity. Measure a word that
@@ -5268,6 +5271,8 @@ priv struct InlineAtom {
     // The source text when the word draws other characters (synthesized small caps draw
     // capitals for lowercase letters); it goes to the PDF text layer as /ActualText.
     actual_text: str = ""
+    // Materialized soft-hyphen atoms must not coalesce/kern with the preceding word.
+    no_coalesce: bool = false
 }
 
 priv fn inline_has_chrome_w(s: ComputedStyle, avail_w: f64) -> bool {
@@ -5561,7 +5566,8 @@ priv fn push_word_atom_fallback(
             let hpts = hyphenate_word_en(core_word)
             if !hpts.is_empty() {
                 let sb_fid = fonts.resolve_for_codepoint_with_primary(primary_fid, s.font_family, s.font_weight, s.font_style, 45u32)
-                let hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                let hstr = if fonts.has_glyph(sb_fid, 0x2010u32) { "\u{2010}" } else { "-" }
+                let hw = fonts.measure_text(sb_fid, hstr, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
                 let prev_off: u64 = 0u64
                 for hi in 0..hpts.len() {
                     let cut = lead + hpts[hi]
@@ -5855,7 +5861,8 @@ priv fn push_text_atoms_impl(
                     i = i + 2u64
                 }
                 sb_fid = fonts.resolve_for_codepoint_with_primary(font_id, s.font_family, s.font_weight, s.font_style, 45u32)
-                hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing, s.ligatures, s.numeric)
+                let hstr = if fonts.has_glyph(sb_fid, 0x2010u32) { "\u{2010}" } else { "-" }
+                hw = fonts.measure_text(sb_fid, hstr, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
             } else if emit_zwsp_break {
                 while i + 2u64 < n && text.byte(i) == 0xE2u8 && text.byte(i + 1u64) == 0x80u8 && text.byte(i + 2u64) == 0x8Bu8 {
                     i = i + 3u64
@@ -9051,7 +9058,9 @@ priv fn layout_inline_atoms_with_mut_floats(
                     pending_rem = .None
                     if last_break_hyphen_idx != 0xFFFF_FFFF_FFFF_FFFFu64 {
                         let ha = src_atoms[last_break_hyphen_idx].clone()
-                        ha.kind = InlineAtomKind.Word { text: "-" }
+                        let htxt = if fonts.has_glyph(ha.font_id, 0x2010u32) { "\u{2010}" } else { "-" }
+                        ha.kind = InlineAtomKind.Word { text: htxt }
+                        ha.no_coalesce = ha.font_id >= 14u32
                         let prev_i = placed.len() - 1u64
                         let prev_atom = src_atoms[placed[prev_i]]
                         if prev_atom.has_span_chrome && prev_atom.span_style_id == ha.span_style_id {
@@ -9365,34 +9374,57 @@ priv fn layout_inline_atoms_with_mut_floats(
         let did_justify = want_justify && total_just_opps > 0u64 && line_w < avail_line_w
         if did_justify {
             let eff_line_w = line_w
-            // Account for word-to-space pair kerning (e.g. "L " in Arial) when justifying coalesced runs!
-            if space_count > 0u64 {
-                let ka = ls
-                while ka + 1u64 < le {
-                    if src_atoms[placed[ka]].kind is InlineAtomKind.Word { text: wt }
-                        && src_atoms[placed[ka + 1u64]].kind is InlineAtomKind.Space { .. }
-                        && src_atoms[placed[ka]].font_id == src_atoms[placed[ka + 1u64]].font_id
-                        && src_atoms[placed[ka]].props.font_size == src_atoms[placed[ka + 1u64]].props.font_size
-                        && !wt.is_empty()
-                    {
-                        let lb = wt.byte(wt.len() - 1u64)
-                        if lb >= 33u8 && lb < 127u8 {
-                            let ch_s = wt[(wt.len() - 1u64)..wt.len()].clone()
-                            let pair_s = ch_s.clone()
-                            pair_s.push(" ")
-                            let fid_k = src_atoms[placed[ka]].font_id
-                            let fs_k = src_atoms[placed[ka]].props.font_size
-                            let ls_k = src_atoms[placed[ka]].props.letter_spacing
-                            let lig_k = src_atoms[placed[ka]].props.ligatures
-                            let num_k = src_atoms[placed[ka]].props.numeric
-                            let pw_k = fonts.measure_text(fid_k, pair_s, fs_k, ls_k, lig_k, num_k)
-                            let cw_k = fonts.measure_text(fid_k, ch_s, fs_k, ls_k, lig_k, num_k)
-                            let sw_k = fonts.measure_text(fid_k, " ", fs_k, ls_k, lig_k, num_k)
-                            eff_line_w = eff_line_w + (pw_k - cw_k - sw_k)
-                        }
+            // Account for boundary pair kerning across coalesced Word+Word (e.g. "inter-" + "word")
+            // and Word+Space runs when justifying!
+            let ka = ls
+            while ka + 1u64 < le {
+                let a1 = src_atoms[placed[ka]]
+                let a2 = src_atoms[placed[ka + 1u64]]
+                if a1.kind is InlineAtomKind.Word { text: wt }
+                    && a2.kind is InlineAtomKind.Space { .. }
+                    && a1.font_id == a2.font_id
+                    && a1.props.font_size == a2.props.font_size
+                    && !wt.is_empty()
+                {
+                    let lb = wt.byte(wt.len() - 1u64)
+                    if lb >= 33u8 && lb < 127u8 {
+                        let ch_s = wt[(wt.len() - 1u64)..wt.len()].clone()
+                        let pair_s = ch_s.clone()
+                        pair_s.push(" ")
+                        let fid_k = a1.font_id
+                        let fs_k = a1.props.font_size
+                        let ls_k = a1.props.letter_spacing
+                        let lig_k = a1.props.ligatures
+                        let num_k = a1.props.numeric
+                        let pw_k = fonts.measure_text(fid_k, pair_s, fs_k, ls_k, lig_k, num_k)
+                        let cw_k = fonts.measure_text(fid_k, ch_s, fs_k, ls_k, lig_k, num_k)
+                        let sw_k = fonts.measure_text(fid_k, " ", fs_k, ls_k, lig_k, num_k)
+                        eff_line_w = eff_line_w + (pw_k - cw_k - sw_k)
                     }
-                    ka = ka + 1u64
+                } else if a1.kind is InlineAtomKind.Word { text: wt1 }
+                    && a2.kind is InlineAtomKind.Word { text: wt2 }
+                    && same_inline_atom_group(a2, a1)
+                    && !wt1.is_empty() && !wt2.is_empty()
+                {
+                    let lb1 = wt1.byte(wt1.len() - 1u64)
+                    let fb2 = wt2.byte(0u64)
+                    if lb1 >= 33u8 && lb1 < 127u8 && fb2 >= 33u8 && fb2 < 127u8 {
+                        let c1_s = wt1[(wt1.len() - 1u64)..wt1.len()].clone()
+                        let c2_s = wt2[0u64..1u64].clone()
+                        let pair_s = c1_s.clone()
+                        pair_s.push(c2_s)
+                        let fid_k = a1.font_id
+                        let fs_k = a1.props.font_size
+                        let ls_k = a1.props.letter_spacing
+                        let lig_k = a1.props.ligatures
+                        let num_k = a1.props.numeric
+                        let pw_k = fonts.measure_text(fid_k, pair_s, fs_k, ls_k, lig_k, num_k)
+                        let cw1_k = fonts.measure_text(fid_k, c1_s, fs_k, ls_k, lig_k, num_k)
+                        let cw2_k = fonts.measure_text(fid_k, c2_s, fs_k, ls_k, lig_k, num_k)
+                        eff_line_w = eff_line_w + (pw_k - cw1_k - cw2_k)
+                    }
                 }
+                ka = ka + 1u64
             }
             let opp_w = std.f64.max(0.0, avail_line_w - eff_line_w) / total_just_opps.to_f64()
             extra_space_w = opp_w
@@ -9933,7 +9965,10 @@ priv fn emit_ltr_line_atoms(
                         k = k + 1u64
                         continue
                     }
-                    if (run_props.emoji_gid != 0 && !txt.is_empty()) || !same_inline_atom_group(cur, a) {
+                    if (!txt.is_empty() || !justified_chrome_segs.is_empty()) && (run_props.emoji_gid != 0 || cur.no_coalesce || a.no_coalesce) {
+                        break
+                    }
+                    if !same_inline_atom_group(cur, a) {
                         break
                     }
                     if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -10069,8 +10104,9 @@ priv fn emit_ltr_line_atoms(
                 } else if !txt.is_empty() {
                     if do_lu_ceil {
                         let run_dom_sid = a.dom_style_id
+                        let same_dom_fs_change = run_dom_sid != STYLE_NONE && run_dom_sid == item_dom_sid
                         if item_active && (run_span_sid != item_span_sid || run_dom_sid != item_dom_sid
-                            || run_dec_sid != item_dec_sid || run_props.font_size != item_fs || run_props.vertical_align != item_va)
+                            || run_dec_sid != item_dec_sid || (!same_dom_fs_change && run_props.font_size != item_fs) || run_props.vertical_align != item_va)
                         {
                             pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                             run_start_x = pen_x
@@ -10162,9 +10198,10 @@ priv fn emit_ltr_line_atoms(
 }
 
 priv fn same_inline_atom_group(cur: InlineAtom, first: InlineAtom) -> bool {
-    // TXT-22: include word_spacing (and dec_style_id, vertical_align_offset, parent_font_size) in coalescing!
+    // TXT-22: include word_spacing (and dec_style_id, dom_style_id, vertical_align_offset, parent_font_size) in coalescing!
     cur.font_id == first.font_id
         && cur.span_style_id == first.span_style_id
+        && (cur.font_id < 14u32 || cur.dom_style_id == first.dom_style_id)
         && cur.dec_style_id == first.dec_style_id
         && cur.tag_id == first.tag_id
         && cur.footnote_id == first.footnote_id
@@ -10321,11 +10358,9 @@ priv fn emit_inline_text_run(
         geom.lh, geom.css_lh, geom.parent_fs, geom.parent_asc, geom.parent_desc, geom.parent_xh, ctx
     )
     let text_y = ctx.baseline_y + va_off + geom.rel_dy
-    let has_va_shift = std.f64.abs(va_off) > 0.001
-        || std.f64.abs(geom.rel_dy) > 0.001
-        || run_props.vertical_align != VerticalAlign.Baseline
-        || !run_props.vertical_align_offset.is_auto()
-    let do_snap = has_va_shift || !ctx.line_has_sub_sup
+    let is_sub_sup = run_props.vertical_align == VerticalAlign.Sub
+        || run_props.vertical_align == VerticalAlign.Super
+    let do_snap = !is_sub_sup || std.f64.abs(geom.rel_dy) > 0.001
     let r_idx: u32 = if run_props.emoji_gid != 0 {
         let shaped = shape_emoji_run(mut fonts, run_font, run_props, txt, text_x, text_y)
         shaped.snap_y = do_snap
@@ -10669,7 +10704,7 @@ priv fn emit_bidi_line_atoms(
             if !span_stack_ids_eq(span_stacks[cs.span_stack_idx].view_of(), sg_spans.view_of()) { break }
             let cur = atoms[placed[cs.atom_idx]]
             if cur.kind is InlineAtomKind.AtomicBox { .. } || cur.kind is InlineAtomKind.Tab { .. } || cur.kind is InlineAtomKind.Leader { .. } { break }
-            if (run_props.emoji_gid != 0 && !txt.is_empty()) || !same_inline_atom_group(cur, a) {
+            if (!txt.is_empty() && (run_props.emoji_gid != 0 || cur.no_coalesce || a.no_coalesce)) || !same_inline_atom_group(cur, a) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }
@@ -10935,7 +10970,9 @@ priv fn emit_bidi_line_atoms(
                 }
                 if do_lu_ceil {
                     if item_active && (item.level != item_level || span_style_id != item_span_sid
-                        || dom_style_id != item_dom_sid || props.font_size != item_fs || props.vertical_align != item_va)
+                        || dom_style_id != item_dom_sid
+                        || (props.font_size != item_fs && (dom_style_id == STYLE_NONE || dom_style_id != item_dom_sid))
+                        || props.vertical_align != item_va)
                     {
                         pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                         item_start_x = pen_x
@@ -18796,11 +18833,49 @@ priv fn grid_expand_fr_tracks(
             break
         }
     }
+    // Blink LayoutUnit (1/64 CSS px) remainder-preserving fr distribution so e.g. 2 equal
+    // tracks across an odd number of LayoutUnits split floor / ceil (matching Blink Grid).
+    let rem_flex = 0.0
+    let rem_leftover = avail_space - total_gaps
+    let unfrozen_cnt: u64 = 0u64
     for i in 0..n {
-        if !collapsed[i] && is_fr[i] {
-            let cand = std.f64.max(0.0, fr_vals[i]) * fr_size
-            if cand > sizes[i] {
-                sizes[i] = cand
+        if collapsed[i] { continue }
+        if frozen[i] {
+            rem_leftover = rem_leftover - sizes[i]
+        } else {
+            rem_flex = rem_flex + std.f64.max(0.0, fr_vals[i])
+            unfrozen_cnt += 1u64
+        }
+    }
+    if unfrozen_cnt >= 2u64 && rem_flex >= 1.0 && rem_leftover > 0.0 {
+        let rem_lu = std.f64.round(rem_leftover * (64.0 / 0.75)).to_i64()
+        let left_lu = rem_lu
+        let left_fr = rem_flex
+        let seen_u: u64 = 0u64
+        for i in 0..n {
+            if !collapsed[i] && !frozen[i] {
+                seen_u += 1u64
+                let fv = std.f64.max(0.0, fr_vals[i])
+                let share_lu = if seen_u == unfrozen_cnt || left_fr <= fv {
+                    left_lu
+                } else {
+                    std.f64.floor((left_lu.to_f64() * fv) / left_fr).to_i64()
+                }
+                left_lu = left_lu - share_lu
+                left_fr = left_fr - fv
+                let cand = share_lu.to_f64() * (0.75 / 64.0)
+                if cand > sizes[i] {
+                    sizes[i] = cand
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            if !collapsed[i] && is_fr[i] {
+                let cand = std.f64.max(0.0, fr_vals[i]) * fr_size
+                if cand > sizes[i] {
+                    sizes[i] = cand
+                }
             }
         }
     }

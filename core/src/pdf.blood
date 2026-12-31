@@ -251,6 +251,33 @@ priv fn push_rgb_triplet(mut b: std.bytes.Bytes, c: Color) -> () {
     push_color_comp(mut b, c.b)
 }
 
+priv fn push_color_comp_4(mut b: std.bytes.Bytes, c: u8) -> () {
+    if c == 0u8 {
+        b.push_byte(48u8)
+        return
+    }
+    if c == 255u8 {
+        b.push_byte(49u8)
+        return
+    }
+    let frac = ((c.to_u32() * 10000u32 + 127u32) / 255u32).to_u64()
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    let buf: [u8; 6] = [48u8, 46u8, (48u64 + d1).to_u8(), (48u64 + d2).to_u8(), (48u64 + d3).to_u8(), (48u64 + d4).to_u8()]
+    let len: u64 = if d4 > 0u64 { 6u64 } else if d3 > 0u64 { 5u64 } else if d2 > 0u64 { 4u64 } else { 3u64 }
+    b.push_bytes(buf[0..len])
+}
+
+priv fn push_rgb_triplet_4(mut b: std.bytes.Bytes, c: Color) -> () {
+    push_color_comp_4(mut b, c.r)
+    b.push_byte(32u8)
+    push_color_comp_4(mut b, c.g)
+    b.push_byte(32u8)
+    push_color_comp_4(mut b, c.b)
+}
+
 priv fn push_u64_padded10(mut b: std.bytes.Bytes, val: u64) -> () {
     let digits: [u8; 10] = [48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
     let v = val
@@ -969,11 +996,24 @@ priv fn emit_grad_fn2_obj(mut w: PdfWriter, c0_in: Color, c1_in: Color, is_alpha
     // neighbor's straight RGB constant while the /SMask ramps alpha smoothly to 0.
     let c0 = if !is_alpha && c0_in.a == 0u8 && c1_in.a > 0u8 { c1_in } else { c0_in }
     let c1 = if !is_alpha && c1_in.a == 0u8 && c0_in.a > 0u8 { c0_in } else { c1_in }
+    let use_prec4 = !is_alpha && !(c0.r == c1.r && c0.g == c1.g && c0.b == c1.b)
     let fb = std.bytes.Bytes.new()
     fb.push_str("<< /FunctionType 2 /Domain [0 1] /C0 [")
-    if is_alpha { push_color_comp(mut fb, c0.a) } else { push_rgb_triplet(mut fb, c0) }
+    if is_alpha {
+        push_color_comp_4(mut fb, c0.a)
+    } else if use_prec4 {
+        push_rgb_triplet_4(mut fb, c0)
+    } else {
+        push_rgb_triplet(mut fb, c0)
+    }
     fb.push_str("] /C1 [")
-    if is_alpha { push_color_comp(mut fb, c1.a) } else { push_rgb_triplet(mut fb, c1) }
+    if is_alpha {
+        push_color_comp_4(mut fb, c1.a)
+    } else if use_prec4 {
+        push_rgb_triplet_4(mut fb, c1)
+    } else {
+        push_rgb_triplet(mut fb, c1)
+    }
     fb.push_str("] /N 1 >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move fb))
 }
@@ -1554,45 +1594,50 @@ priv fn push_point(mut s: std.bytes.Bytes, x: f64, y: f64) -> () {
     push_num(mut s, y)
 }
 
-priv fn push_elliptical_arc_cubics(
-    mut s: std.bytes.Bytes,
-    cx: f64,
-    cy: f64,
-    rx: f64,
-    ry: f64,
-    a0: f64,
-    a1: f64,
-) -> () {
-    let rmax = std.f64.max(rx, ry)
-    let segs: u64 = if rmax <= 3.5 { 1u64 } else if rmax <= 8.0 { 2u64 } else { 4u64 }
-    let da = (a1 - a0) / segs.to_f64()
-    let q = da * 0.25
-    let k = (4.0 / 3.0) * (std.f64.sin(q) / std.f64.cos(q))
-    for i in 0..segs {
-        let t0 = a0 + da * i.to_f64()
-        let t1 = t0 + da
-        let c0 = std.f64.cos(t0)
-        let s0 = std.f64.sin(t0)
-        let c1 = std.f64.cos(t1)
-        let s1 = std.f64.sin(t1)
-        let x0 = cx + rx * c0
-        let y0 = cy + ry * s0
-        let x3 = cx + rx * c1
-        let y3 = cy + ry * s1
-        let x1 = x0 - k * rx * s0
-        let y1 = y0 + k * ry * c0
-        let x2 = x3 + k * rx * s1
-        let y2 = y3 - k * ry * c1
-        push_point(mut s, x1, y1)
-        s.push_byte(32u8)
-        push_point(mut s, x2, y2)
-        s.push_byte(32u8)
-        push_point(mut s, x3, y3)
-        s.push_str(" c\n")
-    }
+// Subdivide a 90-degree elliptical corner into 4 cubic Bezier arcs (22.5 deg each,
+// matching Skia's exact SkRRect PDF emission so Poppler never flattens small-radius corners
+// into visible octagons). Start point is C + A, end point is C + B.
+priv fn push_quarter_arc_4(mut s: std.bytes.Bytes, cx: f64, cy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> () {
+    let k = 0.1313218561
+    let c1 = 0.9238795325
+    let s1 = 0.3826834324
+    let c2 = 0.7071067812
+    let ks1 = k * s1
+    let kc1 = k * c1
+    let kc2 = k * c2
+
+    // Seg 0: (1, 0) -> (c1, s1)
+    push_point(mut s, cx + ax + k * bx, cy + ay + k * by); s.push_byte(32u8)
+    push_point(mut s, cx + (c1 + ks1) * ax + (s1 - kc1) * bx, cy + (c1 + ks1) * ay + (s1 - kc1) * by); s.push_byte(32u8)
+    push_point(mut s, cx + c1 * ax + s1 * bx, cy + c1 * ay + s1 * by); s.push_str(" c\n")
+
+    // Seg 1: (c1, s1) -> (c2, c2)
+    push_point(mut s, cx + (c1 - ks1) * ax + (s1 + kc1) * bx, cy + (c1 - ks1) * ay + (s1 + kc1) * by); s.push_byte(32u8)
+    push_point(mut s, cx + (c2 + kc2) * ax + (c2 - kc2) * bx, cy + (c2 + kc2) * ay + (c2 - kc2) * by); s.push_byte(32u8)
+    push_point(mut s, cx + c2 * ax + c2 * bx, cy + c2 * ay + c2 * by); s.push_str(" c\n")
+
+    // Seg 2: (c2, c2) -> (s1, c1)
+    push_point(mut s, cx + (c2 - kc2) * ax + (c2 + kc2) * bx, cy + (c2 - kc2) * ay + (c2 + kc2) * by); s.push_byte(32u8)
+    push_point(mut s, cx + (s1 + kc1) * ax + (c1 - ks1) * bx, cy + (s1 + kc1) * ay + (c1 - ks1) * by); s.push_byte(32u8)
+    push_point(mut s, cx + s1 * ax + c1 * bx, cy + s1 * ay + c1 * by); s.push_str(" c\n")
+
+    // Seg 3: (s1, c1) -> (0, 1)
+    push_point(mut s, cx + (s1 - kc1) * ax + (c1 + ks1) * bx, cy + (s1 - kc1) * ay + (c1 + ks1) * by); s.push_byte(32u8)
+    push_point(mut s, cx + k * ax + bx, cy + k * ay + by); s.push_byte(32u8)
+    push_point(mut s, cx + bx, cy + by); s.push_str(" c\n")
 }
 
-priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: CornerRadii, page_h: f64) -> () {
+priv fn push_quarter_arc_1(mut s: std.bytes.Bytes, cx: f64, cy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> () {
+    let k = 0.5522847498
+    push_point(mut s, cx + ax + bx * k, cy + ay + by * k)
+    s.push_byte(32u8)
+    push_point(mut s, cx + bx + ax * k, cy + by + ay * k)
+    s.push_byte(32u8)
+    push_point(mut s, cx + bx, cy + by)
+    s.push_str(" c\n")
+}
+
+priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: CornerRadii, page_h: f64, subdivide: bool = true) -> () {
     let x = rect.x
     let y_bot = page_h - rect.y - rect.h
     let w = rect.w
@@ -1651,28 +1696,44 @@ priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: Corner
     s.push_str(" l\n")
     // Top-right corner
     if rtr_x > 0.0 && rtr_y > 0.0 {
-        push_elliptical_arc_cubics(mut s, x1 - rtr_x, y1 - rtr_y, rtr_x, rtr_y, std.f64.PI * 0.5, 0.0)
+        if subdivide {
+            push_quarter_arc_4(mut s, x1 - rtr_x, y1 - rtr_y, 0.0, rtr_y, rtr_x, 0.0)
+        } else {
+            push_quarter_arc_1(mut s, x1 - rtr_x, y1 - rtr_y, 0.0, rtr_y, rtr_x, 0.0)
+        }
     }
     // Right edge: down to (x1, y0 + rbr_y)
     push_point(mut s, x1, y0 + rbr_y)
     s.push_str(" l\n")
     // Bottom-right corner
     if rbr_x > 0.0 && rbr_y > 0.0 {
-        push_elliptical_arc_cubics(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, rbr_y, 0.0, -std.f64.PI * 0.5)
+        if subdivide {
+            push_quarter_arc_4(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, 0.0, 0.0, -rbr_y)
+        } else {
+            push_quarter_arc_1(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, 0.0, 0.0, -rbr_y)
+        }
     }
     // Bottom edge: left to (x0 + rbl_x, y0)
     push_point(mut s, x0 + rbl_x, y0)
     s.push_str(" l\n")
     // Bottom-left corner
     if rbl_x > 0.0 && rbl_y > 0.0 {
-        push_elliptical_arc_cubics(mut s, x0 + rbl_x, y0 + rbl_y, rbl_x, rbl_y, -std.f64.PI * 0.5, -std.f64.PI)
+        if subdivide {
+            push_quarter_arc_4(mut s, x0 + rbl_x, y0 + rbl_y, 0.0, -rbl_y, -rbl_x, 0.0)
+        } else {
+            push_quarter_arc_1(mut s, x0 + rbl_x, y0 + rbl_y, 0.0, -rbl_y, -rbl_x, 0.0)
+        }
     }
     // Left edge: up to (x0, y1 - rtl_y). At a square corner `h` draws it, since a closing
     // segment without length would leave the corner of a stroke unjoined.
     if rtl_x > 0.0 && rtl_y > 0.0 {
         push_point(mut s, x0, y1 - rtl_y)
         s.push_str(" l\n")
-        push_elliptical_arc_cubics(mut s, x0 + rtl_x, y1 - rtl_y, rtl_x, rtl_y, std.f64.PI, std.f64.PI * 0.5)
+        if subdivide {
+            push_quarter_arc_4(mut s, x0 + rtl_x, y1 - rtl_y, -rtl_x, 0.0, 0.0, rtl_y)
+        } else {
+            push_quarter_arc_1(mut s, x0 + rtl_x, y1 - rtl_y, -rtl_x, 0.0, 0.0, rtl_y)
+        }
     }
     s.push_str("h\n")
 }
@@ -1966,7 +2027,7 @@ priv fn emit_fill_rect_solid(
     } else {
         set_fill_rgb_tracked(mut st, mut s, color)
     }
-    push_rounded_rect_path(mut s, rect, radii, page_h)
+    push_rounded_rect_path(mut s, rect, radii, page_h, color.a >= 28u8)
     s.push_str("f\n")
     if has_alpha {
         s.push_str("Q\n")
@@ -2763,14 +2824,6 @@ priv fn push_pdf_utf16be_hex(mut s: std.bytes.Bytes, text: str) -> () {
     s.push_byte(62u8) // '>'
 }
 
-priv fn f64_to_centi(v: f64) -> i64 {
-    if std.f64.is_nan(v) || std.f64.is_infinite(v) {
-        return 0i64
-    }
-    let sf = if v < 0.0 { v * 100.0 - 0.5 } else { v * 100.0 + 0.5 }
-    std.f64.max(-MAX_POS_MILLI / 10.0, std.f64.min(sf, MAX_POS_MILLI / 10.0)).to_i64()
-}
-
 priv fn emit_pos_marks_slice(
     mut st: PdfStreamState,
     mut s: std.bytes.Bytes,
@@ -2782,8 +2835,8 @@ priv fn emit_pos_marks_slice(
     s.reserve(n * 8u64)
     let i: u64 = 0u64
     while i + 2u64 < n {
-        let xm = f64_to_centi(run_x + marks[i].to_f64()) * 100i64
-        let ym = f64_to_centi(base_pdf_y + marks[i + 1u64].to_f64()) * 100i64
+        let xm = f64_to_10k(run_x + marks[i].to_f64())
+        let ym = f64_to_10k(base_pdf_y + marks[i + 1u64].to_f64())
         push_num_10k(mut s, xm - st.tx_m)
         s.push_byte(32u8)
         push_num_10k(mut s, ym - st.ty_m)
@@ -2839,6 +2892,247 @@ priv fn push_raw_font_path_ops(mut s: std.bytes.Bytes, ops: [PathOp]) -> () {
     }
 }
 
+priv struct T3Seg {
+    is_cubic: bool
+    x0: f64, y0: f64
+    x1: f64, y1: f64
+    x2: f64, y2: f64
+    x3: f64, y3: f64
+}
+
+priv struct T3OffSeg {
+    is_cubic: bool
+    qx0: f64, qy0: f64
+    qx1: f64, qy1: f64
+    qx2: f64, qy2: f64
+    qx3: f64, qy3: f64
+    t0x: f64, t0y: f64
+    t3x: f64, t3y: f64
+    n0x: f64, n0y: f64
+    n3x: f64, n3y: f64
+    px3: f64, py3: f64
+}
+
+priv fn t3_norm2(dx: f64, dy: f64) -> (f64, f64) {
+    let l = std.f64.sqrt(dx * dx + dy * dy)
+    if l > 1.0e-6 { (dx / l, dy / l) } else { (0.0, 0.0) }
+}
+
+priv fn t3_rev_seg(sg: T3Seg) -> T3Seg {
+    if !sg.is_cubic {
+        T3Seg { is_cubic: false, x0: sg.x3, y0: sg.y3, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: sg.x0, y3: sg.y0 }
+    } else {
+        T3Seg { is_cubic: true, x0: sg.x3, y0: sg.y3, x1: sg.x2, y1: sg.y2, x2: sg.x1, y2: sg.y1, x3: sg.x0, y3: sg.y0 }
+    }
+}
+
+priv fn t3_offset_cubic_one(sg: T3Seg, r: f64, sgn: f64) -> T3OffSeg {
+    let (t0x, t0y) = t3_norm2(sg.x1 - sg.x0, sg.y1 - sg.y0)
+    if t0x == 0.0 && t0y == 0.0 {
+        let (ax, ay) = t3_norm2(sg.x2 - sg.x0, sg.y2 - sg.y0)
+        t0x = ax; t0y = ay
+    }
+    if t0x == 0.0 && t0y == 0.0 {
+        let (ax, ay) = t3_norm2(sg.x3 - sg.x0, sg.y3 - sg.y0)
+        t0x = ax; t0y = ay
+    }
+    let (t3x, t3y) = t3_norm2(sg.x3 - sg.x2, sg.y3 - sg.y2)
+    if t3x == 0.0 && t3y == 0.0 {
+        let (ax, ay) = t3_norm2(sg.x3 - sg.x1, sg.y3 - sg.y1)
+        t3x = ax; t3y = ay
+    }
+    if t3x == 0.0 && t3y == 0.0 {
+        t3x = t0x; t3y = t0y
+    }
+    let dmx = 0.75 * (sg.x1 - sg.x0) + 1.5 * (sg.x2 - sg.x1) + 0.75 * (sg.x3 - sg.x2)
+    let dmy = 0.75 * (sg.y1 - sg.y0) + 1.5 * (sg.y2 - sg.y1) + 0.75 * (sg.y3 - sg.y2)
+    let (tmx, tmy) = t3_norm2(dmx, dmy)
+    if tmx == 0.0 && tmy == 0.0 { tmx = t0x; tmy = t0y }
+
+    let n0x = -sgn * t0y * r
+    let n0y = sgn * t0x * r
+    let n3x = -sgn * t3y * r
+    let n3y = sgn * t3x * r
+    let nmx = -sgn * tmy * r
+    let nmy = sgn * tmx * r
+
+    let qx0 = sg.x0 + n0x
+    let qy0 = sg.y0 + n0y
+    let qx3 = sg.x3 + n3x
+    let qy3 = sg.y3 + n3y
+    let mx = 0.125 * sg.x0 + 0.375 * sg.x1 + 0.375 * sg.x2 + 0.125 * sg.x3 + nmx
+    let my = 0.125 * sg.y0 + 0.375 * sg.y1 + 0.375 * sg.y2 + 0.125 * sg.y3 + nmy
+
+    let rhsx = (8.0 * mx - 4.0 * qx0 - 4.0 * qx3) / 3.0
+    let rhsy = (8.0 * my - 4.0 * qy0 - 4.0 * qy3) / 3.0
+    let det = -t0x * t3y + t0y * t3x
+    let qx1 = sg.x1 + (n0x + nmx) * 0.5
+    let qy1 = sg.y1 + (n0y + nmy) * 0.5
+    let qx2 = sg.x2 + (n3x + nmx) * 0.5
+    let qy2 = sg.y2 + (n3y + nmy) * 0.5
+    if std.f64.abs(det) > 0.02 {
+        let a = (-rhsx * t3y + rhsy * t3x) / det
+        let b = (t0x * rhsy - t0y * rhsx) / det
+        let orig_len = std.f64.sqrt((sg.x3 - sg.x0) * (sg.x3 - sg.x0) + (sg.y3 - sg.y0) * (sg.y3 - sg.y0)) + 1.0
+        if a >= -orig_len * 0.5 && b >= -orig_len * 0.5
+            && std.f64.abs(a) < orig_len * 3.0 && std.f64.abs(b) < orig_len * 3.0
+        {
+            qx1 = qx0 + a * t0x
+            qy1 = qy0 + a * t0y
+            qx2 = qx3 - b * t3x
+            qy2 = qy3 - b * t3y
+        }
+    }
+    T3OffSeg {
+        is_cubic: true, qx0, qy0, qx1, qy1, qx2, qy2, qx3, qy3,
+        t0x, t0y, t3x, t3y, n0x, n0y, n3x, n3y, px3: sg.x3, py3: sg.y3,
+    }
+}
+
+priv fn t3_emit_ribbon_side(mut cs: std.bytes.Bytes, segs: [T3Seg], r: f64, sgn: f64) -> () {
+    let osegs: Vec<T3OffSeg> = Vec.with_capacity<T3OffSeg>(segs.len())
+    for i in 0..segs.len() {
+        let sg = segs[i]
+        if !sg.is_cubic {
+            let (tx, ty) = t3_norm2(sg.x3 - sg.x0, sg.y3 - sg.y0)
+            if tx == 0.0 && ty == 0.0 { continue }
+            let nx = -sgn * ty * r
+            let ny = sgn * tx * r
+            osegs.push(T3OffSeg {
+                is_cubic: false,
+                qx0: sg.x0 + nx, qy0: sg.y0 + ny,
+                qx1: 0.0, qy1: 0.0, qx2: 0.0, qy2: 0.0,
+                qx3: sg.x3 + nx, qy3: sg.y3 + ny,
+                t0x: tx, t0y: ty, t3x: tx, t3y: ty,
+                n0x: nx, n0y: ny, n3x: nx, n3y: ny,
+                px3: sg.x3, py3: sg.y3,
+            })
+        } else {
+            osegs.push(t3_offset_cubic_one(sg, r, sgn))
+        }
+    }
+    let ne = osegs.len()
+    if ne == 0u64 { return }
+    push_num(mut cs, osegs[0].qx0); cs.push_byte(32u8); push_num(mut cs, osegs[0].qy0); cs.push_str(" m\n")
+    for i in 0..ne {
+        let s1 = osegs[i]
+        if !s1.is_cubic {
+            push_num(mut cs, s1.qx3); cs.push_byte(32u8); push_num(mut cs, s1.qy3); cs.push_str(" l\n")
+        } else {
+            push_num(mut cs, s1.qx1); cs.push_byte(32u8); push_num(mut cs, s1.qy1); cs.push_byte(32u8)
+            push_num(mut cs, s1.qx2); cs.push_byte(32u8); push_num(mut cs, s1.qy2); cs.push_byte(32u8)
+            push_num(mut cs, s1.qx3); cs.push_byte(32u8); push_num(mut cs, s1.qy3); cs.push_str(" c\n")
+        }
+        let s2 = osegs[if i + 1u64 < ne { i + 1u64 } else { 0u64 }]
+        let cross = s1.t3x * s2.t0y - s1.t3y * s2.t0x
+        let convex = if sgn > 0.0 { cross < -1.0e-4 } else { cross > 1.0e-4 }
+        let concave = if sgn > 0.0 { cross > 1.0e-4 } else { cross < -1.0e-4 }
+        if convex {
+            let denom = r * r + s1.n3x * s2.n0x + s1.n3y * s2.n0y
+            if denom > 1.0e-4 {
+                let sc = (r * r) / denom
+                let mx = (s1.n3x + s2.n0x) * sc
+                let my = (s1.n3y + s2.n0y) * sc
+                if mx * mx + my * my <= 16.0 * r * r {
+                    push_num(mut cs, s1.px3 + mx); cs.push_byte(32u8); push_num(mut cs, s1.py3 + my); cs.push_str(" l\n")
+                }
+            }
+            push_num(mut cs, s2.qx0); cs.push_byte(32u8); push_num(mut cs, s2.qy0); cs.push_str(" l\n")
+        } else if concave {
+            push_num(mut cs, s1.px3); cs.push_byte(32u8); push_num(mut cs, s1.py3); cs.push_str(" l\n")
+            push_num(mut cs, s2.qx0); cs.push_byte(32u8); push_num(mut cs, s2.qy0); cs.push_str(" l\n")
+        } else {
+            let dx = s2.qx0 - s1.qx3
+            let dy = s2.qy0 - s1.qy3
+            if dx * dx + dy * dy > 0.01 {
+                push_num(mut cs, s2.qx0); cs.push_byte(32u8); push_num(mut cs, s2.qy0); cs.push_str(" l\n")
+            }
+        }
+    }
+    cs.push_str("h\n")
+}
+
+// Expand a TrueType glyph outline by r = 15.625 font units (31.25/2 = 1/64 em each side)
+// into a single-pass non-zero fill (`f`) matching Chrome/Skia's SkStroke + original union.
+priv fn push_type3_emboldened_fill(mut cs: std.bytes.Bytes, ops: [PathOp], r: f64) -> () {
+    let contours: Vec<Vec<T3Seg>> = []
+    let cur: Vec<T3Seg> = []
+    let sx = 0.0
+    let sy = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    let has_cur = false
+    for i in 0..ops.len() {
+        match ops[i] {
+            PathOp.MoveTo { x, y } => {
+                if !cur.is_empty() {
+                    contours.push(move cur)
+                    cur = []
+                }
+                sx = x; sy = y; cx = x; cy = y; has_cur = true
+            }
+            PathOp.LineTo { x, y } => {
+                if has_cur && ((x - cx) * (x - cx) + (y - cy) * (y - cy)) > 1.0e-8 {
+                    cur.push(T3Seg { is_cubic: false, x0: cx, y0: cy, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: x, y3: y })
+                }
+                cx = x; cy = y
+            }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                if has_cur {
+                    cur.push(T3Seg { is_cubic: true, x0: cx, y0: cy, x1, y1, x2, y2, x3: x, y3: y })
+                }
+                cx = x; cy = y
+            }
+            PathOp.Close => {
+                if has_cur && ((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy)) > 1.0e-8 {
+                    cur.push(T3Seg { is_cubic: false, x0: cx, y0: cy, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: sx, y3: sy })
+                }
+                if !cur.is_empty() {
+                    contours.push(move cur)
+                    cur = []
+                }
+                has_cur = false
+            }
+        }
+    }
+    if !cur.is_empty() { contours.push(move cur) }
+
+    let total_area = 0.0
+    let c_areas: Vec<f64> = Vec.with_capacity<f64>(contours.len())
+    for ci in 0..contours.len() {
+        let a = 0.0
+        for si in 0..contours[ci].len() {
+            let sg = contours[ci][si]
+            a += sg.x0 * sg.y3 - sg.x3 * sg.y0
+        }
+        c_areas.push(a)
+        total_area += a
+    }
+    let want_cw = total_area <= 0.0
+    let sgn_out = if want_cw { 1.0 } else { -1.0 }
+
+    for ci in 0..contours.len() {
+        let a = c_areas[ci]
+        let same_dir = (want_cw && a <= 0.0) || (!want_cw && a >= 0.0)
+        let n = contours[ci].len()
+        let reversed: Vec<T3Seg> = Vec.with_capacity<T3Seg>(n)
+        let ri = n
+        while ri > 0u64 {
+            ri -= 1u64
+            reversed.push(t3_rev_seg(contours[ci][ri]))
+        }
+        if same_dir {
+            t3_emit_ribbon_side(mut cs, contours[ci].view_of(), r, sgn_out)
+            t3_emit_ribbon_side(mut cs, reversed.view_of(), r, sgn_out)
+        } else {
+            t3_emit_ribbon_side(mut cs, reversed.view_of(), r, sgn_out)
+            t3_emit_ribbon_side(mut cs, contours[ci].view_of(), r, sgn_out)
+        }
+    }
+    push_raw_font_path_ops(mut cs, ops)
+    cs.push_str("f\n")
+}
+
 priv fn emit_type3_charproc(mut w: PdfWriter, g: Type3GlyphDef, compress: bool) -> u32 {
     let cs = std.bytes.Bytes.new()
     cs.push_i64(g.width_1000.to_i64())
@@ -2852,9 +3146,7 @@ priv fn emit_type3_charproc(mut w: PdfWriter, g: Type3GlyphDef, compress: bool) 
     cs.push_i64(g.bbox_max_y.to_i64())
     cs.push_str(" d1\n")
     if !g.ops.is_empty() {
-        cs.push_str("31.25 w 1 j\n")
-        push_raw_font_path_ops(mut cs, g.ops.view_of())
-        cs.push_str("B\n")
+        push_type3_emboldened_fill(mut cs, g.ops.view_of(), 15.625)
     }
     pdf_add_stream_object(mut w, "", cs.view_of(), compress)
 }
@@ -3192,8 +3484,8 @@ priv fn emit_type3_text_run(
         let mi = 0u64
         let mc_idx = 0u64
         while mi + 2u64 < run.y_offsets.len() && mc_idx < run.t3_mark_codes.len() {
-            let xm = f64_to_centi(run.x + run.y_offsets[mi].to_f64()) * 100i64
-            let ym = f64_to_centi(base_pdf_y + run.y_offsets[mi + 1u64].to_f64()) * 100i64
+            let xm = f64_to_10k(run.x + run.y_offsets[mi].to_f64())
+            let ym = f64_to_10k(base_pdf_y + run.y_offsets[mi + 1u64].to_f64())
             push_num_10k(mut s, xm - tx_m)
             s.push_byte(32u8)
             push_num_10k(mut s, ym - ty_m)

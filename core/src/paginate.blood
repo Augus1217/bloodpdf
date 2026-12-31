@@ -1260,7 +1260,8 @@ priv fn flush_ready_pages(
                 || canvas_needs_writer
                 || fn_needs_writer
                 || margin_boxes_need_writer(p.pages[pg_u].spec)
-                || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
+                || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32)
+                || box_tree_has_synth_bold(boxes.view_of(), p.run_pool, 0u32))
         p.stream_cmds.truncate(0u64)
         let saved_runs = p.run_pool.len()
         let saved_extras = p.extras.len()
@@ -9577,7 +9578,26 @@ priv fn emit_curved_border_miter_side(
     if side.width <= 0.0 || side.style == BorderStyle.None || side.style == BorderStyle.Hidden || side.color.is_transparent() {
         return
     }
-    if side.style == BorderStyle.Solid || pts.is_empty() {
+    if side.style == BorderStyle.Solid {
+        if pts.is_empty() {
+            emit_border_miter_side(mut cmds, side, pts, lx1, ly1, lx2, ly2)
+            return
+        }
+        // Match Chrome/Skia: clip to the side miter polygon and fill the axis-aligned
+        // outer box rectangle (`re f`) so Poppler snaps straight outer edges identically.
+        let sops: Vec<PathOp> = Vec.with_capacity<PathOp>(pts.len() + 1u64)
+        sops.push(PathOp.MoveTo { x: pts[0].0, y: pts[0].1 })
+        for i in 1..pts.len() {
+            sops.push(PathOp.LineTo { x: pts[i].0, y: pts[i].1 })
+        }
+        sops.push(PathOp.Close)
+        cmds.push(DrawCommand.SaveState)
+        cmds.push(DrawCommand.ClipPath { ops: move sops, fill_rule: FillRule.NonZero })
+        cmds.push(DrawCommand.FillRect { rect: outer_rect, radii: CornerRadii.zero(), color: side.color })
+        cmds.push(DrawCommand.RestoreState)
+        return
+    }
+    if pts.is_empty() {
         emit_border_miter_side(mut cmds, side, pts, lx1, ly1, lx2, ly2)
         return
     }
@@ -9727,6 +9747,7 @@ priv fn paint_borders_sides(
     border_bottom_in: BorderSide,
     border_left_in: BorderSide,
     prefer_filled_sharp: bool = false,
+    clip_r: Option<Rect> = .None,
 ) -> () {
     let border_top = clamp_border_side(border_top_in)
     let border_right = clamp_border_side(border_right_in)
@@ -9849,7 +9870,26 @@ priv fn paint_borders_sides(
             inner_r,
         )
         let ring_ops: Vec<PathOp> = []
-        push_rounded_rect_path_ops(mut ring_ops, rect, r_out)
+        let outer_ring_clipped = if clip_r is .Some(cr)
+            && (rect.x < cr.x - 0.001 || rect.y < cr.y - 0.001
+                || rect.x + rect.w > cr.x + cr.w + 0.001 || rect.y + rect.h > cr.y + cr.h + 0.001)
+        {
+            let cx0 = std.f64.max(rect.x, cr.x)
+            let cy0 = std.f64.max(rect.y, cr.y)
+            let cx1 = std.f64.min(rect.x + rect.w, cr.x + cr.w)
+            let cy1 = std.f64.min(rect.y + rect.h, cr.y + cr.h)
+            if cx1 > cx0 && cy1 > cy0 {
+                ring_ops.push(PathOp.MoveTo { x: cx1, y: cy0 })
+                ring_ops.push(PathOp.LineTo { x: cx0, y: cy0 })
+                ring_ops.push(PathOp.LineTo { x: cx0, y: cy1 })
+                ring_ops.push(PathOp.LineTo { x: cx1, y: cy1 })
+                ring_ops.push(PathOp.Close)
+                true
+            } else { false }
+        } else { false }
+        if !outer_ring_clipped {
+            push_rounded_rect_path_ops(mut ring_ops, rect, r_out)
+        }
         if inner_w > 0.0 && inner_h > 0.0 {
             push_rounded_rect_path_ops(mut ring_ops, inner_r, r_in)
         }
@@ -12589,10 +12629,48 @@ priv fn run_paint_stack(
                             }
                         }
                     } else {
-                        paint_background_fill(
-                            mut cmds, b, style_pool, extras.view_of(), box_paint_raw, edges, origin,
-                            radii, bg_r, bg_rad, is_collapsed_table,
-                        )
+                        let st_bg = style_pool.styles[sid]
+                        let bt_u = clamp_border_side(st_bg.border_top)
+                        let br_u = clamp_border_side(st_bg.border_right)
+                        let bb_u = clamp_border_side(st_bg.border_bottom)
+                        let bl_u = clamp_border_side(st_bg.border_left)
+                        let alpha_rrect_group = own_decorations && !is_collapsed_cell && !is_collapsed_table
+                            && !is_table_part && !has_fs_gap && paint_r.w > 0.0 && paint_r.h > 0.0
+                            && !radii.is_zero()
+                            && st_bg.background_color.a > 0u8 && st_bg.background_color.a < 255u8
+                            && st_bg.background_gradient.is_none() && st_bg.background_radial_gradient.is_none()
+                            && st_bg.background_image_url.is_empty() && st_bg.box_shadows.is_empty()
+                            && st_bg.background_clip == BackgroundClip.BorderBox
+                            && st_bg.border_image_gradient.is_none()
+                            && borders_sides_are_uniform(bt_u, br_u, bb_u, bl_u)
+                            && bt_u.style == BorderStyle.Solid
+                            && bt_u.width > 0.0 && bt_u.color.a > 0u8 && bt_u.color.a < 255u8
+                        if alpha_rrect_group {
+                            // Blink/Skia wraps a rounded box with both semi-transparent background
+                            // and semi-transparent border in a clipped isolated transparency group
+                            // using an even-odd border ring fill.
+                            let r_out = clamp_radii_to_rect(radii, paint_r)
+                            let bw = bt_u.width
+                            let inner_r = Rect {
+                                x: paint_r.x + bw, y: paint_r.y + bw,
+                                w: std.f64.max(0.0, paint_r.w - bw * 2.0),
+                                h: std.f64.max(0.0, paint_r.h - bw * 2.0),
+                            }
+                            let r_in = clamp_radii_to_rect(shrink_radii(r_out, bw), inner_r)
+                            cmds.push(DrawCommand.SaveState)
+                            cmds.push(DrawCommand.ClipRect { rect: paint_r, radii: r_out })
+                            cmds.push(DrawCommand.BeginOpacityGroup { alpha: 1.0 })
+                            cmds.push(DrawCommand.FillRect { rect: paint_r, radii: CornerRadii.zero(), color: st_bg.background_color })
+                            emit_rounded_ring_fill(mut cmds, paint_r, r_out, inner_r, r_in, bt_u.color)
+                            cmds.push(DrawCommand.EndOpacityGroup)
+                            cmds.push(DrawCommand.RestoreState)
+                            own_decorations = false
+                        } else {
+                            paint_background_fill(
+                                mut cmds, b, style_pool, extras.view_of(), box_paint_raw, edges, origin,
+                                radii, bg_r, bg_rad, is_collapsed_table,
+                            )
+                        }
                     }
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         // PNT-06: Inset box-shadow clips strictly to the rounded padding-box!
@@ -12687,7 +12765,7 @@ priv fn run_paint_stack(
                     } else {
                         paint_borders_sides(
                             mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left,
-                            pushed_transform && !is_pure_translate,
+                            pushed_transform && !is_pure_translate, .Some(box_clip),
                         )
                     }
                     // F-PNT-2: border-image linear-gradient with CSS 9-slice support.
@@ -14053,6 +14131,38 @@ priv fn paginate_into_builders_impl(
         running_elements: move p.running_elements
         anchor_pages: move anchor_pages
     }
+}
+
+priv fn box_tree_has_synth_bold(
+    boxes: [LayoutBox],
+    run_pool: TextRunPool,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_PAGINATE_DEPTH {
+        return false
+    }
+    for i in 0..boxes.len() {
+        let rl = boxes[i].run_len.to_u64()
+        if rl > 0u64 {
+            let rs = boxes[i].run_start.to_u64()
+            for k in 0..rl {
+                let r_idx = rs + k
+                if r_idx < run_pool.len() {
+                    let rc = run_pool.get(r_idx)
+                    let rst = run_pool.get_run_style(rc.run_style_idx)
+                    if (rst.flags & COMPACT_RUN_FLAG_SYNTH_BOLD) != 0u16 {
+                        return true
+                    }
+                }
+            }
+        }
+        if !boxes[i].children.is_empty()
+            && box_tree_has_synth_bold(boxes[i].children.view_of(), run_pool, depth + 1u32)
+        {
+            return true
+        }
+    }
+    false
 }
 
 priv fn box_tree_needs_writer_objects(

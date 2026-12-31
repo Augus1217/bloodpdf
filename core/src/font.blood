@@ -4927,6 +4927,43 @@ priv fn font_shape_devanagari_cluster(
     for k in c_start..c_end {
         let cp = cps[k]
         let is_z = cp == 0x200Cu32 || cp == 0x200Du32
+        let smask = if track_src { 1u32 << (k - c_start).to_u32() } else { 0u32 }
+        // HarfBuzz Indic decomposition for two-part Devanagari matras (o-matra U+094B -> aa + e,
+        // au-matra U+094C -> aa + ai) so GSUB abvs can ligate e/ai with anusvara/chandrabindu (e.g. रों).
+        let split_second: u32 = if cp == 0x094Bu32 { 0x0947u32 } else if cp == 0x094Cu32 { 0x0948u32 } else { 0u32 }
+        if split_second != 0u32 {
+            let g_aa = ttf_cmap_lookup(ttf, 0x093Eu32)
+            let g_top = ttf_cmap_lookup(ttf, split_second)
+            if g_aa != 0u16 && g_top != 0u16 {
+                cl.push(ShapedGlyphItem {
+                    orig_gid: g_aa
+                    to_uni_cp: 0x093Eu32
+                    is_mark: false
+                    is_space: false
+                    has_gpos: false
+                    lig_comp_idx: 0u8
+                    feat_mask: 0u8
+                    x_off_1000: 0.0f32
+                    y_off_1000: 0.0f32
+                    src_mask: smask
+                    src_base: c_start.to_u32()
+                })
+                cl.push(ShapedGlyphItem {
+                    orig_gid: g_top
+                    to_uni_cp: split_second
+                    is_mark: true
+                    is_space: false
+                    has_gpos: false
+                    lig_comp_idx: 0u8
+                    feat_mask: 0u8
+                    x_off_1000: 0.0f32
+                    y_off_1000: 0.0f32
+                    src_mask: 0u32
+                    src_base: c_start.to_u32()
+                })
+                continue
+            }
+        }
         cl.push(ShapedGlyphItem {
             orig_gid: ttf_cmap_lookup(ttf, cp)
             to_uni_cp: cp
@@ -4937,7 +4974,7 @@ priv fn font_shape_devanagari_cluster(
             feat_mask: 0u8
             x_off_1000: 0.0f32
             y_off_1000: 0.0f32
-            src_mask: if track_src { 1u32 << (k - c_start).to_u32() } else { 0u32 }
+            src_mask: smask
             src_base: c_start.to_u32()
         })
     }
@@ -5878,6 +5915,12 @@ priv fn font_word_cache_lookup(entry: RegisteredTtf, text: str, s: u64, e: u64) 
     hit
 }
 
+priv fn is_rtl_script_kern_cp(cp: u32) -> bool {
+    (cp >= 0x0590u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB1Du32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+}
+
 // (advances in font units, kerning per 1000 em, base glyph count) of shaped glyphs
 priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f64, f64, u16) {
     let has_k = ttf.has_kern
@@ -5886,11 +5929,13 @@ priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f6
     let base_cnt: u16 = 0u16
     let prev_g: u16 = 0u16
     let prev_m: u8 = 0u8
+    let prev_cp: u32 = 0u32
     let has_pg = false
     for i in 0..items.len() {
         if !items[i].is_mark {
             if has_pg && has_k {
                 let both_rtl = (prev_m & 0x80u8) != 0 && (items[i].feat_mask & 0x80u8) != 0
+                    && (is_rtl_script_kern_cp(prev_cp) || is_rtl_script_kern_cp(items[i].to_uni_cp))
                 k1000 += if both_rtl {
                     ttf_kerning_1000(ttf, items[i].orig_gid, prev_g)
                 } else {
@@ -5901,6 +5946,7 @@ priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f6
             base_cnt += 1u16
             prev_g = items[i].orig_gid
             prev_m = items[i].feat_mask
+            prev_cp = items[i].to_uni_cp
             has_pg = true
         }
     }
@@ -6435,7 +6481,14 @@ priv fn font_emit_p2_marks(
         let target_x = if items[m].has_gpos {
             items[m].x_off_1000.to_f64()
         } else if ttf_glyph_bbox_x_center_1000(reg.ttfs[idx].ttf, og) is .Some(mcx) {
-            (base_adv * 0.5) - mcx
+            if raw_m == 0.0 && mcx < 0.0 {
+                // Zero-advance mark whose glyph outline hangs left of x=0 (e.g. Devanagari
+                // e-matra+anusvara U+0947+U+0902 after aa-matra U+093E): HarfBuzz draws it at
+                // pen_after_base (x_offset = 0) when GPOS has no anchor override.
+                base_adv
+            } else {
+                (base_adv * 0.5) - mcx
+            }
         } else if raw_m == 0.0 {
             base_adv
         } else {
@@ -6559,6 +6612,7 @@ pub fn FontRegistry.shape_run_into(
     let mark_y_tmp: Vec<f32> = []
     let width: f64 = 0.0
     let eff_font_size = font_size
+    let out_letter_spacing = letter_spacing
     let out_word_spacing = word_spacing
 
     if font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len() {
@@ -6610,6 +6664,7 @@ pub fn FontRegistry.shape_run_into(
             let pen_1000: f64 = 0.0
             let prev_vis_gid: u16 = 0u16
             let prev_vis_mask: u8 = 0u8
+            let prev_vis_cp: u32 = 0u32
             let has_prev_vis = false
 
             let has_pb = false
@@ -6646,6 +6701,7 @@ pub fn FontRegistry.shape_run_into(
 
                 let pk: f64 = if has_prev_vis && has_kern {
                     let both_rtl = (prev_vis_mask & 0x80u8) != 0 && (items[i].feat_mask & 0x80u8) != 0
+                        && (is_rtl_script_kern_cp(prev_vis_cp) || is_rtl_script_kern_cp(items[i].to_uni_cp))
                     if both_rtl {
                         ttf_kerning_1000(reg.ttfs[idx].ttf, items[i].orig_gid, prev_vis_gid)
                     } else {
@@ -6699,6 +6755,7 @@ pub fn FontRegistry.shape_run_into(
                     width += ttf_glyph_advance_raw(reg.ttfs[idx].ttf, items[i].orig_gid).to_f64() * adv_k + letter_spacing
                     prev_vis_gid = items[i].orig_gid
                     prev_vis_mask = items[i].feat_mask
+                    prev_vis_cp = items[i].to_uni_cp
                     has_prev_vis = true
                     i = m_end
                     continue
@@ -6764,6 +6821,7 @@ pub fn FontRegistry.shape_run_into(
                     + (if items[i].is_space { word_spacing } else { 0.0 })
                 prev_vis_gid = items[i].orig_gid
                 prev_vis_mask = items[i].feat_mask
+                prev_vis_cp = items[i].to_uni_cp
                 has_prev_vis = true
                 i = m_end
             }
@@ -6802,6 +6860,13 @@ pub fn FontRegistry.shape_run_into(
             let subpixel = !ligatures.enabled(letter_spacing) && eff_font_size > 0.0
             let em = if subpixel { font_subpixel_em(eff_font_size) } else { 0.0 }
             let glyph_count: u64 = 0
+            let hb_upem_i = reg.ttfs[idx].ttf.units_per_em.to_i64()
+            let hb_upem_f = reg.ttfs[idx].ttf.units_per_em.to_f64()
+            let hb_scale = if eff_font_size > 0.0 { std.f64.floor((eff_font_size / 0.75) * 65536.0 + 0.5).to_i64() } else { 0i64 }
+            let hb_ls_drift = if letter_spacing > 0.0 {
+                std.f64.floor((letter_spacing / 0.75) * 65536.0) * (0.75 / 65536.0) - letter_spacing
+            } else { 0.0 }
+            let hb_drift_pt = 0.0
             let bytes: [u8] = text
             font_set_ascii_advances(mut reg.ttfs[idx], eff_font_size, subpixel)
             let quick = eff_font_size > 0.0 && (!has_kern || !reg.ttfs[idx].ascii_kern.is_empty())
@@ -6830,6 +6895,12 @@ pub fn FontRegistry.shape_run_into(
                         glyph_count += 1u64
                         if has_any_kern {
                             pool.push_kern(if subpixel { entry.ascii_advances.correction[c] } else { 0.0f32 })
+                        }
+                        if hb_upem_i > 0i64 {
+                            let ra_i = ttf_glyph_advance_raw(entry.ttf, entry.ttf.ascii_gid[b0.to_u64()]).to_i64()
+                            let hb_adv = ((ra_i * hb_scale) / hb_upem_i).to_f64() * (0.75 / 65536.0)
+                            let pdf_adv = (ra_i.to_f64() * eff_font_size) / hb_upem_f
+                            hb_drift_pt += (hb_adv - pdf_adv) + hb_ls_drift
                         }
                         width += entry.ascii_advances.points[c] + letter_spacing
                         prev_orig_gid = entry.ttf.ascii_gid[b0.to_u64()]
@@ -6935,11 +7006,20 @@ pub fn FontRegistry.shape_run_into(
                     }
                     pool.set_kern(pool.kern_count - 1, correction.to_f32())
                 }
+                if hb_upem_i > 0i64 {
+                    let ra_i = ttf_glyph_advance_raw(reg.ttfs[idx].ttf, cur_orig_gid).to_i64()
+                    let hb_adv = ((ra_i * hb_scale) / hb_upem_i).to_f64() * (0.75 / 65536.0)
+                    let pdf_adv = (ra_i.to_f64() * eff_font_size) / hb_upem_f
+                    hb_drift_pt += (hb_adv - pdf_adv) + hb_ls_drift
+                }
                 width += advance + letter_spacing + space
                 prev_orig_gid = cur_orig_gid
                 prev_ascii = cur_ascii
                 has_prev = true
                 pos = advance_pos
+            }
+            if glyph_count >= 16u64 && std.f64.abs(hb_drift_pt) >= 0.0002 {
+                out_letter_spacing = letter_spacing + (hb_drift_pt / glyph_count.to_f64())
             }
         }
     } else {
@@ -6968,7 +7048,7 @@ pub fn FontRegistry.shape_run_into(
 
     let gid_len = (pool.gid_count - gid_start.to_u64()).to_u16()
     let kern_start = if has_any_kern { kern_start_raw } else { TEXT_KERN_NONE }
-    let spacing_idx = pool.intern_spacing(letter_spacing, out_word_spacing)
+    let spacing_idx = pool.intern_spacing(out_letter_spacing, out_word_spacing)
     let flags: u16 = (if snap_y { COMPACT_RUN_FLAG_SNAP_Y } else { 0u16 })
         | (if actual_text { COMPACT_RUN_FLAG_ACTUAL_TEXT } else { 0u16 })
         | (if has_y_off { COMPACT_RUN_FLAG_HAS_Y_OFF } else { 0u16 })
