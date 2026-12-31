@@ -16819,16 +16819,37 @@ priv fn subgrid_style(
 ) -> u32 {
     let st = state.styled.pool.get(sid)
     if cols is .Some(tracks) {
-        st.grid_template_columns = tracks.clone()
+        st.grid_template_columns = move tracks
         st.subgrid_cols = false
         if st.column_gap == 0.0 && st.column_gap_pct == 0.0 { st.column_gap = col_gap }
     }
     if rows is .Some(tracks) {
-        st.grid_template_rows = tracks.clone()
+        st.grid_template_rows = move tracks
         st.subgrid_rows = false
         if st.row_gap == 0.0 && st.row_gap_pct == 0.0 { st.row_gap = row_gap }
     }
     state.styled.pool.intern(move st)
+}
+
+// The height of an item in an area of the height `area_h`, when it was laid out without its percentages.
+@inline(never)
+priv fn pct_item_height(s: ComputedStyle, e: BoxEdges, laid_h: f64, area_h: f64) -> f64 {
+    let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
+    let ch = if s.height.resolve_opt(area_h) is .Some(h) { to_content_h(s, h, e.padding, e.border) } else { laid_h - vc }
+    clamp_content_height(s, ch, area_h, e.padding, e.border) + vc
+}
+
+// Whether the rows or the gaps in a flex or grid container depend on its height being known.
+@inline(never)
+priv fn rows_have_pct(s: ComputedStyle) -> bool {
+    if s.row_gap_pct != 0.0 { return true }
+    for tracks in [s.grid_template_rows.view_of(), s.grid_auto_rows.view_of()] {
+        for t in tracks {
+            let (min_k, _, _, max_k, _, _, _) = grid_track_minmax_spec(t)
+            for k in [min_k, max_k] { if k == TrackBreadthKind.Percent || k == TrackBreadthKind.Calc { return true } }
+        }
+    }
+    false
 }
 
 @inline(never)
@@ -16916,9 +16937,10 @@ priv fn block_size_has_pct(s: ComputedStyle) -> bool {
 
 // How far a row with an automatic minimum has to grow for an item with the margin box height
 // `item_h` (CSS Grid §6.6). Content that can be cut off asks for no room, and neither does an item
-// that spans several rows of which one is flexible.
+// that spans several rows of which one is flexible. What is in a row subgrid is in the row itself.
 priv fn grid_item_min_height(s: ComputedStyle, edges: BoxEdges, item_h: f64, is_replaced: bool, spans_flexible: bool) -> f64 {
-    if !s.height.is_auto() && !length_has_pct(s.height) { return item_h }
+    let is_subgrid = s.subgrid_rows && (s.display == Display.Grid || s.display == Display.InlineGrid)
+    if is_subgrid || (!s.height.is_auto() && !length_has_pct(s.height)) { return item_h }
     if s.min_height.is_auto() && !spans_flexible && (is_replaced || !is_scroll_container(s)) { return item_h }
     let (m, pad, border) = (edges.margin, edges.padding, edges.border)
     let least = clamp_content_height(s, 0.0, -1.0, pad, border)
@@ -17967,7 +17989,7 @@ priv fn layout_grid_box_impl(
                 item_baselines[i] = bl_raw
                 let bl = bl_raw + im.top
                 row_max_bl[r] = std.f64.max(row_max_bl[r], bl)
-                row_max_under[r] = std.f64.max(row_max_under[r], ih - bl)
+                row_max_under[r] = std.f64.max(row_max_under[r], (if row_min_kinds[r] == TrackBreadthKind.Auto { item_min_h[i] } else { ih }) - bl)
             }
             let min_k = row_min_kinds[r]
             let max_k = row_max_kinds[r]
@@ -18289,6 +18311,7 @@ priv fn layout_grid_box_impl(
     let row_y: Vec<f64> = Vec.with_capacity<f64>(num_rows)
     let ry = border.top + pad.top + ac_start
     let grown_h = 0.0
+    let base_row_h = row_h.clone()
     let seen_active_r: u64 = 0
     for r in 0..num_rows {
         if row_collapsed[r] {
@@ -18318,11 +18341,13 @@ priv fn layout_grid_box_impl(
         let is_rep = !p.is_anon_text && !p.is_pseudo && is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg)
         let span_w = item_span_ws[i]
         let span_h = 0.0
+        let span_grown = 0.0
         let active_r_sp: u64 = 0
         for dr in 0..p.row_span {
             let r = p.row + dr
             if r < num_rows && !row_collapsed[r] {
                 span_h = span_h + row_h[r]
+                span_grown += row_grown[r]
                 active_r_sp = active_r_sp + 1u64
             }
         }
@@ -18336,6 +18361,8 @@ priv fn layout_grid_box_impl(
         let ml_auto = ps.margin_left.is_auto()
         let mr_auto = ps.margin_right.is_auto()
         let ps_j_self = ps.justify_self
+        let eff_j = if ps_j_self != JustifyItems.Auto { ps_j_self } else { s_justify_items }
+        let stretches_w = ps.width.is_auto() && !ml_auto && !mr_auto && grid_justify_stretches(eff_j, is_rep)
         let ps_pos = ps.position
         let ps_z = ps.z_index
 
@@ -18346,18 +18373,23 @@ priv fn layout_grid_box_impl(
         let a_stretches = grid_align_stretches(eff_align, is_rep || ps.aspect_ratio > 0.001)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
         let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH
+        // Items are aligned before a row grows, with the height they had then. A subgrid doesn't grow with it.
+        let area_h = if p.row_span == 1u64 || is_subgrid_r { span_h - span_grown } else { span_h }
+        let aligned_h: Option<f64> = .None
         let relayout = false
         let forced_h: Option<f64> = .None
         if want_stretch || is_subgrid_r {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
-            let raw_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - ivc)
+            let raw_ch = std.f64.max(0.0, (if is_subgrid_r { area_h } else { span_h }) - bm.top - bm.bottom - ivc)
             let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
             // The area sets the height, also when the content needs more. A table is never lower than its
-            // rows, `calc-size()` asks for a height, and what could be scrolled is printed in full.
-            let keeps_h = is_rep || ps.calc_height.is_some() || b.kind == BoxKind.Table || scrolls_down(ps)
-            let least_h = if keeps_h { b.rect.h } else { item_needs[i] }
+            // rows, an image and `calc-size()` have a height, and what could be scrolled is printed in full.
+            let keeps_h = b.kind == BoxKind.Table || scrolls_down(ps)
+            let least_h = if is_rep || ps.calc_height.is_some() {
+                clamp_content_height(ps, b.rect.h - ivc, span_h, ipad, ibdr) + ivc
+            } else if keeps_h { b.rect.h } else { item_needs[i] }
             // A row subgrid is as high as its rows, whatever height it asks for.
             let target_h = if is_subgrid_r { std.f64.max(item_needs[i], raw_ch + ivc) } else if want_stretch { std.f64.max(least_h, clamped_h) } else { b.rect.h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
@@ -18366,16 +18398,23 @@ priv fn layout_grid_box_impl(
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
         } else if has_pct && std.f64.abs(item_avail_hs[i] - span_h) > 0.01 {
-            relayout = true
+            let e = state.edges.edges[b.edges_id.to_u64()]
+            let own_h = pct_item_height(ps, e, b.rect.h, span_h)
+            aligned_h = .Some(pct_item_height(ps, e, b.rect.h, area_h))
+            let changes = std.f64.abs(own_h - b.rect.h) > 0.01
+            let is_flex_or_grid = b.kind == BoxKind.Flex || b.kind == BoxKind.Grid
+            relayout = is_rep || (b.kind != BoxKind.Block && !is_flex_or_grid) || (is_flex_or_grid && (changes || rows_have_pct(ps)))
+                || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)
+            if changes && !relayout { stretch_box_height(mut state, mut fonts, mut b, own_h) }
         }
         if relayout {
             let saved_sub_sid = p.style_id
             if is_subgrid_c || is_subgrid_r {
                 let cols: Option<Vec<GridTrackSize>> = if is_subgrid_c { .Some(parent_tracks(p.col, p.col_span, col_w.view_of(), col_collapsed.view_of())) } else { .None }
-                let rows: Option<Vec<GridTrackSize>> = if is_subgrid_r { .Some(parent_tracks(p.row, p.row_span, row_h.view_of(), row_collapsed.view_of())) } else { .None }
+                let rows: Option<Vec<GridTrackSize>> = if is_subgrid_r { .Some(parent_tracks(p.row, p.row_span, base_row_h.view_of(), row_collapsed.view_of())) } else { .None }
                 state.styled.node_style[p.node_id.to_u64()] = subgrid_style(mut state, saved_sub_sid, move cols, eff_col_gap, move rows, eff_row_gap)
             }
-            let forced_w: Option<f64> = if has_pct && is_rep { .None } else { .Some(b.rect.w) }
+            let forced_w: Option<f64> = if has_pct && is_rep && !stretches_w { .None } else { .Some(b.rect.w) }
             state.subgrid_depth += if is_subgrid_r { 1u32 } else { 0u32 }
             b = layout_grid_item_again(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h, item_marks.view_of(), i, mut moved)
             state.subgrid_depth -= if is_subgrid_r { 1u32 } else { 0u32 }
@@ -18387,9 +18426,8 @@ priv fn layout_grid_box_impl(
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
             std.f64.max(bm.top, row_max_bl[p.row] - item_baselines[i])
         } else {
-            flex_cross_offset(mt_auto, mb_auto, eff_align, if p.row_span == 1u64 { span_h - row_grown[p.row] } else { span_h }, b.rect.h, bm.top, bm.bottom, false, false)
+            flex_cross_offset(mt_auto, mb_auto, eff_align, area_h, aligned_h ?? b.rect.h, bm.top, bm.bottom, false, false)
         }
-        let eff_j = if ps_j_self != JustifyItems.Auto { ps_j_self } else { s_justify_items }
         let x_off = if ml_auto && mr_auto {
             std.f64.max(0.0, (span_w - b.rect.w) * 0.5)
         } else if ml_auto {

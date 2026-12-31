@@ -6431,6 +6431,7 @@ test "a grid item with calc-size keeps its height or takes that of its row" {
     let cases: [(str, str, f64)] = [
         ("height:200px;grid-template-rows:50px 1fr'><div id='a' style='height:calc-size(auto, max(size, 130px))'>", "30px", 97.5),
         ("height:100px;grid-template-rows:1fr'><div id='a' style='height:calc-size(auto, size * 0.5)'>", "100px", 75.0),
+        ("height:120px;grid-template-rows:1fr'><div id='a' style='height:calc-size(auto, max(size, 100px));max-height:70%'>", "20px", 63.0),
         ("height:100px;grid-template-rows:1fr'><div id='a' style='overflow:hidden;height:calc-size(auto, size + 10px)'>", "110px", 90.0),
         ("grid-template-rows:150px'><div id='a' style='display:grid;grid-template-rows:subgrid;height:calc-size(auto, size + 10px)'>", "0", 112.5),
         ("grid-template-rows:150px'><div id='a' style='display:grid;grid-template-rows:subgrid;height:calc-size(auto, size * 0.5)'>", "0", 112.5),
@@ -6448,10 +6449,44 @@ test "a row subgrid is as high as its rows, whatever height it asks for" {
     }
 }
 
+test "no grid item is moved above its row when the row grows" {
+    for align in ["start", "center", "end"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;height:100px;grid-template-columns:100px 100px;grid-template-rows:1fr'><div id='a' style='height:100%;align-self:$align'>Label</div><div style='overflow:hidden'><div style='height:180px'></div></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.y, lt_must_id(lo, "g").rect.y, 0.01)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, 135.0, 0.01)
+    }
+}
+
+test "the content of a row subgrid that is cut off counts for the row" {
+    for (rows, style) in [("80px 1fr", ""), ("80px 1fr", "min-height:0"), ("80px auto", "")] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:120px;grid-template-columns:100px 100px;grid-template-rows:$rows'><div id='a' style='display:grid;grid-template-rows:subgrid;grid-area:2/1;overflow:hidden;$style'><div style='height:100px'></div></div><div id='b' style='grid-area:2/2'></div></div>", 300.0, 800.0)
+        for id in ["a", "b"] { assert lt_approx(lt_must_id(lo, id).rect.h, 75.0, 0.01) }
+    }
+}
+
+test "a stretched image in a grid with a percentage height is as wide as its column" {
+    let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+    let cases: [(str, f64, f64)] = [("height:100%;justify-self:stretch", 90.0, 150.0), ("height:100%", 150.0, 150.0), ("max-height:50%;width:100%;align-self:stretch", 90.0, 75.0)]
+    for (style, w, h) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;grid-template-columns:120px;grid-template-rows:1fr;height:200px'><img id='a' style='$style' src='$gif'></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.w, w, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01)
+    }
+}
+
+test "a grid item with a percentage height is only laid out again when that changes something" {
+    let html = "<!DOCTYPE html><style>p{margin:0;font:16px/20px serif}</style><div style='display:grid'><div style='height:100%;STYLE'><p id='a'>one</p><p id='b'>two</p></div></div>"
+    let cases: [(str, u64, f64)] = [("", 2u64, 15.0), ("display:flex;flex-direction:column", 2u64, 15.0), ("display:grid", 2u64, 15.0), ("display:grid;grid-template-rows:75% 25%", 4u64, 22.5), ("display:grid;row-gap:20%", 4u64, 21.0)]
+    for (style, runs, y) in cases {
+        let lo = lt_run_layout(html.replace("STYLE", style), 300.0, 800.0)
+        assert lo.run_pool.len() == runs
+        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, y, 0.01)
+    }
+}
+
 test "a grid item with a percentage height is laid out once in a row with a set height" {
     let cases: [(str, u64)] = [("80px", 1u64), ("40%", 1u64), ("minmax(80px,80px)", 1u64), ("1fr", 2u64)]
     for (rows, want) in cases {
-        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:$rows'><div style='height:100%'>one</div></div>", 300.0, 800.0)
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:$rows'><div style='height:100%'><div style='height:50%'>one</div></div></div>", 300.0, 800.0)
         assert lo.run_pool.len() == want
     }
 }
@@ -6459,7 +6494,7 @@ test "a grid item with a percentage height is laid out once in a row with a set 
 test "a grid item that is laid out twice counts its lines once for line-clamp" {
     let html = "<!DOCTYPE html><div id='c' style='line-clamp:2'><div style='display:grid;height:80px;grid-template-rows:ITEM</div><p>two</p><p>three</p></div>"
     for item in [
-        "80px'><div style='height:50%'>one</div>",
+        "1fr'><div style='height:50%'><div style='height:50%'>one</div></div>",
         // This one is only measured in its row.
         "1fr'><div style='display:grid;overflow:hidden;align-self:start'>one<div style='height:100px'></div></div>",
     ] {
@@ -6476,7 +6511,7 @@ test "flexible grid rows without a grid height share by their factors" {
 }
 
 test "a grid item that is laid out twice leaves its positioned content and counters once" {
-    let html = "<!DOCTYPE html><style>.c{counter-increment:n}.c::before{content:counter(n)}</style><div id='g' style='display:grid;position:relative;grid-template-rows:80px 20px'><div class='c' style='height:50%'><div id='abs' style='position:absolute;top:10px'>ABC</div></div><div class='c'></div></div>"
+    let html = "<!DOCTYPE html><style>.c{counter-increment:n}.c::before{content:counter(n)}</style><div id='g' style='display:grid;position:relative;height:100px;grid-template-rows:1fr 20px'><div class='c' style='height:50%'><div style='position:absolute;top:10px'>ABC</div></div><div class='c'></div></div>"
     let lo = lt_run_layout(html, 300.0, 800.0)
     assert lt_join_text(lt_must_id(lo, "g"), lo) == "12ABC"
 }
