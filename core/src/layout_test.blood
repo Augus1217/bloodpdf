@@ -6696,4 +6696,57 @@ test "line-clamp keeps the words of its last line before the ellipsis with an em
     for k in 0..counts.len() {
         assert counts[k] > 0u64
     }
+
+priv fn lt_layout_one_font_bs(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false } }
+    layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+}
+
+priv fn lt_bs_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_bs_collect_runs(b.children[i], lo, mut out)
+    }
+}
+
+test "layout white-space break-spaces moves the word when the space after it does not fit" {
+    // 16px VV = 16px, space 8px: "VV VV " is 48px, more than 44px, and break-spaces breaks only
+    // after a space, so the second VV goes to the next line (Chrome), not the space alone
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 12pt; }
+      #d { width: 44px; white-space: break-spaces; }
+    </style></head><body><div id="d">VV VV VV</div></body></html>
+    """
+    let lo = lt_layout_one_font_bs(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    // the runs of each line: "VV " on the first, "VV VV" on the second (not "VV VV" then " VV")
+    let runs: Vec<TextRun> = []
+    lt_bs_collect_runs(lt_must_id(lo, "d"), lo, mut runs)
+    let ys: Vec<f64> = []
+    let glyphs: Vec<u64> = []
+    for r in runs {
+        let found: Option<u64> = for i in 0..ys.len() {
+            if std.f64.abs(ys[i] - r.y) < 0.5 { break Option.Some(i) }
+        } else { Option.None }
+        match found {
+            .Some(i) => glyphs[i] = glyphs[i] + r.gids.len()
+            .None => {
+                ys.push(r.y)
+                glyphs.push(r.gids.len())
+            }
+        }
+    }
+    assert glyphs.len() == 2u64
+    assert glyphs[0] <= 3u64
+    assert glyphs[1] == 5u64
 }
