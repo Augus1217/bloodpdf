@@ -256,7 +256,22 @@ priv struct FloatExclusion {
     rect: Rect
 }
 
-priv const MAX_LAYOUT_DEPTH: u32 = 128u32
+// Up to 128 nested elements (MAX_DOM_DEPTH), of which tables and lines make several boxes each.
+priv const MAX_LAYOUT_DEPTH: u32 = 256u32
+
+// What one nested level of each kind of layout takes of the 1 MiB Wasm stack (scripts/wasm-ld),
+// in KiB. Past the limit, boxes are laid out as plain blocks, which nest on the heap. The rest of
+// the stack is for the callers of layout and for the content of the deepest box.
+priv const LAYOUT_STACK_LIMIT: u32 = 560u32
+priv const BLOCK_STACK: u32 = 10u32
+priv const FLEX_STACK: u32 = 12u32
+priv const FIXED_HEIGHT_STACK: u32 = 3u32 // An item of a column flex box, in addition
+priv const GRID_STACK: u32 = 22u32
+priv const TABLE_STACK: u32 = 17u32
+priv const ABS_STACK: u32 = 14u32
+priv const LINE_STACK: u32 = 19u32
+priv const INLINE_STACK: u32 = 2u32
+priv const SVG_STACK: u32 = 10u32 // An <svg> with a <foreignObject>. It is never a plain block, so this leaves room for more
 
 priv struct LayoutState {
     print_reflow: bool = false
@@ -292,6 +307,11 @@ priv struct LayoutState {
     line_clamp_remaining: i32 = -1i32
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
+    // An estimate of the stack in use by nested layouts, in KiB.
+    layout_stack: u32 = 0u32
+    // The own styles of the elements that flatten_deep_box has changed, until their block is laid out.
+    flattened: Vec<(u32, u32)> = []
+    flattened_running: bool = false
     warnings: Vec<str>
     unresolved: UnresolvedImages
     lazy_tables_enabled: bool
@@ -4121,6 +4141,7 @@ priv fn layout_svg_element(
             let fw = (parse_attr_f64_opt(state.dom, fo_scan, "width") ?? 0.0) * svg_sx
             let fh = (parse_attr_f64_opt(state.dom, fo_scan, "height") ?? 0.0) * svg_sy
             if fw > 0.0 && fh > 0.0 {
+                state.layout_stack += SVG_STACK
                 let fo_ch = state.dom.first_child(fo_scan)
                 let fo_cy = 0.0
                 while fo_ch != DOM_NONE {
@@ -4135,6 +4156,7 @@ priv fn layout_svg_element(
                     }
                     fo_ch = state.dom.next_sibling(fo_ch)
                 }
+                state.layout_stack -= SVG_STACK
             }
         }
         fo_scan = state.dom.next_sibling(fo_scan)
@@ -6582,7 +6604,9 @@ priv fn collect_inline_atoms_from_node(
         return
     }
     state.layout_depth = state.layout_depth + 1u32
+    state.layout_stack += INLINE_STACK
     collect_inline_atoms_inner(mut state, mut fonts, mut atoms, node_id, parent_sid, avail_w, avail_h, rel_cb_h, cb_is_rtl, inherited_href, mut cap_word_start)
+    state.layout_stack -= INLINE_STACK
     state.layout_depth = state.layout_depth - 1u32
 }
 
@@ -7035,8 +7059,10 @@ priv fn layout_running_entry(
         quote_depth: state.quote_depth
     }
     state.saw_page_counter = false
+    state.flattened_running = false
     let rbox = layout_running_box(mut state, mut fonts, node_id, sid, inherited_href)
-    if state.saw_page_counter {
+    // A flattened element is laid out again for its page, where the stack is free.
+    if state.saw_page_counter || state.flattened_running {
         state.running_page_entries.push(move entry)
     }
     state.running_elements.push(RunningElementEntry {
@@ -8803,11 +8829,13 @@ priv fn layout_inline_atoms_with_mut_floats(
                 if a.kind is InlineAtomKind.Float { node_id: fl_cid, float_kind: fl_k, clear_kind: fl_cl, href: fl_href, ps_sid: fl_ps, ps_text: fl_txt } {
                     if src_pos >= placed_float_until {
                         placed_float_until = src_pos + 1u64
+                        state.layout_stack += LINE_STACK
                         let (fl_box, flm, fl_outer_w, fl_outer_h) = if fl_ps != STYLE_NONE {
                             build_float_pseudo_box(mut state, mut fonts, fl_ps, fl_cid, fl_txt, fl_href, max_width, child_avail_h)
                         } else {
                             build_float_box(mut state, mut fonts, fl_cid, max_width, child_avail_h, fl_href)
                         }
+                        state.layout_stack -= LINE_STACK
                         let has_line_content = for ci in line_start..placed.len() {
                             match src_atoms[placed[ci]].kind {
                                 InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } | InlineAtomKind.SoftBreak => {}
@@ -9647,7 +9675,9 @@ priv fn layout_inline_atoms_with_mut_floats(
     }
 
     if !state.inline_cb_rects.is_empty() {
+        state.layout_stack += LINE_STACK
         place_oof_in_inline_spans(mut state, mut fonts, mut line_boxes)
+        state.layout_stack -= LINE_STACK
     }
     stitch_inline_slice_boxes(mut state, mut line_boxes)
 
@@ -11080,6 +11110,9 @@ priv fn layout_atomic_inline(
     if is_form_control_tag(tag) {
         return layout_form_control(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href)
     }
+    // A flattened box is a block, and gets past the returns for the other kinds.
+    let flattened_mark = state.flattened.len()
+    flatten_deep_box(mut state, node_id)
     let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
     if s.display == Display.InlineTable {
@@ -11134,6 +11167,7 @@ priv fn layout_atomic_inline(
         inherited_href,
         .Some(target_w),
     )
+    restore_flattened(mut state, flattened_mark)
     b.kind = BoxKind.InlineBlock
     b
 }
@@ -11485,7 +11519,9 @@ priv fn position_absolute_box(
     } else {
         cb_rect.w
     }
+    state.layout_stack += ABS_STACK
     let b = layout_element_sized(mut state, mut fonts, node_id, elem_avail_w, cb_rect.h, inherited_href, forced_outer_w, forced_outer_h)
+    state.layout_stack -= ABS_STACK
     state.styled.node_style[node_id.to_u64()] = original_sid
     if forced_outer_h.is_some() { b.style_id = sid }
     let target_x = resolve_abs_x(left_len, right_len, ml_auto, mr_auto, ml, mr, cb_rect.x, cb_rect.w, b.rect.w, cb_is_rtl, has_static, static_x, align_bias_x, s.justify_self)
@@ -15839,6 +15875,7 @@ priv fn layout_split_inline_node(
             continue
         }
 
+        flatten_deep_box(mut state, cid, true)
         let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
         let cs_disp = cs.display
         let cs_pos = cs.position
@@ -15952,6 +15989,69 @@ priv fn drop_indefinite_pct_height(mut state: LayoutState, node_id: u32) -> () {
         ms.max_height = Length.none()
     }
     state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move ms)
+}
+
+// Past LAYOUT_STACK_LIMIT, content is laid out as plain blocks, so that it is printed without
+// more stack. A child of a block also loses its float or position. Inline text stays inline.
+// The content no longer has the size its author gave it, so it is not clipped.
+priv fn flatten_deep_box(mut state: LayoutState, node_id: u32, in_flow: bool = false) -> () {
+    if state.layout_stack < LAYOUT_STACK_LIMIT || state.dom.nodes[node_id.to_u64()].kind != NodeKind.Element {
+        return
+    }
+    let tag = state.dom.node_tag(node_id)
+    if is_replaced_elem(tag, state.dom.nodes[node_id.to_u64()].is_svg) || tag == "br" || tag == "wbr" {
+        return
+    }
+    let sid = state.styled.node_style_id(node_id)
+    let st = state.styled.pool.get(sid)
+    if st.display == Display.None || st.display == Display.Contents {
+        return
+    }
+    // Flattened in its own layout instead, as its style is saved for the layout on its page.
+    if in_flow && !st.running_name.is_empty() && !state.in_running_layout {
+        return
+    }
+    if in_flow {
+        st.position = Position.Static
+        st.float = FloatKind.None
+    }
+    let has_elements = has_element_child(state.dom, node_id)
+    if st.display != Display.ListItem && (st.display != Display.Inline || has_elements) {
+        st.display = Display.Block
+    }
+    if has_elements {
+        st.position_exprs = []
+        st.calc_height = .None
+        st.height = Length.auto()
+        st.max_height = Length.none()
+        st.aspect_ratio = 0.0
+        st.overflow = Overflow.Visible
+        st.overflow_x = Overflow.Visible
+        st.overflow_y = Overflow.Visible
+        st.contain_paint = false
+        st.clip_path = ClipPathSpec.None
+        st.line_clamp = 0u32
+    }
+    state.flattened.push((node_id, sid))
+    state.flattened_running = state.flattened_running || state.in_running_layout
+    state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+}
+
+priv fn restore_flattened(mut state: LayoutState, mark: u64) -> () {
+    while state.flattened.len() > mark {
+        let (node_id, sid) = state.flattened[state.flattened.len() - 1u64]
+        state.styled.node_style[node_id.to_u64()] = sid
+        state.flattened.truncate(state.flattened.len() - 1u64)
+    }
+}
+
+priv fn has_element_child(dom: DomTree, node_id: u32) -> bool {
+    let cid = dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element { return true }
+        cid = dom.next_sibling(cid)
+    }
+    false
 }
 
 priv fn has_indefinite_height(state: LayoutState, node_id: u32, setup: BlockLayoutSetup) -> bool {
@@ -16133,6 +16233,7 @@ priv fn layout_block_step_children(
         if has_indefinite_height(state, frame.node_id, frame.setup) {
             drop_indefinite_pct_height(mut state, cid)
         }
+        flatten_deep_box(mut state, cid, true)
         let csid = state.styled.node_style_id(cid)
         let cs_st = state.styled.pool.styles[csid.to_u64()]
         let cs_disp = cs_st.display
@@ -16166,7 +16267,8 @@ priv fn layout_block_step_children(
             }
             continue
         }
-        if frame.is_fieldset && ctag == "legend" && frame.legend_boxes.is_empty() && cs_pos != Position.Fixed && cs_pos != Position.Absolute {
+        // The layout of a legend is nested, which takes stack.
+        if state.layout_stack < LAYOUT_STACK_LIMIT && frame.is_fieldset && ctag == "legend" && frame.legend_boxes.is_empty() && cs_pos != Position.Fixed && cs_pos != Position.Absolute {
             let saved_d = state.layout_depth
             state.layout_depth = saved_d + cur_depth
             let fs_rtl = state.styled.pool.styles[f_sid.to_u64()].direction == Direction.Rtl
@@ -16269,10 +16371,12 @@ priv fn layout_block_step_children(
                 push_depth_fallback_box(mut frame.children_boxes)
             } else {
                 let anon_sid = make_anon_table_style(mut state, f_sid)
+                state.layout_stack += TABLE_STACK
                 let tbl_b = layout_table_box_from_children(
                     mut state, mut fonts, DOM_NONE, anon_sid, anon_tbl_kids.view_of(),
                     child_w, frame.setup.child_avail_h, frame.href, .None,
                 )
+                state.layout_stack -= TABLE_STACK
                 push_box(mut frame.children_boxes, move tbl_b)
             }
             state.layout_depth = saved_d_at
@@ -16380,6 +16484,8 @@ priv fn layout_block_push_into(
     move parent_floats: Vec<FloatExclusion>,
     mut out: Vec<LayoutBox>,
 ) -> () {
+    state.layout_stack += BLOCK_STACK
+    let flattened_mark = state.flattened.len()
     let frames: Vec<BlockFrame> = []
     push_block_frame_or_leaf(
         mut state, mut fonts, mut frames, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h, move parent_floats, mut out,
@@ -16531,6 +16637,8 @@ priv fn layout_block_push_into(
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
     }
+    restore_flattened(mut state, flattened_mark)
+    state.layout_stack -= BLOCK_STACK
 }
 
 // ============================================================================
@@ -16690,7 +16798,9 @@ priv fn layout_flex_box(
         return empty_box_sid(BoxKind.Flex, 0u32)
     }
     state.layout_depth = state.layout_depth + 1u32
+    state.layout_stack += FLEX_STACK
     let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    state.layout_stack -= FLEX_STACK
     state.layout_depth = state.layout_depth - 1u32
     b
 }
@@ -17070,7 +17180,9 @@ priv fn layout_with_height(
     st.height = height
     let used_sid = state.styled.pool.intern(move st)
     state.styled.node_style[node_id.to_u64()] = used_sid
+    state.layout_stack += FIXED_HEIGHT_STACK
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
+    state.layout_stack -= FIXED_HEIGHT_STACK
     state.styled.node_style[node_id.to_u64()] = sid
     b
 }
@@ -19906,7 +20018,9 @@ priv fn layout_grid_box(
         return empty_box_sid(BoxKind.Grid, 0u32)
     }
     state.layout_depth = state.layout_depth + 1u32
+    state.layout_stack += GRID_STACK
     let b = layout_grid_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    state.layout_stack -= GRID_STACK
     state.layout_depth = state.layout_depth - 1u32
     b
 }
@@ -22238,7 +22352,9 @@ priv fn layout_table_box(
     state.layout_depth = state.layout_depth + 1u32
     let sid = state.styled.node_style_id(node_id)
     let flat_kids = collect_flattened_children(state, node_id)
+    state.layout_stack += TABLE_STACK
     let b = layout_table_box_from_children(mut state, mut fonts, node_id, sid, flat_kids.view_of(), avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    state.layout_stack -= TABLE_STACK
     state.layout_depth = state.layout_depth - 1u32
     b
 }
@@ -27232,6 +27348,8 @@ priv fn layout_element_into_floats(
         eff_forced = .None
         eff_forced_h = .None
     }
+    let flattened_mark = state.flattened.len()
+    flatten_deep_box(mut state, node_id)
     let idx = node_id.to_u64()
     let tag = state.dom.node_tag(node_id)
     let is_special = is_replaced_elem(tag, state.dom.nodes[idx].is_svg)
@@ -27256,6 +27374,7 @@ priv fn layout_element_into_floats(
     if sid != orig_sid {
         state.styled.node_style[idx] = orig_sid
     }
+    restore_flattened(mut state, flattened_mark)
 }
 
 priv fn layout_element_into(
