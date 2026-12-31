@@ -3131,3 +3131,26 @@ test "engine text clipped away by overflow is not emitted" {
     assert !engine_test_bytes_contains_ascii(b, "ShiftedAway")
     assert !engine_test_bytes_contains_ascii(b, "ShiftedBelow")
 }
+
+test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embedded font and warns on U+2212" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "HebOnly", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(
+        "<p style=\"font-family: 'HebOnly', Arial, sans-serif\">A [€] abc 5 \u{2212}10</p>",
+        opts, mut fonts, mut imgs,
+    )
+    let b = res.pdf_bytes.view_of()
+    // Standard 14 Helvetica must be emitted in PDF resources for fallback WinAnsi runs
+    assert engine_test_bytes_contains_ascii(b, "/BaseFont /Helvetica")
+    // Only U+2212 (non-WinAnsi) should trigger a missing glyph warning; '[', '€', 'a', 'b', 'c', '5' fell back cleanly
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "no glyph for U+2212"
+}

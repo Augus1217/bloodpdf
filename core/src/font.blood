@@ -364,6 +364,7 @@ pub struct ParsedTrueType {
     pub ascii_all_printable: bool
     pub has_kern: bool
     pub has_space_in_gsub: bool
+    pub is_variable: bool = false
 }
 
 priv fn font_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -1713,6 +1714,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
     } else { (0u32, 0u32, []) }
     let (gdef_offset, gdef_length): (u32, u32) =
         if font_find_table(tv, font_tag(71, 68, 69, 70)) is .Some(gd) { (gd.offset, gd.length) } else { (0u32, 0u32) }
+    let is_variable = font_find_table(tv, font_tag(102, 118, 97, 114)).is_some() // fvar
 
     let is_italic = os2_italic || italic_angle != 0.0
     let flags: u32 = 32u32
@@ -1792,6 +1794,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         ascii_all_printable: false
         has_kern: false
         has_space_in_gsub: false
+        is_variable
     }
     font_init_ascii_caches(mut ttf)
     ttf
@@ -3072,6 +3075,29 @@ pub fn FontRegistry.collect_missing_glyph_warnings(reg: FontRegistry, mut warnin
     }
 }
 
+pub fn FontRegistry.collect_variable_font_warnings(reg: FontRegistry, mut warnings: Vec<str>) {
+    let seen: Vec<str> = []
+    for i in 0..reg.ttfs.len() {
+        let e = reg.ttfs[i]
+        if !e.used || !e.ttf.is_variable {
+            continue
+        }
+        let dup = for s in seen {
+            if s == e.family_lower {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            continue
+        }
+        seen.push(e.family_lower.clone())
+        let label = if !e.family_orig.is_empty() { e.family_orig } else { e.ttf.family_name }
+        warnings.push("variable font '${label}' (fvar) is not instanced; using default instance (provide static weight files for accurate weights)")
+    }
+}
+
 priv fn font_lower_ascii(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -3737,7 +3763,8 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
     }
 
     let tv = reg.ttfs.view_of()
-    // Walk font_family stack in priority order for a registered TTF containing `cp`
+    let winansi_ok = !(reg.forbid_std14 && !tv.is_empty()) && std14_unicode_to_winansi(cp).is_some()
+    // Walk font_family stack in priority order for a registered TTF (or WinAnsi Standard 14) containing `cp`
     for i in 0..families.len() {
         let raw = families[i]
         let (fs, fe) = font_clean_bounds(raw)
@@ -3752,9 +3779,23 @@ pub fn FontRegistry.resolve_for_codepoint_with_primary(
             if font_find_best_ttf_slice(tv, "", 0, 0, gk, weight, style, cp) is .Some(id) {
                 return id
             }
+            if gk == 2u8 {
+                if font_find_best_ttf_slice(tv, "", 0, 0, 3u8, weight, style, cp) is .Some(id) {
+                    return id
+                }
+            }
+            if winansi_ok {
+                return font_resolve_std14(font_clean_family_name(raw), weight, style)
+            }
         } else {
             if font_find_best_ttf_slice(tv, raw, fs, fe, 0u8, weight, style, cp) is .Some(id) {
                 return id
+            }
+            if winansi_ok {
+                let fam = font_clean_family_name(raw)
+                if packed_str_has(";helvetica;arial;times;times-roman;times new roman;georgia;courier;courier new;", fam) {
+                    return font_resolve_std14(fam, weight, style)
+                }
             }
         }
     }
