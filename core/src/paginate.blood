@@ -525,6 +525,8 @@ priv struct Paginator {
     // page end: it goes on at the top of the next page, at its offset below the break, while the
     // flow goes on after the box itself (Chrome fragments overflow; what follows overlaps it).
     overflow_pending: Vec<OverflowPiece> = []
+    // In a grid whose rows go on below it. Its items can overlap what comes after it, so each paints as one unit.
+    wraps_items: bool = false
     root_dir: Direction
     canvas_bg: Color
     canvas_bg_style_id: u32 = STYLE_NONE
@@ -2435,6 +2437,12 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
         }
     } else {
         p.advance_page_with_name(target_name)
+        // Content that went on from a page before can have started this one with another name.
+        let started = p.pages[p.cur_page.to_u64()].page_name.clone()
+        if started != target_name {
+            p.cur_page_name = move started
+            p.switch_page_name(target_name)
+        }
         p.last_break_was_forced = true
     }
 }
@@ -3503,6 +3511,44 @@ priv fn detach_overflow_below(mut b: LayoutBox, end_y: f64, style_pool: StylePoo
     b.children = move keep
 }
 
+// Whether a box that ends on this page has content past the page end `end_y` that the page breaks have to be
+// placed in: the rows of a grid that go on below the grid, and in an item next to others all of its content.
+priv fn Paginator.flows_past(p: Paginator, b: LayoutBox, end_y: f64) -> bool {
+    overflow_fragmentable(b, p.style_pool) && inflow_overflow_bottom(b, p.style_pool, 0u32) > end_y + FIT_SLACK
+        && (p.parallel_flow || grid_rows_pass(b, end_y, p.style_pool, 0u32))
+}
+
+priv fn grid_rows_pass(b: LayoutBox, end_y: f64, style_pool: StylePool, depth: u32) -> bool {
+    if depth >= 16u32 || !overflow_fragmentable(b, style_pool) { return false }
+    for c in b.children {
+        let pos = style_pool.styles[c.style_id.to_u64()].position
+        if pos == Position.Absolute || pos == Position.Fixed { continue }
+        if (b.kind == BoxKind.Grid && c.rect.y + c.rect.h > end_y + FIT_SLACK) || grid_rows_pass(c, end_y, style_pool, depth + 1u32) { return true }
+    }
+    false
+}
+
+// Goes back to where a box ends whose content went on on the next pages.
+priv fn Paginator.return_to(mut p: Paginator, page: u32, y: f64) -> () {
+    p.cur_page = page
+    p.cur_page_name = p.pages[page.to_u64()].page_name.clone()
+    p.cursor_y = y
+    p.page_is_empty = false
+    p.cur_page_committed = true
+}
+
+// The same for a box that can end on a later page than `page`, at `y` if that page had no end.
+priv fn Paginator.go_back_to(mut p: Paginator, page: u32, y: f64) -> () {
+    let (pg, end) = (page, y)
+    while pg < p.cur_page {
+        let room = p.pages[pg.to_u64()].fragment_h - p.reserved_bottom
+        if end <= room + FIT_SLACK { break }
+        end = end - room + p.continuation_top
+        pg += 1u32
+    }
+    if pg < p.cur_page || end < p.cursor_y { p.return_to(pg, end) }
+}
+
 priv struct OverflowPiece {
     slot: Option<LayoutBox>
     x_offset: f64
@@ -3793,12 +3839,13 @@ priv fn Paginator.place_banded_slot(
     mut p: Paginator,
     mut slot: Option<LayoutBox>,
     x_offset: f64,
+    spills: bool,
     fixed_boxes: [LayoutBox],
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
     if std.mem.take(mut slot) is .Some(b) {
-        p.place_banded_container(move b, x_offset, fixed_boxes, mut fonts, images)
+        p.place_banded_container(move b, x_offset, spills, fixed_boxes, mut fonts, images)
     }
 }
 
@@ -4102,6 +4149,8 @@ priv struct PlaceFrame {
     laid_h: f64
     has_explicit_h: bool
     is_sized_item: bool
+    // The box ends on its first page, but its content goes on on the next ones.
+    spills: bool
     orphans: u64
     widows: u64
     draw_chrome: bool
@@ -4475,7 +4524,10 @@ priv fn Paginator.place_box_iterative(
             }
 
             p.pages[frame.held.0.to_u64()].held_h -= frame.held.1
-            if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
+            if frame.spills {
+                p.return_to(frame.slice_start_page, frame.slice_start_y + std.f64.max(0.0, frame.laid_h - frame.bot_inset))
+                frame.trailing_margin = 0.0
+            } else if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
                 p.cursor_y = frame.max_page_y
             }
             // R2-PAG-03: If this container enclosed floats in layout (e.g. BFC / flow-root / body),
@@ -4778,8 +4830,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
         box_fn_block_policy = has_blk_pol
     }
 
+    let spills = !has_forced && box_h <= rem + FIT_SLACK && slot is .Some(b) && p.flows_past(b, b.rect.y + rem)
     // Fast path: box (plus any footnotes it carries) fits completely on current page with no internal forced breaks
-    if !has_forced && box_h + box_fn_growth <= rem + FIT_SLACK {
+    if !has_forced && !spills && box_h + box_fn_growth <= rem + FIT_SLACK {
         p.place_atomic_slot(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true
@@ -4801,7 +4854,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     // PAG-10: break-inside: avoid on a block taller than remaining space MUST break
     // before the block on a non-empty page, even when taller than one full page.
     // So does a box of which only the edge would stay here, unless a fresh page has no more room.
-    let moves = !has_forced && !p.page_is_empty && box_h > rem + FIT_SLACK && (brk_inside == BreakValue.Avoid
+    let moves = !has_forced && !p.page_is_empty && p.cursor_y > p.continuation_top + FIT_SLACK && (box_h > rem + FIT_SLACK || (spills && !p.pages[p.cur_page.to_u64()].boxes.is_empty())) && (brk_inside == BreakValue.Avoid
         || (slot is .Some(b) && !p.pages[p.cur_page.to_u64()].boxes.is_empty()
             && starts_too_late(b, rem, p.style_pool, p.edge_pool, 0u32)
             && !starts_too_late(b, page_h, p.style_pool, p.edge_pool, 0u32)))
@@ -4815,7 +4868,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         }
         rem = p.remaining_h()
         page_h = p.page_content_h()
-        if box_h + p.footnote_growth(slot) <= rem + FIT_SLACK {
+        spills = box_h <= rem + FIT_SLACK && slot is .Some(b) && p.flows_past(b, b.rect.y + rem)
+        if !spills && box_h + p.footnote_growth(slot) <= rem + FIT_SLACK {
             p.place_atomic_slot(mut slot, x_offset)
             if is_named_participant {
                 p.cur_page_committed = true
@@ -4857,7 +4911,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
         || is_empty_kids
-        || (!has_forced && brk_inside == BreakValue.Avoid && box_h <= page_h + FIT_SLACK)
+        || (!has_forced && !spills && brk_inside == BreakValue.Avoid && box_h <= page_h + FIT_SLACK)
         || (has_col_rules && box_h <= page_h + FIT_SLACK)
     {
         if !p.page_is_empty && box_h > rem + FIT_SLACK {
@@ -4893,7 +4947,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         || (kind == BoxKind.Flex
             && (flex_dir == FlexDirection.Row || flex_dir == FlexDirection.RowReverse))
     {
-        p.place_banded_slot(mut slot, x_offset, fixed_boxes, mut fonts, images)
+        p.place_banded_slot(mut slot, x_offset, spills, fixed_boxes, mut fonts, images)
         p.cur_page_committed = true
         p.ensure_page_for_side(brk_after)
         return false
@@ -4901,7 +4955,9 @@ priv fn Paginator.try_dispatch_or_push_frame(
 
     // Paragraph / text-line block with orphans & widows support
     if all_text {
+        let (page, end_y) = (p.cur_page, p.cursor_y + box_h)
         p.place_text_block_slot(mut slot, x_offset, fixed_boxes, mut fonts, images)
+        if spills { p.return_to(page, end_y) }
         p.cur_page_committed = true
         p.ensure_page_for_side(brk_after)
         return false
@@ -5019,6 +5075,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         laid_h: box_h
         has_explicit_h: box_has_explicit_h
         is_sized_item
+        spills
         flex_row_gap: if kind == BoxKind.Flex { .Some(row_gap) } else { .None }
         orphans: box_orphans
         widows: box_widows
@@ -6363,7 +6420,7 @@ priv fn extract_block_container_info(
         let st = p.style_pool.styles[box.style_id.to_u64()]
         let top_inset = box_e.border.top + box_e.padding.top
         let bot_inset = box_e.border.bottom + box_e.padding.bottom
-        let wrap_children = box_needs_fragment_wrapper(box, p.style_pool, p.extras.view_of())
+        let wrap_children = box_needs_fragment_wrapper(box, p.style_pool, p.extras.view_of()) || (p.wraps_items && (box.flags & BOX_FLAG_ITEM) != 0u8)
         let draw_chrome = has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of()) || wrap_children
         let has_own_svg = box.extra_id != BOX_EXTRA_NONE
             && box.extra_id.to_u64() < p.extras.len()
@@ -6513,6 +6570,7 @@ priv fn place_parallel_band(
     mut slots: Vec<Option<LayoutBox>>,
     order: [u64],
     align_items: AlignItems,
+    rows_grow: bool,
     start_y: f64,
     x_offset: f64,
     fixed_boxes: [LayoutBox],
@@ -6552,15 +6610,24 @@ priv fn place_parallel_band(
         }
         p.cur_page = target_pg
         p.cur_page_name = p.pages[target_pg.to_u64()].page_name.clone()
-        p.cursor_y = std.f64.max(0.0, target_y)
+        p.cursor_y = if target_pg == first { target_y } else { std.f64.max(0.0, target_y) }
         p.page_is_empty = if target_pg == first { empty } else { target_y <= p.continuation_top + 0.5 }
         p.cur_page_committed = if target_pg == first { committed } else { false }
         // Only stretching with height:auto sets the height of an item. Other items end where their content does.
         let st = p.style_pool.styles[item.style_id.to_u64()]
         let is_stretched = flex_align_stretches(resolve_item_align(align_items, st.align_self))
             && st.height.is_auto() && !st.margin_top.is_auto() && !st.margin_bottom.is_auto()
+        // An item that is as high as its rows grows with them when they go on on the next page, unless their height is set.
+        let cuts_off = !(rows_grow && (is_stretched || length_has_pct(p.style_pool.styles[item.style_id.to_u64()].height))) && p.style_pool.styles[item.style_id.to_u64()].overflow != Overflow.Visible
+        if cuts_off {
+            let bottom = item.rect.y + item.rect.h
+            drop_cut_off(mut item, bottom, p.style_pool, 0u32)
+        }
+        // Content that overflows an item doesn't move what comes after it.
+        let (start_pg, item_end, overflows) = (p.cur_page, p.cursor_y + item.rect.h, (cuts_off || overflow_fragmentable(item, p.style_pool)) && content_overflows(item, p.style_pool))
         let slot: Option<LayoutBox> = .Some(move item)
         p.place_box_iterative(mut slot, x_offset, is_stretched, fixed_boxes, mut fonts, images)
+        if overflows { p.go_back_to(start_pg, item_end) }
         if p.cur_page > last || (p.cur_page == last && p.cursor_y > bottom) {
             last = p.cur_page
             bottom = p.cursor_y
@@ -6627,11 +6694,36 @@ priv fn finish_parallel_fragments(
     }
 }
 
+// Drops the in-flow content of a box that starts below `bottom`, where the box cuts it off.
+priv fn drop_cut_off(mut b: LayoutBox, bottom: f64, style_pool: StylePool, depth: u32) -> () {
+    if depth >= 16u32 || is_table_box(b.kind) { return }
+    let kids = std.mem.take(mut b.children)
+    for kid in move kids {
+        let c = move kid
+        let pos = style_pool.styles[c.style_id.to_u64()].position
+        if pos != Position.Absolute && pos != Position.Fixed {
+            if c.rect.y >= bottom - 0.05 { continue }
+            drop_cut_off(mut c, bottom, style_pool, depth + 1u32)
+        }
+        box_push(mut b.children, move c)
+    }
+}
+
+// Whether the in-flow content of a box is higher than the box, also where it is cut off.
+priv fn content_overflows(b: LayoutBox, style_pool: StylePool) -> bool {
+    for c in b.children {
+        let pos = style_pool.styles[c.style_id.to_u64()].position
+        if pos != Position.Absolute && pos != Position.Fixed
+            && inflow_overflow_bottom(c, style_pool, 0u32) > b.rect.y + std.f64.max(0.0, b.rect.h) + FIT_SLACK { return true }
+    }
+    false
+}
+
 priv fn item_has_splittable_content(item: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> bool {
     if depth >= 16u32 || is_atomic_kind(item.kind) { return false }
     let st = style_pool.styles[item.style_id.to_u64()]
     if st.break_inside == BreakValue.Avoid || st.has_any_transform() || !st.filters.is_empty()
-        || st.overflow != Overflow.Visible || st.opacity < 0.999
+        || st.opacity < 0.999 || (st.overflow != Overflow.Visible && children_have_forced_break(item, style_pool, st.page_name))
     {
         return false
     }
@@ -6649,6 +6741,34 @@ priv fn item_has_splittable_content(item: LayoutBox, style_pool: StylePool, edge
         let min_line_h = be.border.top + be.padding.top + lh_pt
         if item.rect.h > min_line_h + be.border.bottom + be.padding.bottom + 0.5 {
             return true
+        }
+    }
+    false
+}
+
+// Whether content that overflows the items of a row ends below `end_y`, or only that of an item that isn't split.
+priv fn row_spills(slots: [Option<LayoutBox>], order: [u64], end_y: f64, unsplit: bool, style_pool: StylePool) -> bool {
+    for k in order {
+        let .Some(b) = slots[k] else { continue }
+        if (!unsplit || style_pool.styles[b.style_id.to_u64()].break_inside == BreakValue.Avoid)
+            && overflow_fragmentable(b, style_pool) && inflow_overflow_bottom(b, style_pool, 0u32) > end_y + FIT_SLACK { return true }
+    }
+    false
+}
+
+priv fn row_starts_too_late(slots: [Option<LayoutBox>], order: [u64], end_y: f64, style_pool: StylePool, edge_pool: EdgePool) -> bool {
+    for k in order { if slots[k] is .Some(b) { if starts_too_late(b, end_y - b.rect.y, style_pool, edge_pool, 0u32) { return true } } }
+    false
+}
+
+// Whether a grid with items at `n_rows` heights can have rows that depend on their content, so that they grow with it.
+priv fn has_content_rows(s: ComputedStyle, n_rows: u64) -> bool {
+    if s.grid_auto_rows.is_empty() && n_rows > s.grid_template_rows.len() { return true }
+    for tracks in [s.grid_template_rows.view_of(), s.grid_auto_rows.view_of()] {
+        for t in tracks {
+            let min = if t.kind == TrackSizeKind.MinMax { t.min_kind } else { TrackBreadthKind.Auto }
+            if t.kind != TrackSizeKind.Pt && t.kind != TrackSizeKind.Percent && t.kind != TrackSizeKind.Calc
+                && min != TrackBreadthKind.Pt && min != TrackBreadthKind.Percent && min != TrackBreadthKind.Calc { return true }
         }
     }
     false
@@ -6685,7 +6805,7 @@ priv fn band_can_fragment_in(
         } else {
             item.rect.h
         }
-        if !splittable || min_h > item_avail + FIT_SLACK {
+        if !splittable || min_h > item_avail + FIT_SLACK || starts_too_late(item, item_avail, style_pool, edge_pool, 0u32) {
             // In a merged multi-row grid band, a later row (rel_y > 0.5) that cannot fit its
             // first line on the current page simply starts on the continuation page inside
             // place_parallel_band; it must NOT abort fragmenting earlier rows that already fit.
@@ -6707,14 +6827,48 @@ priv fn has_definite_block_size(st: ComputedStyle) -> bool {
     !st.height.is_auto() || !st.min_height.is_auto() || st.calc_height.is_some()
 }
 
+// Whether a grid item is where its row starts.
+priv fn follows_grid_rows(b: LayoutBox, align_items: AlignItems, style_pool: StylePool) -> bool {
+    let st = style_pool.styles[b.style_id.to_u64()]
+    let align = resolve_item_align(align_items, st.align_self)
+    st.position == Position.Static && !st.margin_top.is_auto() && (flex_align_stretches(align) || align == AlignItems.Start || align == AlignItems.FlexStart)
+}
+
+// Whether the row of a grid item grows when the item goes on on the next page.
+priv fn grows_grid_row(b: LayoutBox, align_items: AlignItems, style_pool: StylePool) -> bool {
+    let s = style_pool.styles[b.style_id.to_u64()]
+    let r = s.grid_row
+    s.position == Position.Static && r.span <= 1u32 && r.end == 0 && r.end_name.is_empty() && s.grid_area.is_empty()
+        && s.height.is_auto() && s.aspect_ratio <= 0.0 && flex_align_stretches(resolve_item_align(align_items, s.align_self))
+}
+
+// Whether a grid item is in a row after the other ones, which are then higher than their row. Where such
+// an item goes on on the next page, its row grows with it, so the next row starts after it.
+priv fn starts_row_after(slots: [Option<LayoutBox>], before: [u64], next: u64, align_items: AlignItems, style_pool: StylePool, edge_pool: EdgePool) -> bool {
+    let .Some(b) = slots[next] else { return false }
+    if !follows_grid_rows(b, align_items, style_pool) { return false }
+    let top = b.rect.y - edge_pool.edges[b.edges_id.to_u64()].margin.top
+    for k in before {
+        let .Some(a) = slots[k] else { continue }
+        let m = edge_pool.edges[a.edges_id.to_u64()].margin
+        if a.rect.y + a.rect.h + m.bottom <= top + 0.5 { continue }
+        if a.rect.y - m.top > top - 1.0 || !grows_grid_row(a, align_items, style_pool) { return false }
+    }
+    true
+}
+
 priv fn Paginator.place_banded_container(
     mut p: Paginator,
     move box: LayoutBox,
     x_offset: f64,
+    // Its rows end on this page, but what is in them does not.
+    spills: bool,
     fixed_boxes: [LayoutBox],
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
+    // A grid with a forced break in it prints what overflows its items as any other box does.
+    let has_forced = children_have_forced_break(box, p.style_pool, p.cur_page_name)
     let children = std.mem.take(mut box.children)
     if children.is_empty() {
         p.place_atomic(move box, x_offset)
@@ -6730,9 +6884,9 @@ priv fn Paginator.place_banded_container(
     } else {
         false
     }
-    let container_avoid = p.style_pool.styles[box.style_id.to_u64()].break_inside == BreakValue.Avoid
+    let container_avoid = !spills && p.style_pool.styles[box.style_id.to_u64()].break_inside == BreakValue.Avoid
     let align_items = p.style_pool.styles[box.style_id.to_u64()].align_items
-    let parallel = box.kind == BoxKind.Grid
+    let parallel = box.kind == BoxKind.Grid || spills
         || box.rect.h > p.page_content_h() + FIT_SLACK
         || (!container_avoid && any_splittable_child && box.rect.h > p.remaining_h() + FIT_SLACK)
     let positioned: Vec<LayoutBox> = []
@@ -6766,6 +6920,10 @@ priv fn Paginator.place_banded_container(
         }
         order[j] = key_idx
     }
+    let n_rows: u64 = 1
+    for i in 1..n { if children[order[i]].rect.y > children[order[i - 1u64]].rect.y + 0.5 { n_rows += 1u64 } }
+    // Rows with a set height stay as high as they are.
+    let rows_grow = box.kind != BoxKind.Grid || has_content_rows(p.style_pool.styles[box.style_id.to_u64()], n_rows)
 
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
@@ -6800,6 +6958,8 @@ priv fn Paginator.place_banded_container(
 
     let prev_band_end_y = box_content_rect(box, p.edge_pool, p.extras.view_of()).y
     let child_slots = wrap_box_slots(move children)
+    let outer_wraps = p.wraps_items
+    p.wraps_items = outer_wraps || spills
     let pos: u64 = 0
     while pos < n {
         let band_start_y = if child_slots[order[pos]] is .Some(cb) { cb.rect.y } else { 0.0 }
@@ -6813,7 +6973,10 @@ priv fn Paginator.place_banded_container(
                 ch = cb.rect.h
             }
             // Same visual row if item starts well before current band ends
-            if cy < band_end_y - 1.0 {
+            if cy < band_end_y - 1.0
+                && !(box.kind == BoxKind.Grid && std.f64.max(0.0, band_start_y - prev_band_end_y) + band_end_y - band_start_y > p.remaining_h() + FIT_SLACK
+                    && starts_row_after(child_slots.view_of(), order[pos..end_pos], order[end_pos], align_items, p.style_pool, p.edge_pool))
+            {
                 band_end_y = std.f64.max(band_end_y, cy + ch)
                 end_pos = end_pos + 1u64
             } else {
@@ -6821,7 +6984,8 @@ priv fn Paginator.place_banded_container(
             }
         }
         let band_h = std.f64.max(0.0, band_end_y - band_start_y)
-        let band_gap = std.f64.max(0.0, band_start_y - prev_band_end_y)
+        // An item that is higher than its row can start above the grid.
+        let band_gap = if box.kind == BoxKind.Grid && pos == 0u64 { band_start_y - prev_band_end_y } else { std.f64.max(0.0, band_start_y - prev_band_end_y) }
         // The end padding and border go along with the last line of a wrapped row.
         let end_h = if end_pos == n && bands_on_page > 0u64 && is_flex_row(box, p.style_pool) && p.reserved_bottom == outer_bottom {
             bot_inset
@@ -6857,7 +7021,10 @@ priv fn Paginator.place_banded_container(
                 p.remaining_h() - (if bands_on_page > 0u64 || is_first_slice { band_gap } else { 0.0 }),
                 p.style_pool, p.edge_pool,
             )
-        let fragment = parallel && (band_h > p.page_content_h() + FIT_SLACK || can_split_band)
+        let too_high = parallel && band_h > p.page_content_h() + FIT_SLACK
+        // Even a row that is higher than a page moves when the first content of an item doesn't fit.
+        let fragment = (parallel && can_split_band) || (too_high && (box.kind != BoxKind.Grid || has_forced || p.page_is_empty
+            || p.cursor_y <= p.continuation_top + FIT_SLACK || !row_starts_too_late(child_slots.view_of(), order[pos..end_pos], band_start_y - band_gap + p.remaining_h(), p.style_pool, p.edge_pool)))
         if forced_before {
             if bands_on_page > 0u64 || !p.page_is_empty || is_side_break(band_brk_before) {
                 let broke_before_first = bands_on_page == 0u64 && is_first_slice
@@ -6872,7 +7039,10 @@ priv fn Paginator.place_banded_container(
                     existing_boxes = snapshot_page_box_counts(p, start_page)
                 }
             }
-        } else if !fragment && !p.page_is_empty && (band_gap + band_h + end_h) > p.remaining_h() + FIT_SLACK {
+        } else if !fragment && !p.page_is_empty && ((band_gap + band_h + end_h) > p.remaining_h() + FIT_SLACK
+            || (parallel && !has_forced && p.cursor_y > p.continuation_top + FIT_SLACK
+                && row_spills(child_slots.view_of(), order[pos..end_pos], band_start_y - band_gap + p.remaining_h(), true, p.style_pool)))
+        {
             let broke_before_first = bands_on_page == 0u64 && is_first_slice
             banded_break_slice(
                 mut p, box, x_offset, draw_chrome, top_inset, BreakValue.Auto,
@@ -6887,12 +7057,13 @@ priv fn Paginator.place_banded_container(
                     existing_boxes.push(p.pages[pg].boxes.len())
                 }
             }
-        } else if (bands_on_page > 0u64 || is_first_slice) && band_gap > 0.0 {
+        } else if (bands_on_page > 0u64 || is_first_slice) && band_gap != 0.0 {
             p.cursor_y = p.cursor_y + band_gap
         }
 
-        if fragment {
-            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, band_start_y, x_offset, fixed_boxes, mut fonts, images)
+        // The row fits, but maybe not the content that overflows its items.
+        if fragment || too_high || (parallel && !has_forced && row_spills(child_slots.view_of(), order[pos..end_pos], band_start_y + p.remaining_h(), false, p.style_pool)) {
+            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, rows_grow, band_start_y, x_offset, fixed_boxes, mut fonts, images)
         } else {
             let page_idx = p.cur_page
             let dx = p.page_origin_x() + x_offset
@@ -6922,6 +7093,7 @@ priv fn Paginator.place_banded_container(
         }
     }
 
+    p.wraps_items = outer_wraps
     p.reserved_bottom = outer_bottom
     p.cursor_y = p.cursor_y + bot_inset
     if parallel {
@@ -6929,7 +7101,9 @@ priv fn Paginator.place_banded_container(
         // fragments; auto-height grids shrink to placed row heights without inflating by truncated row-gap.
         let st_g = p.style_pool.styles[box.style_id.to_u64()]
         let has_explicit_h = has_definite_block_size(st_g)
-        if has_explicit_h {
+        if spills {
+            p.return_to(start_page, start_y + box.rect.h)
+        } else if has_explicit_h {
             let remaining = start_y + box.rect.h
             for pg in start_page..p.cur_page {
                 remaining = remaining - p.pages[pg.to_u64()].content_h
