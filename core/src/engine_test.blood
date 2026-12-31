@@ -2238,15 +2238,66 @@ test "adversarial security bypasses and v170 regression guards" {
     assert engine_test_bytes_contains_ascii(r_tt.pdf_bytes.view_of(), "[Ch.2 ]")
 }
 
+test "svg gradient strokes follow the drawing and rotated gradients stay transparent" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let stroke = render_html_to_pdf("""
+    <style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0 }</style>
+    <svg viewBox="0 0 60 60" style="display:block; margin:30pt 0 0 45pt; width:60pt; height:60pt">
+      <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="60" y2="0">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+      </linearGradient>
+      <path d="M0 30H60" stroke="url(#g)" stroke-width="9"/>
+    </svg>
+    """, opts)
+    // The pattern is moved with the drawing: 45pt right and 30pt down.
+    assert engine_test_bytes_contains_ascii(stroke.pdf_bytes.view_of(), "/Matrix [1 0 0 1 45 -30]")
 
+    let faded = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g" gradientUnits="userSpaceOnUse" r="1" gradientTransform="translate(30 30) rotate(30) scale(30 20)">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="red" stop-opacity="0"/>
+      </radialGradient>
+      <rect width="60" height="60" fill="url(#g)"/>
+    </svg>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(faded.pdf_bytes.view_of(), "/SMask << /Type /Mask /S /Luminosity /G ")
+}
 
+test "svg gradient transparency combines with opacity and with a mask" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let half = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g"><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="blue" stop-opacity="0.5"/></radialGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    // The opacity of the stops times that of the shape.
+    assert engine_test_bytes_contains_ascii(half.pdf_bytes.view_of(), "/ca 0.1 ")
+    // A stop that another at the same offset replaces doesn't count.
+    let replaced = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <linearGradient id="g"><stop stop-color="red"/><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="red" stop-opacity="0.5"/></linearGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(replaced.pdf_bytes.view_of(), "/ca 0.1 ")
 
-
-
-
-
-
-
+    let mask = "<mask id='m'><rect width='30' height='60' fill='white'/></mask>"
+    for (alpha, group) in [("1", false), ("0", true)] {
+        let got = render_html_to_pdf("""
+        <svg viewBox="0 0 60 60" width="60" height="60">$mask
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue" stop-opacity="$alpha"/></linearGradient>
+          <rect width="60" height="60" fill="url(#g)" mask="url(#m)"/>
+        </svg>
+        """, opts)
+        // A PDF has one soft mask at a time, so content that sets one is drawn in a group of its own.
+        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
+        let groups = pdf.split("/S /Transparency").len() - 1
+        assert groups == (if group { 3 } else { 1 })
+    }
+}
 
 test "text far off the page does not stop the render" {
     for style in ["line-height: 1e12", "line-height: 1e300", "margin-left: -1e30px", "letter-spacing: 1e30px", "word-spacing: 1e18px"] {
