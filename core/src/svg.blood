@@ -690,10 +690,8 @@ priv struct SvgState {
     transform_origin: str = ""
     pending_transform: str = ""
     is_in_mask: bool = false
-    // What is in a mask of any kind, also one that doesn't pass on its style.
+    // What is in a mask of any kind and has no mask of its own.
     is_mask_content: bool = false
-    // The text of an element with a mask and no shapes, which has no hidden spans.
-    is_masked_text: bool = false
 }
 
 priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
@@ -775,7 +773,6 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         pending_transform: ""
         is_in_mask: s.is_in_mask
         is_mask_content: s.is_mask_content
-        is_masked_text: s.is_masked_text
     }
 }
 
@@ -1518,34 +1515,42 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
     defs
 }
 
-// The text in an element with the style `st`. Hidden spans in it are left out in a mask and in
-// text that is only printed with its mask.
-priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree, depth: u32, mut out: std.bytes.Bytes) {
+// The text in an element with the style `st`, in pieces that are hidden or not.
+priv fn svg_text_pieces(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree) -> Vec<(str, bool)> {
+    let parts: Vec<(str, bool)> = []
+    svg_collect_text_content(dom, node_id, st, styled, false, 0, mut parts)
+    let pieces: Vec<(str, bool)> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let is_hidden = parts[i].1
+        let buf = std.bytes.Bytes.new()
+        while i < parts.len() && parts[i].1 == is_hidden {
+            buf.push_str(parts[i].0)
+            i += 1
+        }
+        pieces.push((buf.into_str_lossy(), is_hidden))
+    }
+    pieces
+}
+
+priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree, is_clear: bool, depth: u32, mut out: Vec<(str, bool)>) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
-    let idx = node_id.to_u64()
-    let n = dom.nodes[idx]
+    let n = dom.nodes[node_id.to_u64()]
     if n.kind == NodeKind.Text {
-        if n.data_len > 0 {
-            let s = n.data_start.to_u64()
-            let e = s + n.data_len.to_u64()
-            if e <= dom.text_buf.len() {
-                let v: view str = dom.text_buf[s..e]
-                out.push_str(v)
-            }
-        }
+        out.push((dom.node_text(node_id), is_clear || !st.visible))
     } else if n.kind == NodeKind.Element {
         let cid = n.first_child
         while cid != DOM_NONE {
             if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_description(dom, cid) {
                 let child_st = svg_clone_child_state(st)
                 svg_apply_node_attrs(mut child_st, dom, cid, 0.0, 0.0, styled, false)
-                if (!st.is_masked_text && !st.is_in_mask) || (!child_st.display_none && child_st.visible && child_st.opacity > 0.0) {
-                    svg_collect_text_content(dom, cid, child_st, styled, depth + 1, mut out)
+                if !child_st.display_none {
+                    svg_collect_text_content(dom, cid, child_st, styled, is_clear || child_st.opacity <= 0.0, depth + 1, mut out)
                 }
             } else if dom.nodes[cid.to_u64()].kind == NodeKind.Text {
-                svg_collect_text_content(dom, cid, st, styled, depth + 1, mut out)
+                svg_collect_text_content(dom, cid, st, styled, is_clear, depth + 1, mut out)
             }
             cid = dom.nodes[cid.to_u64()].next_sibling
         }
@@ -1877,21 +1882,18 @@ priv fn svg_can_have_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
 // The box that a mask on an element is relative to. An element with only text has no shapes to size it by, so its
 // text is drawn to find where it ends up. Next to shapes, text doesn't count.
 priv fn svg_masked_bbox(
-    dom: DomTree, node_id: u32, tag: str, parent_st: SvgState, mut st: SvgState, vb_w: f64, vb_h: f64,
+    dom: DomTree, node_id: u32, tag: str, parent_st: SvgState, st: SvgState, vb_w: f64, vb_h: f64,
     mut defs: SvgDefs, styled: StyledTree, depth: u32, mut reg: FontRegistry,
 ) -> Rect {
     let bbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
     if (bbox.w > 0.0 && bbox.h > 0.0) || !svg_can_have_text(dom, node_id, 0) { return bbox }
-    st.is_masked_text = true
     let .Some(to_local) = svg_matrix_inverse(st.ctm) else { return bbox }
     let (visits, uses) = (defs.render_visits, defs.use_expansions)
     defs.render_visits = defs.measure_visits
     defs.use_expansions = defs.measure_uses
     defs.is_measuring = true
     let drawn: Vec<DrawCommand> = []
-    let text_st = parent_st.clone()
-    text_st.is_masked_text = true
-    svg_render_element(dom, node_id, text_st, vb_w, vb_h, mut defs, styled, depth, mut reg, mut drawn)
+    svg_render_element(dom, node_id, parent_st, vb_w, vb_h, mut defs, styled, depth, mut reg, mut drawn)
     defs.is_measuring = false
     defs.measure_visits = defs.render_visits
     defs.measure_uses = defs.use_expansions
@@ -2033,6 +2035,8 @@ priv struct SvgTextChunkItem {
     scale: f64
     ux: f64
     advance: f64
+    // Hidden text takes up room but isn't drawn.
+    is_hidden: bool = false
 }
 
 priv fn svg_baseline_dy(reg: FontRegistry, font_id: u32, font_size: f64, dominant_baseline: str) -> f64 {
@@ -2099,6 +2103,32 @@ priv fn svg_shape_text_chunk_item(
     (.Some(SvgTextChunkItem { run, ctm: st.ctm, simple, scale, ux, advance }), advance)
 }
 
+// Adds pieces of text to a chunk, where `pen` is. `has_space` is whether a space is due before the next one.
+priv fn svg_add_text_pieces(
+    pieces: [(str, bool)], st: SvgState, mut pen: Point, span_opacity: f64, has_explicit_xy: bool,
+    mut emitted_any: bool, mut has_space: bool, mut reg: FontRegistry, mut chunk: Vec<SvgTextChunkItem>,
+) {
+    let starts_here = has_explicit_xy
+    for (text, is_hidden) in pieces {
+        let collapsed = collapse_whitespace(text, WhiteSpace.Normal)
+        let core = collapsed.trim()
+        if core.is_empty() {
+            if !collapsed.is_empty() && emitted_any && !starts_here { has_space = true }
+            continue
+        }
+        let emit_txt = if emitted_any && !starts_here && (has_space || collapsed.starts_with(" ")) { " ${core}" } else { core }
+        let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, st, pen.x, pen.y, span_opacity, mut reg)
+        if item_opt is .Some(item) {
+            item.is_hidden = is_hidden
+            chunk.push(move item)
+        }
+        pen.x += adv
+        emitted_any = true
+        has_space = collapsed.ends_with(" ")
+        starts_here = false
+    }
+}
+
 priv fn svg_flush_text_chunk(
     mut chunk: Vec<SvgTextChunkItem>,
     chunk_anchor: str,
@@ -2122,6 +2152,7 @@ priv fn svg_flush_text_chunk(
         _ => 0.0
     }
     for i in 0..chunk.len() {
+        if chunk[i].is_hidden { continue }
         let item = chunk[i].clone()
         item.run.x += shift * item.scale
         if !item.simple {
@@ -2856,6 +2887,28 @@ priv fn svg_render_path_markers(
     }
 }
 
+// Whether a path can enclose something, which points on one straight line can't.
+priv fn svg_has_area(ops: [PathOp]) -> bool {
+    let start = Point { x: 0.0, y: 0.0 }
+    let far = Point { x: 0.0, y: 0.0 }
+    for op in ops {
+        match op {
+            .MoveTo { x, y } => {
+                start = Point { x, y }
+                far = Point { x: 0.0, y: 0.0 }
+            }
+            .LineTo { x, y } => {
+                let to = Point { x: x - start.x, y: y - start.y }
+                if std.f64.abs(far.x * to.y - far.y * to.x) > 0.001 { return true }
+                if std.f64.abs(to.x) + std.f64.abs(to.y) > std.f64.abs(far.x) + std.f64.abs(far.y) { far = to }
+            }
+            .CurveTo { .. } => return true
+            .Close => {}
+        }
+    }
+    false
+}
+
 priv fn svg_emit_shape(
     dom: DomTree,
     ops: Vec<PathOp>,
@@ -2988,8 +3041,7 @@ priv fn svg_emit_shape(
             paint_order_stroke_first: st.paint_order_stroke_first
         }
         if is_split {
-            let b = svg_ops_bbox(path.ops.view_of())
-            if b.w > 0.001 && b.h > 0.001 {
+            if svg_has_area(path.ops.view_of()) {
                 let fill = path.clone()
                 fill.stroke_color = .None
                 fill.stroke_gradient = .None
@@ -3110,7 +3162,7 @@ priv fn svg_render_element(
             let ubbox = if m_units == "userspaceonuse" && mc_units != "objectboundingbox" {
                 Rect.zero()
             } else {
-                svg_masked_bbox(dom, node_id, tag, parent_st, mut st, vb_w, vb_h, mut defs, styled, depth, mut reg)
+                svg_masked_bbox(dom, node_id, tag, parent_st, st, vb_w, vb_h, mut defs, styled, depth, mut reg)
             }
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
@@ -3145,7 +3197,7 @@ priv fn svg_render_element(
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
             let has_paint = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty() || mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
             if is_alpha || !has_paint || !mask_st.visible || std.f64.min(mask_st.opacity, std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)) < 1.0 {
-                mask_st = svg_default_state(mask_ctm, mask_st.color)
+                mask_st = svg_default_state(mask_ctm, st.color)
             }
             mask_st.ctm = mask_ctm
             mask_st.is_mask_content = true
@@ -3157,6 +3209,8 @@ priv fn svg_render_element(
             mask_cmds.push(DrawCommand.RestoreState)
             cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
             pushed_mask = true
+            // Each part of a shape would be masked on its own, so nothing under this mask is split.
+            st.is_mask_content = false
         }
     }
 
@@ -3354,13 +3408,9 @@ priv fn svg_render_element(
             let chunk_anchor = st.text_anchor.clone()
 
             if !has_tspan {
-                let txt_buf = std.bytes.Bytes.new()
-                svg_collect_text_content(dom, node_id, st, styled, 0, mut txt_buf)
-                let txt = collapse_whitespace(txt_buf.into_str_lossy(), WhiteSpace.Normal).trim()
-                let (item_opt, _) = svg_shape_text_chunk_item(txt, st, ux + dx, uy + dy, span_op, mut reg)
-                if item_opt is .Some(item) {
-                    chunk.push(move item)
-                }
+                let pen = Point { x: ux + dx, y: uy + dy }
+                let (emitted_any, has_space) = (false, false)
+                svg_add_text_pieces(svg_text_pieces(dom, node_id, st, styled).view_of(), st, mut pen, span_op, false, mut emitted_any, mut has_space, mut reg, mut chunk)
                 svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut cmds)
             } else {
                 let pen_x = ux + dx
@@ -3430,32 +3480,9 @@ priv fn svg_render_element(
                             if svg_get_attr_ci(dom, cid, "dy") is .Some(dys) {
                                 pen_y += svg_parse_length(dys, vb_h, ts_st.font_size) ?? 0.0
                             }
-                            let ts_buf = std.bytes.Bytes.new()
-                            svg_collect_text_content(dom, cid, ts_st, styled, 0, mut ts_buf)
-                            let collapsed = collapse_whitespace(ts_buf.into_str_lossy(), WhiteSpace.Normal)
-                            if !collapsed.is_empty() {
-                                let core = collapsed.trim()
-                                if core.is_empty() {
-                                    if emitted_any && !has_explicit_xy {
-                                        pending_space = true
-                                    }
-                                } else {
-                                    let has_lead = collapsed.starts_with(" ")
-                                    let has_trail = collapsed.ends_with(" ")
-                                    let emit_txt = if emitted_any && !has_explicit_xy && (pending_space || has_lead) {
-                                        " ${core}"
-                                    } else {
-                                        core
-                                    }
-                                    let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, ts_st, pen_x, pen_y, ts_st.opacity, mut reg)
-                                    if item_opt is .Some(item) {
-                                        chunk.push(move item)
-                                    }
-                                    pen_x += adv
-                                    emitted_any = true
-                                    pending_space = has_trail
-                                }
-                            }
+                            let pen = Point { x: pen_x, y: pen_y }
+                            svg_add_text_pieces(svg_text_pieces(dom, cid, ts_st, styled).view_of(), ts_st, mut pen, ts_st.opacity, has_explicit_xy, mut emitted_any, mut pending_space, mut reg, mut chunk)
+                            pen_x = pen.x
                         }
                     }
                     cid = child.next_sibling
