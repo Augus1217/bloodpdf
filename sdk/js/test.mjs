@@ -1243,10 +1243,16 @@ async function main() {
     assert.ok(clips(text(grids(40, section))).every((h) => h > 100));
 
     // A running element that is met past the limit has its own layout in the page margin.
-    const header = '<header style="position:running(h);width:180pt"><div style="display:grid;grid-template-columns:90pt 90pt"><div>Left</div><div>Right</div></div></header>';
     const page = '<style>@page{margin:80pt;@top-center{content:element(h)}}</style>';
-    const pdf = text(page + grids(40, `<div>${header}End</div>`));
-    assert.match(pdf, /\(Left\) Tj\n[\d.]+ 0 Td\n\(Right\) Tj/, 'the header keeps its columns');
+    const columns = 'display:grid;grid-template-columns:90pt 90pt';
+    const cells = '<div>Left</div><div>Right</div>';
+    for (const header of [
+      `<header style="position:running(h);width:180pt"><div style="${columns}">${cells}</div></header>`,
+      `<header style="position:running(h);width:180pt;${columns}">${cells}</header>`,
+    ]) {
+      const pdf = text(page + grids(40, `<div>${header}End</div>`));
+      assert.match(pdf, /\(Left\) Tj\n[\d.]+ 0 Td\n\(Right\) Tj/, 'the header keeps its columns');
+    }
     engine.dispose();
   });
 
