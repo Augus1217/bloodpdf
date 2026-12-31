@@ -1569,6 +1569,8 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
         if h > 0.0 { w / h } else { 1.0 }
     } else if vb_opt is .Some((_, _, vbw, vbh)) {
         vbw / vbh
+    } else if standalone {
+        0.0 // An image has no ratio of its own from a default width or height.
     } else if h > 0.0 {
         w / h
     } else {
@@ -3401,10 +3403,7 @@ priv fn svg_document_styles(dom: DomTree, w: f64, h: f64) -> StyledTree {
     // The cascade also resolves var() in attributes.
     let uses_var = for i in 0..dom.attrs.len() { if css_has_var_call(dom.attr_value(i)) { break true } } else { false }
     if css.len() == 0 && !uses_var { return empty_styled_tree() }
-    let sess = CssStyleSession.new(parse_stylesheet(css.into_str_lossy()), w, h)
-    sess.rem_pt = dom.root_font_size * 0.75
-    sess.style_initial(dom)
-    sess.into_styled_tree()
+    compute_styles(dom, parse_stylesheet(css.into_str_lossy()), w, h)
 }
 
 pub fn render_svg_with_resources(
@@ -3439,11 +3438,13 @@ priv fn draw_svg(
     let size = svg_intrinsic_size(dom, svg_node_id, standalone)
     let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if svg_parse_viewbox(dom, svg_node_id) is .Some(vb) {
         vb
-    } else if standalone && size.has_width && size.has_height && size.width > 0.0 && size.height > 0.0
-    {
-        // An image without a viewBox is stretched from its own size to the size it is drawn at.
+    } else if standalone {
+        // An image without a viewBox is stretched from its own width and height, if it has them, to
+        // those it is drawn at.
         par = "none"
-        (0.0, 0.0, size.width / 0.75, size.height / 0.75)
+        let own_w = if size.has_width && size.width > 0.0 { size.width } else { target.w }
+        let own_h = if size.has_height && size.height > 0.0 { size.height } else { target.h }
+        (0.0, 0.0, own_w / 0.75, own_h / 0.75)
     } else {
         // Without a viewBox the viewport is measured in CSS pixels. Absolute
         // lengths are converted to these units before mapping to PDF points.
@@ -3508,6 +3509,7 @@ priv fn svg_parse_mini_dom(markup: str) -> (DomTree, Option<u32>) {
         .None
     }
     if root_opt is .Some(root) {
+        dom.svg_root = root
         if svg_lower_ascii(markup).contains("rem") { dom.root_font_size = svg_root_font_size(dom, root, true) }
     }
     (dom, root_opt)
