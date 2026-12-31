@@ -163,7 +163,8 @@ priv fn svg_length_unit(s: str) -> str {
 }
 
 priv fn svg_side_in_viewport_units(dom: DomTree, node_id: u32, name: str) -> bool {
-    svg_length_unit(svg_get_attr_ci(dom, node_id, name) ?? "").starts_with("v")
+    // No other unit has a "v".
+    svg_lower_ascii(svg_get_attr_ci(dom, node_id, name) ?? "").contains("v")
 }
 
 // Parse SVG length into PDF points (1px = 0.75pt) for intrinsic dimensions
@@ -1524,7 +1525,8 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     let hs = svg_get_attr_ci(dom, svg_node_id, "height") ?? ""
     let em = 16.0
     let kept: Option<StyledTree> = .None
-    if packed_str_has(";em;ex;ch;", svg_length_unit(ws)) || packed_str_has(";em;ex;ch;", svg_length_unit(hs)) {
+    let units = svg_lower_ascii("$ws $hs")
+    if units.contains("e") || units.contains("ch") {
         let styled = if standalone { svg_document_styles(dom, 0.0, 0.0) } else { empty_styled_tree() }
         em = svg_root_font_size(dom, svg_node_id, styled, standalone)
         if standalone && !svg_styles_use_viewport(dom) { kept = .Some(move styled) }
@@ -3368,24 +3370,23 @@ priv fn svg_document_styles(dom: DomTree, w: f64, h: f64) -> StyledTree {
         css.push_str("\n")
     }
     // The cascade also resolves var() in attributes.
-    let uses_var = for i in 0..dom.attrs.len() { if css_has_var_call(dom.attr_value(i)) { break true } } else { false }
-    if css.len() == 0 && !uses_var { return empty_styled_tree() }
+    if css.len() == 0 && !css_has_var_call(dom.text_buf) { return empty_styled_tree() }
     compute_styles(dom, parse_stylesheet(css.into_str_lossy()), w, h)
 }
 
 // Whether the size an SVG image is drawn at can change its styles: by an at-rule or a viewport unit.
 priv fn svg_styles_use_viewport(dom: DomTree) -> bool {
-    for sheet in dom.styles { if sheet.contains("@") || svg_has_viewport_unit(sheet) { return true } }
-    for i in 0..dom.attrs.len() { if svg_has_viewport_unit(dom.attr_value(i)) { return true } }
-    false
+    for sheet in dom.styles { if svg_uses_viewport(sheet) { return true } }
+    svg_uses_viewport(dom.text_buf)
 }
 
-priv fn svg_has_viewport_unit(s: str) -> bool {
-    let i: u64 = 2
-    while i < s.len() {
-        let c = s.byte(i - 2)
-        if (s.byte(i - 1) | 32u8) == 'v' && (c == '.' || (c >= '0' && c <= '9')) && (s.byte(i) | 32u8) >= 'b' { return true }
-        i += 1
+priv fn svg_uses_viewport(s: str) -> bool {
+    let last = 0u8
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        // A "v" right after a number and before a letter.
+        if c == '@' || (last == 'v' && (c | 32u8) >= 'b') { return true }
+        last = if (c >= '0' && c <= '9') || c == '.' { '0' } else if last == '0' { c | 32u8 } else { 0u8 }
     }
     false
 }
