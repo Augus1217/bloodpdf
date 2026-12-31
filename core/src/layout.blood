@@ -32,6 +32,8 @@ pub const BOX_FLAG_SPLIT: u8 = 128u8
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
     reported_rows: u64 = 0u64
+    // Rows below this index may have lost their cells, so they can't be laid out again
+    dropped_rows: u64 = 0u64
     col_x: Vec<f64>
     col_w: Vec<f64>
     pre_collapse_col_w: Vec<f64> = []
@@ -50,6 +52,7 @@ pub struct LazyTableSection {
     base_avail_w: f64 = 0.0
     table_is_pct_w: bool = false
     table_min_h: f64 = 0.0
+    table_own_min_h: f64 = 0.0
     table_break_inside_avoid: bool = false
     spacing_h: f64
     spacing_v: f64
@@ -8477,7 +8480,11 @@ priv fn place_oof_in_inline_spans(mut state: LayoutState, mut fonts: FontRegistr
                 }
             }
             if matched_rect is .Some((pr, is_r)) {
-                let fb = position_absolute_box(mut state, mut fonts, pf.node_id, pr, pf.href, line_boxes.view_of(), is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                let fb = if pf.is_pseudo {
+                    position_absolute_pseudo_box(mut state, mut fonts, pf.ps_sid, state.dom.nodes[pf.node_id.to_u64()].pdf_tag_id, pf.ps_text, pr, pf.href, is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                } else {
+                    position_absolute_box(mut state, mut fonts, pf.node_id, pr, pf.href, line_boxes.view_of(), is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                }
                 push_box(mut line_boxes, move fb)
             } else {
                 vpush_pending_abs(mut kept_fix, move pf)
@@ -23936,6 +23943,12 @@ priv fn layout_table_box_from_children(
             state.lazy_sections[li].base_avail_w = avail_w
             state.lazy_sections[li].table_is_pct_w = table_is_pct_w
             state.lazy_sections[li].table_min_h = tbl_min_ch
+            // Without the height of the rows, which is only an estimate here
+            let own_min_h = resolve_block_final_ch(true, tbl_st_h, 0.0, final_cw, avail_h, eff_pad, tbl_eff_bdr, false)
+            let sec_st = state.styled.pool.styles[state.lazy_sections[li].sec_sid.to_u64()]
+            let sec_min_h = resolve_block_final_ch(true, sec_st, 0.0, final_cw, -1.0, EdgeValues.zero(), EdgeValues.zero(), false)
+            let rest_h = pre_bot_ch - lazy_section_estimate(state.lazy_sections[li].rows.len())
+            state.lazy_sections[li].table_own_min_h = if sec_min_h > 0.0 { std.f64.max(own_min_h, sec_min_h + rest_h) } else { own_min_h }
             state.lazy_sections[li].table_break_inside_avoid = table_break_inside_avoid
             for ci in 0..col_spans.len() {
                 state.lazy_sections[li].col_spans.push(col_spans[ci])
@@ -25885,8 +25898,18 @@ pub fn lazy_table_row_group_len(lazy: LazyTableContext, sec_idx: u64, ri: u64) -
     lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri) - ri
 }
 
-pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
-    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].table_min_h } else { 0.0 }
+// Whether the row `ri` and the rows after it still have their cells.
+pub fn lazy_table_has_rows_from(lazy: LazyTableContext, sec_idx: u64, ri: u64) -> bool {
+    ri >= lazy.sections[sec_idx].dropped_rows
+}
+
+priv fn lazy_section_estimate(rows: u64) -> f64 {
+    rows.to_f64() * 20.0
+}
+
+pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64, own: bool) -> f64 {
+    if sec_idx >= lazy.sections.len() { return 0.0 }
+    if own { lazy.sections[sec_idx].table_own_min_h } else { lazy.sections[sec_idx].table_min_h }
 }
 
 pub fn lazy_table_break_inside_avoid(lazy: LazyTableContext, sec_idx: u64) -> bool {
@@ -26286,6 +26309,7 @@ pub fn layout_lazy_table_rows_for_page(
             }
             if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
                 lazy.sections[sec_idx].rows[ri - 2u64].cells = []
+                lazy.sections[sec_idx].dropped_rows = ri - 1u64
             }
             let brk_after = state.styled.pool.styles[row_box.style_id.to_u64()].break_after
             let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
@@ -26322,6 +26346,7 @@ pub fn layout_lazy_table_row(
     let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
     if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
         lazy.sections[sec_idx].rows[ri - 2u64].cells = []
+        lazy.sections[sec_idx].dropped_rows = ri - 1u64
     }
     layout_state_back_to_lazy_ctx(
         move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
@@ -26609,6 +26634,7 @@ pub fn lazy_table_load_streaming_batch(
         lazy.sections[sec_idx].anon_pool = move anon_pool
         lazy.sections[sec_idx].batch_collapsed_grid = .None
         lazy.sections[sec_idx].reported_rows = 0u64
+        lazy.sections[sec_idx].dropped_rows = 0u64
     }
     lazy.dom = move dom
     lazy.node_style = move node_style
@@ -27120,7 +27146,7 @@ priv fn layout_table_section(
             row_x
             tbody_bg
         })
-        let est_h = n_rows.to_f64() * 20.0
+        let est_h = lazy_section_estimate(n_rows)
         let placeholder = make_layout_box(
             BoxKind.TableBodyGroup,
             Rect { x: row_x, y: 0.0, w: table_w, h: est_h },
