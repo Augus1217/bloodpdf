@@ -4067,9 +4067,9 @@ priv fn layout_img_element(
 
     // Replaced images are not sliced across pages, so percentage height constraints
     // against an auto-height containing block resolve against the page height (gh77).
-    let img_avail_h = if avail_h < 0.0 { state.viewport_h } else { avail_h }
+    let img_avail_h = if avail_h < 0.0 && !state.in_fitted_item { state.viewport_h } else { avail_h }
     let css_w = s.width.resolve_opt(avail_w)
-    let css_h = s.height.resolve_opt(if state.in_fitted_item { avail_h } else { img_avail_h })
+    let css_h = s.height.resolve_opt(img_avail_h)
     let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
     let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
 
@@ -15637,7 +15637,7 @@ priv fn layout_flex_box_impl(
         let clamped = clamp_content_height(st, content, avail_h, pad, border)
         if calculated.is_some() || clamped != natural {
             main_avail = clamped
-            if !has_fitted || clamped >= natural { child_avail_h = clamped }
+            if !has_fitted { child_avail_h = clamped }
             // FLX-03: definite_ch is always content height (finalize_container_box adds v_chrome).
             definite_ch = .Some(clamped)
         }
@@ -18092,6 +18092,15 @@ priv fn layout_grid_box_impl(
         let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
         let a_stretches = grid_align_stretches(eff_align, is_rep)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
+        // A percentage height that had nothing to count from counts from the row, now that it is known.
+        let counts_from_row = state.in_fitted_item && child_avail_h < 0.0 && !p.is_anon_text && !p.is_pseudo
+        let has_pct_image = counts_from_row && is_rep && for l in [ps.height, ps.min_height, ps.max_height] { if l.resolve_opt(-1.0).is_none() && l.resolve_opt(span_h).is_some() { break true } } else { false }
+        let pct_h: Option<f64> = if counts_from_row && !is_rep && ps.height.resolve_opt(-1.0).is_none() && ps.height.resolve_opt(span_h) is .Some(h) {
+            let (ipad, ibdr) = (resolve_padding(ps, span_w), resolve_border(ps))
+            .Some(clamp_content_height(ps, to_content_h(ps, h, ipad, ibdr), span_h, ipad, ibdr) + ipad.top + ipad.bottom + ibdr.top + ibdr.bottom)
+        } else {
+            .None
+        }
         if want_stretch || is_subgrid_r {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
@@ -18146,6 +18155,15 @@ priv fn layout_grid_box_impl(
                 }
             } else if target_h > b.rect.h + 0.01 {
                 stretch_box_height(mut state, mut fonts, mut b, target_h)
+            }
+        }
+        if has_pct_image {
+            b = layout_element(mut state, mut fonts, p.node_id, span_w, span_h, href, .None)
+        } else if pct_h is .Some(h) {
+            if h < b.rect.h - 0.01 || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32) {
+                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, .Some(b.rect.w), .Some(h))
+            } else if h > b.rect.h + 0.01 {
+                stretch_box_height(mut state, mut fonts, mut b, h)
             }
         }
         // GRD-08 + R2-GRD-12 + R2-GRD-15: margin: auto overrides align-self / justify-self; baseline & margin-box center
