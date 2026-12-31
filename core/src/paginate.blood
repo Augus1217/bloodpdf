@@ -9498,6 +9498,143 @@ priv struct HoistedBox {
     sub_inlines: Vec<HoistedBox> = []
 }
 
+// ============================================================================
+// Clip culling: Chrome prints through Skia's PDF device, which drops every glyph whose ink box
+// misses the current clip bounds. Text clipped away by overflow never reaches the PDF text
+// layer there, so copy/paste and text extraction do not show it. We do the same.
+// ============================================================================
+
+// A clip with w < 0 is unbounded (no clip yet, or culling off under rotate/scale transforms).
+priv fn paint_clip_unbounded() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
+}
+
+priv fn paint_clip_active(c: Rect) -> bool {
+    c.w >= 0.0
+}
+
+priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
+    if !paint_clip_active(c) {
+        return Rect { x: r.x, y: r.y, w: std.f64.max(0.0, r.w), h: std.f64.max(0.0, r.h) }
+    }
+    let x0 = std.f64.max(c.x, r.x)
+    let y0 = std.f64.max(c.y, r.y)
+    let x1 = std.f64.min(c.x + c.w, r.x + r.w)
+    let y1 = std.f64.min(c.y + c.h, r.y + r.h)
+    Rect { x: x0, y: y0, w: std.f64.max(0.0, x1 - x0), h: std.f64.max(0.0, y1 - y0) }
+}
+
+// Does the box [x0, x1] x [y0, y1] touch the clip? (Skia: SkRect::intersects.)
+priv fn paint_clip_touches(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    !paint_clip_active(c) || (x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
+}
+
+priv fn paint_clip_contains_box(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    !paint_clip_active(c) || (x0 >= c.x && x1 <= c.x + c.w && y0 >= c.y && y1 <= c.y + c.h)
+}
+
+priv fn paint_clip_contains_point(c: Rect, x: f64, y: f64) -> bool {
+    !paint_clip_active(c) || (x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h)
+}
+
+// Conservative ink box of a whole run from the font bbox: (x0, y0, x1, y1) in page space.
+// `slack` widens it for marks, synthetic oblique/bold and strokes.
+priv fn run_conservative_ink(fonts: FontRegistry, run: TextRun, slack: f64) -> (f64, f64, f64, f64) {
+    let m = fonts.metrics(run.font_id)
+    let fs = run.font_size
+    let k = fs / 1000.0
+    let top = std.f64.max(m.bbox_max_y.to_f64() * k, fs)
+    let bot = std.f64.max(-(m.bbox_min_y.to_f64()) * k, fs * 0.5)
+    let left = std.f64.max(-(m.bbox_min_x.to_f64()) * k, 0.0)
+    let right = std.f64.max(m.bbox_max_x.to_f64() * k, fs)
+    (run.x - left - slack, run.y - top - slack, run.x + std.f64.max(0.0, run.width) + right + slack, run.y + bot + slack)
+}
+
+// Drops a run entirely outside the clip (None) or trims it to the glyphs from the first to the
+// last one whose ink box touches the clip, so a line cut at a box edge keeps the letters that
+// touch the box (partly visible ones stay clipped by the clip path). Glyphs without ink
+// (spaces) count by their origin. Runs that cannot be measured per glyph (Standard 14 fonts,
+// mark offsets, colour glyphs, ActualText, synthetic styles, strokes) are kept whole unless
+// their conservative box misses the clip.
+pub fn cull_run_to_clip(move run: TextRun, clip: Rect, fonts: FontRegistry) -> Option<TextRun> {
+    if !paint_clip_active(clip) {
+        return .Some(run)
+    }
+    let whole_only = !run.y_offsets.is_empty() || run.pos_marks || !run.color_glyphs.is_empty()
+        || !run.color_layers.is_empty() || run.actual_text || run.synthetic_bold
+        || run.synthetic_oblique_tan != 0.0 || run.stroke_color.is_some() || run.stroke_width > 0.0
+    let slack = if whole_only { run.font_size + run.stroke_width } else { 0.0 }
+    let (cx0, cy0, cx1, cy1) = run_conservative_ink(fonts, run, slack)
+    if paint_clip_contains_box(clip, cx0, cy0, cx1, cy1) {
+        return .Some(run)
+    }
+    if !paint_clip_touches(clip, cx0, cy0, cx1, cy1) {
+        return .None
+    }
+    let n = run.gids.len()
+    if whole_only || !fonts.is_truetype(run.font_id) || n == 0 {
+        return .Some(run)
+    }
+    let fs = run.font_size
+    let k = fs / 1000.0
+    let text_cps: Vec<u32> = []
+    for ch in run.text.chars() {
+        let cp: u32 = ch
+        text_cps.push(cp)
+    }
+    let text_matches = text_cps.len() == n
+    // The PDF writer adds word spacing after spaces only when text and glyphs line up.
+    let ws_on = run.word_spacing != 0.0 && text_matches && fs > 0.0
+    let pens: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    let pen = run.x
+    let first: u64 = n
+    let last: u64 = 0
+    for i in 0..n {
+        let .Some(gi) = fonts.subset_glyph_ink(run.font_id, run.gids[i]) else { return .Some(run) }
+        pens.push(pen)
+        let hit = if gi.has_ink {
+            paint_clip_touches(clip, pen + gi.x0 * k, run.y - gi.y1 * k, pen + gi.x1 * k, run.y - gi.y0 * k)
+        } else {
+            paint_clip_contains_point(clip, pen, run.y)
+        }
+        if hit {
+            if first == n { first = i }
+            last = i
+        }
+        pen = pen + gi.adv * k + run.letter_spacing
+        if i + 1 < n {
+            if i < run.kerns.len() { pen = pen + run.kerns[i] * k }
+            if ws_on && text_cps[i] == 32u32 { pen = pen + run.word_spacing }
+        }
+    }
+    pens.push(pen)
+    if first == n {
+        return .None
+    }
+    if first == 0 && last + 1 == n {
+        return .Some(run)
+    }
+    // Runs whose text is not kept in the pool are written from their glyphs (ToUnicode); a run
+    // with text that does not map 1:1 to its glyphs keeps the whole string, so keep it whole.
+    if !text_matches && !run.text.is_empty() {
+        return .Some(run)
+    }
+    let gids: Vec<u16> = Vec.with_capacity<u16>(last + 1 - first)
+    let kerns: Vec<f64> = []
+    let kept: Vec<u32> = Vec.with_capacity<u32>(last + 1 - first)
+    for i in first..(last + 1) {
+        gids.push(run.gids[i])
+        if i < run.kerns.len() { kerns.push(run.kerns[i]) }
+        if text_matches { kept.push(text_cps[i]) }
+    }
+    run.x = pens[first]
+    run.width = pens[last + 1] - pens[first]
+    run.gids = gids
+    run.kerns = kerns
+    if text_matches { run.text = encode_utf8_codepoints(kept) }
+    .Some(run)
+}
+
 priv enum PaintTask {
     Enter {
         box: LayoutBox
@@ -11074,6 +11211,9 @@ priv fn run_paint_stack(
     let deferred_collapsed_rows: Vec<DeferredCollapsedRow> = []
     let line_baseline_stack: Vec<f64> = []
     let bg_clip_text_depth: u32 = 0u32
+    // Clip bounds (in the current local coordinates) in force inside each box being painted:
+    // one entry per Enter that pushes an Exit, popped by that Exit.
+    let clip_stack: Vec<Rect> = []
     while !stack.is_empty() {
         let task_opt: Option<PaintTask> = try {
             .Some(stack.pop()?)
@@ -11106,9 +11246,11 @@ priv fn run_paint_stack(
                 let clipped_away = for c in hoisted_clips { if is_empty_clip(c) { break true } } else { false }
                 if clipped_away { continue }
                 let hoisted_clip_count: u32 = hoisted_clips.len().to_u32()
+                let box_clip = if clip_stack.is_empty() { paint_clip_unbounded() } else { clip_stack[clip_stack.len() - 1u64] }
                 for hci in 0..hoisted_clips.len() {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: hoisted_clips[hci].0, radii: hoisted_clips[hci].1 })
+                    box_clip = paint_clip_intersect(box_clip, hoisted_clips[hci].0)
                 }
                 let opacity_v = style_pool.styles[sid].opacity
                 let blend_v = style_pool.styles[sid].mix_blend_mode
@@ -11158,6 +11300,12 @@ priv fn run_paint_stack(
                     let mat = compose_style_transforms(style_pool.styles[sid], paint_r)
                     if mat.a == 1.0 && mat.b == 0.0 && mat.c == 0.0 && mat.d == 1.0 {
                         is_pure_translate = true
+                    }
+                    // Follow the clip through a translation; give up culling under other transforms.
+                    box_clip = if is_pure_translate && paint_clip_active(box_clip) {
+                        Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                    } else {
+                        paint_clip_unbounded()
                     }
                     cmds.push(DrawCommand.Transform { matrix: mat })
                 }
@@ -11327,6 +11475,7 @@ priv fn run_paint_stack(
                 if ov_clip_opt is .Some((clip_rect, clip_radii)) {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: clip_rect, radii: clip_radii })
+                    box_clip = paint_clip_intersect(box_clip, clip_rect)
                 }
 
                 if visible {
@@ -11422,6 +11571,7 @@ priv fn run_paint_stack(
                                     run.y = blink_snap_px_pt(run.y)
                                 }
                             }
+                            let .Some(run) = cull_run_to_clip(move run, box_clip, fonts) else { continue }
                             paint_color_glyphs(fonts, mut run)
                             if !decorations.is_empty() {
                                 let rx = run.x
@@ -11513,6 +11663,7 @@ priv fn run_paint_stack(
                 let is_barrier = is_paint_barrier_style(style_pool.styles[sid], box_z_index(b, extras.view_of()))
                 let exit_rect = if is_collapsed_cell { b.rect } else { paint_r }
                 let kids = if runs_only { [] } else { std.mem.take(mut b.children) }
+                clip_stack.push(box_clip)
                 stack.push(PaintTask.Exit {
                     rect: exit_rect
                     radii
@@ -11596,6 +11747,9 @@ priv fn run_paint_stack(
                 outline,
                 outline_offset,
             } => {
+                if !clip_stack.is_empty() {
+                    clip_stack.truncate(clip_stack.len() - 1u64)
+                }
                 if pushed_line_baseline {
                     let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
                 }
