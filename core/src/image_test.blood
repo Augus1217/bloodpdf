@@ -1126,3 +1126,30 @@ test "register_named keeps a large picture's own bytes, same image as through th
     assert large.register_named("bad", bad.clone()) < 0
     assert large.named_count() == 0
 }
+
+test "gh267 data uri with mismatched raster mime falls back to magic-byte sniffing" {
+    let empty: Vec<u8> = []
+    let png_raw: Vec<u8> = [0, 42, 84, 126]
+    let png_bytes = img_test_make_png(1, 1, 8, 2, empty.view_of(), empty.view_of(), png_raw.view_of())
+    let png_b64 = img_test_encode_base64(png_bytes.view_of())
+
+    let jpg_bytes: Vec<u8> = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20, 0x01, 1, 0x11, 0,
+        0xFF, 0xD9,
+    ]
+    let jpg_b64 = img_test_encode_base64(jpg_bytes.view_of())
+
+    // PNG payload declared as image/jpeg decodes as PNG
+    let img1 = try { decode_image_data_uri(20, "data:image/jpeg;base64,${png_b64}")? } catch { PdfError { .. } => { assert false; return } }
+    assert img1.format == ImageFormat.Png && img1.width == 1 && img1.height == 1
+
+    // JPEG payload declared as image/png decodes as JPEG
+    let img2 = try { decode_image_data_uri(21, "data:image/png;base64,${jpg_b64}")? } catch { PdfError { .. } => { assert false; return } }
+    assert img2.format == ImageFormat.Jpeg && img2.width == 32 && img2.height == 16
+
+    // Non-raster garbage declared as image/jpeg still fails cleanly
+    let bad_b64 = img_test_encode_base64([1u8, 2u8, 3u8, 4u8])
+    let failed = try { let _ = decode_image_data_uri(22, "data:image/jpeg;base64,${bad_b64}")?; false } catch { PdfError { .. } => true }
+    assert failed
+}
