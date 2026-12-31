@@ -2417,18 +2417,134 @@ test "text far off the page does not stop the render" {
     assert render_html_to_pdf_default("<pre style='tab-size: 1e30'>\ta\tb</pre>").page_count > 0u32
 }
 
-test "names of whole document features are found at any place and in any case" {
-    for name in ["footnote", "FootNote", "running(", "TARGET-COUNTER", "target-text"] {
-        let before = ""
-        for _ in 0..20 {
-            assert needs_whole_document("${before}${name}")
-            assert needs_whole_document("${before}${name} { }")
-            before.push("t")
-        }
+test "phase3 body chrome and nested wrapper chain stream without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: 400pt 260pt; margin: 20pt; }
+          body { margin: 0; border: 2pt solid #1e293b; padding: 8pt; font-size: 8pt; }
+          main { border: 1pt solid #0284c7; padding: 6pt; }
+          .card { border: 1pt solid #10b981; padding: 4pt; }
+          table { width: 100%; border-collapse: collapse; }
+          td { padding: 2pt; border-bottom: 0.5pt solid #cbd5e1; }
+        </style></head><body>
+        <main><div class="card">
+        <p>BEFORE-TABLE</p>
+        <table><tbody>
+    """)
+    for i in 0..200u64 {
+        b.push_str("<tr><td>WrapRow ")
+        b.push_u64(i)
+        b.push_str("</td><td>footnote text</td></tr>")
     }
-    for text in ["", "foot", "footnot", "foot note", "running (", "target-count", "target_text", "\u{f6}\u{e4}footnot\u{e9}"] {
-        assert !needs_whole_document(text)
+    b.push_str("</tbody></table><p>AFTER-IN-CARD</p></div><p>AFTER-IN-MAIN</p></main><p>AFTER-IN-BODY</p></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
     }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(BEFORE-TABLE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(WrapRow 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(WrapRow 199) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(AFTER-IN-CARD) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(AFTER-IN-MAIN) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(AFTER-IN-BODY) Tj")
+}
+
+test "phase3 long non-table block document streams incrementally without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 8pt; } .card { border: 0.5pt solid #94a3b8; padding: 3pt; margin: 3pt 0; }</style></head><body>")
+    for i in 0..260u64 {
+        b.push_str("<div class='card'>BlockCard ")
+        b.push_u64(i)
+        b.push_str("</div>")
+    }
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 10u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(BlockCard 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(BlockCard 259) Tj")
+}
+
+test "phase3 streaming GCPM nth page footnotes running elements and forward TOC never fall back" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: 400pt 260pt; margin: 36pt 24pt; @top-center { content: element(hdr); } @footnote { border-top: 0.5pt solid #333; padding-top: 4pt; } }
+          @page :nth(2) { @bottom-center { content: "NTH-PAGE-TWO"; font-size: 8pt; } }
+          body { margin: 0; font-size: 8pt; }
+          .hdr { position: running(hdr); font-size: 8pt; }
+          .hdr::after { content: " P" counter(page) "/" counter(pages); }
+          .fn { float: footnote; font-size: 7pt; }
+          .toc a::after { content: " -> p." target-counter(attr(href), page) " [" target-text(attr(href)) "]"; }
+          table { width: 100%; border-collapse: collapse; }
+          td { padding: 2pt; }
+        </style></head><body>
+        <div class="hdr">STREAM-HDR</div>
+        <div class="toc"><a href="#summary-end">Summary</a></div>
+        <p>Intro text<span class="fn">First streamed footnote</span>.</p>
+        <table><tbody>
+    """)
+    for i in 0..200u64 {
+        b.push_str("<tr><td>GRow ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table><h2 id='summary-end'>Final Appendix</h2></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    assert pc >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(NTH-PAGE-TWO) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "STREAM-HDR P1/${pc}")
+    assert engine_test_bytes_contains_ascii(pdf, "STREAM-HDR P${pc}/${pc}")
+    assert engine_test_bytes_contains_ascii(pdf, "(First streamed footnote) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Final Appendix) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "-> p.${pc} [Final Appendix]")
 }
 
 test "a box that is thinner than a pixel still clips its content" {

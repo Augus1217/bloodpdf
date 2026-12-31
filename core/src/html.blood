@@ -414,6 +414,7 @@ priv struct HtmlBuilder {
     meta: DocumentMeta
     // Cached well-known tag/attr IDs for O(1) hot table parsing (0 Map lookups!)
     id_tbody: u16
+    id_body: u16
     id_td: u16
     id_th: u16
     id_tr: u16
@@ -476,6 +477,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
     let _ = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "")
     let doc_tid = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "#document")
     let id_tbody = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tbody")
+    let id_body = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "body")
     let id_td = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "td")
     let id_th = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "th")
     let id_tr = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tr")
@@ -520,6 +522,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         styles: []
         meta: DocumentMeta.default()
         id_tbody
+        id_body
         id_td
         id_th
         id_tr
@@ -1220,6 +1223,11 @@ pub struct StreamingHtmlParser {
     stream_cur_col: u32 = 0u32
     stream_rowspan_zero: bool = false
     stream_nested_table: u32
+    stream_body_id: u32 = DOM_NONE
+    stream_body_mark: HtmlBatchMark = HtmlBatchMark { nodes_len: 0u64, attrs_len: 0u64, text_len: 0u64, container_id: DOM_NONE }
+    stream_body_blocks: u32 = 0u32
+    stream_body_base_idx: u32 = 0u32
+    stream_block_active: bool = false
     stream_disabled: bool
     pub batch_row_limit: u32
 }
@@ -1248,8 +1256,16 @@ pub fn StreamingHtmlParser.streamed_row_offset(p: StreamingHtmlParser) -> u32 {
     p.stream_base_elem_idx
 }
 
+pub fn StreamingHtmlParser.streamed_block_offset(p: StreamingHtmlParser) -> u32 {
+    p.stream_body_base_idx
+}
+
 pub fn StreamingHtmlParser.last_tbody_id(p: StreamingHtmlParser) -> u32 {
     p.stream_mark.container_id
+}
+
+pub fn StreamingHtmlParser.stream_body_id(p: StreamingHtmlParser) -> u32 {
+    p.stream_body_id
 }
 
 priv fn html_is_utf8_cont(b: u8) -> bool {
@@ -1352,19 +1368,39 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
     true
 }
 
-priv fn HtmlBuilder.check_open_tbody_is_direct_body_table(b: HtmlBuilder) -> Option<u32> {
+priv fn html_is_streamable_wrapper_tag(tag: view str) -> bool {
+    tag == "div" || tag == "main" || tag == "section" || tag == "article"
+        || tag == "aside" || tag == "header" || tag == "footer" || tag == "nav"
+        || tag == "form" || tag == "fieldset" || tag == "blockquote" || tag == "figure"
+        || tag == "details" || tag == "center" || tag == "dialog"
+}
+
+priv fn HtmlBuilder.check_open_tbody_streamable(b: HtmlBuilder) -> Option<u32> {
     let slen = b.open_stack.len()
     if slen < 3 || b.svg_depth > 0 || !b.capped_stack.is_empty() {
         return .None
     }
     let tid = b.open_stack[slen - 1]
     let tbl_id = b.open_stack[slen - 2]
-    let par_id = b.open_stack[slen - 3]
     let t_tag: view str = b.tag_pool[b.nodes[tid.to_u64()].tag_id.to_u64()]
     let tbl_tag: view str = b.tag_pool[b.nodes[tbl_id.to_u64()].tag_id.to_u64()]
-    let par_tag: view str = b.tag_pool[b.nodes[par_id.to_u64()].tag_id.to_u64()]
-    if t_tag == "tbody" && tbl_tag == "table" && par_tag == "body" {
-        return .Some(tid)
+    if t_tag != "tbody" || tbl_tag != "table" {
+        return .None
+    }
+    let idx = slen - 3
+    while true {
+        let aid = b.open_stack[idx]
+        let a_tag: view str = b.tag_pool[b.nodes[aid.to_u64()].tag_id.to_u64()]
+        if a_tag == "body" {
+            return .Some(tid)
+        }
+        if !html_is_streamable_wrapper_tag(a_tag) {
+            return .None
+        }
+        if idx == 0 {
+            return .None
+        }
+        idx -= 1
     }
     .None
 }
@@ -1523,8 +1559,8 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
 }
 
 priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser) -> () {
-    if p.stream_tbody_id == DOM_NONE && !p.stream_disabled {
-        if p.builder.check_open_tbody_is_direct_body_table() is .Some(tid) {
+    if p.stream_tbody_id == DOM_NONE && !p.stream_block_active && !p.stream_disabled {
+        if p.builder.check_open_tbody_streamable() is .Some(tid) {
             p.stream_tbody_id = tid
             p.stream_mark = HtmlBatchMark {
                 nodes_len: p.builder.nodes.len()
@@ -1540,6 +1576,32 @@ priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser
             p.stream_nested_table = 0
         }
     }
+}
+
+priv fn StreamingHtmlParser.try_activate_stream_body(mut p: StreamingHtmlParser, body_id: u32) -> () {
+    if p.stream_body_id == DOM_NONE && !p.stream_disabled && p.builder.svg_depth == 0 {
+        p.stream_body_id = body_id
+        p.stream_body_mark = HtmlBatchMark {
+            nodes_len: p.builder.nodes.len()
+            attrs_len: p.builder.attrs.len()
+            text_len: p.builder.text_buf.len()
+            container_id: body_id
+        }
+        p.stream_body_blocks = 0u32
+        p.stream_body_base_idx = 0u32
+    }
+}
+
+priv fn html_is_non_block_meta_tag(raw_tag: view str) -> bool {
+    std.text.eq_ignore_ascii_case(raw_tag, "style")
+        || std.text.eq_ignore_ascii_case(raw_tag, "script")
+        || std.text.eq_ignore_ascii_case(raw_tag, "link")
+        || std.text.eq_ignore_ascii_case(raw_tag, "meta")
+        || std.text.eq_ignore_ascii_case(raw_tag, "title")
+        || std.text.eq_ignore_ascii_case(raw_tag, "template")
+        || std.text.eq_ignore_ascii_case(raw_tag, "head")
+        || std.text.eq_ignore_ascii_case(raw_tag, "body")
+        || std.text.eq_ignore_ascii_case(raw_tag, "html")
 }
 
 priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, is_eof: bool) -> HtmlFeedStep {
@@ -1739,6 +1801,27 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                             mark: p.stream_mark
                         }
                     }
+                } else if p.stream_tbody_id == DOM_NONE
+                    && p.stream_base_elem_idx == 0u32
+                    && p.stream_body_id != DOM_NONE
+                    && !p.stream_disabled
+                    && p.builder.svg_depth == 0
+                    && p.builder.capped_stack.is_empty()
+                    && p.builder.current_parent() == p.stream_body_id
+                    && !html_is_non_block_meta_tag(raw_tag)
+                {
+                    p.stream_body_blocks += 1u32
+                    if p.stream_body_blocks >= p.batch_row_limit {
+                        p.stream_block_active = true
+                        p.cursor = pos
+                        return HtmlFeedStep.BatchReady {
+                            container_id: p.stream_body_id
+                            batch_node_start: p.stream_body_mark.nodes_len.to_u32()
+                            base_elem_index: p.stream_body_base_idx
+                            is_table_rows: false
+                            mark: p.stream_body_mark
+                        }
+                    }
                 }
             }
             continue
@@ -1754,6 +1837,9 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     let ptid = p.builder.nodes[p.builder.current_parent().to_u64()].tag_id
                     if ptid == p.builder.id_tbody {
                         p.try_activate_stream_tbody()
+                        if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0 {
+                            p.stream_cur_col = 0u32
+                        }
                         let a_st = p.builder.attrs.len().to_u32()
                         let nid = p.builder.append_node(NodeKind.Element, p.builder.id_tr, false, a_st, 0u32)
                         let _ = p.builder.push_open(nid, p.builder.id_tr, false)
@@ -1764,6 +1850,14 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     let ptid = p.builder.nodes[p.builder.current_parent().to_u64()].tag_id
                     if ptid == p.builder.id_tr {
                         if b3 == '>' {
+                            if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0 {
+                                while p.stream_cur_col.to_u64() < p.stream_rowspan_rem.len()
+                                    && p.stream_rowspan_rem[p.stream_cur_col.to_u64()] > 0u32
+                                {
+                                    p.stream_cur_col += 1u32
+                                }
+                                p.stream_cur_col += 1u32
+                            }
                             let a_st = p.builder.attrs.len().to_u32()
                             let nid = p.builder.append_node(NodeKind.Element, p.builder.id_td, false, a_st, 0u32)
                             let _ = p.builder.push_open(nid, p.builder.id_td, false)
@@ -1914,6 +2008,8 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
                 if !in_svg && stored_tid == p.builder.id_tbody {
                     p.try_activate_stream_tbody()
+                } else if !in_svg && stored_tid == p.builder.id_body {
+                    p.try_activate_stream_body(node_id)
                 }
 
                 if !in_svg && tag_lower == "pre" {
@@ -2106,8 +2202,13 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
         p.builder.nodes[cid].first_child = DOM_NONE
         p.builder.last_child[cid] = DOM_NONE
     }
-    p.stream_base_elem_idx += p.stream_batch_rows
-    p.stream_batch_rows = 0u32
+    if p.stream_block_active && mark.container_id == p.stream_body_id {
+        p.stream_body_base_idx += p.stream_body_blocks
+        p.stream_body_blocks = 0u32
+    } else {
+        p.stream_base_elem_idx += p.stream_batch_rows
+        p.stream_batch_rows = 0u32
+    }
 }
 
 pub fn StreamingHtmlParser.finish_dom(mut p: StreamingHtmlParser) -> DomTree {
