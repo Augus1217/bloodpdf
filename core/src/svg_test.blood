@@ -1640,7 +1640,7 @@ test "a mask passes on its style and that of the elements around it" {
     let cases: Vec<(str, str, str, Vec<(Color, f64)>)> = [
         ("", "fill='white' visibility='hidden'", "", []), ("", "fill='white' visibility='hidden' style='visibility:bogus'", "", []), ("", "fill='white' fill-opacity='.5'", "", [(white, 0.5)]), ("", "fill='white' opacity='.5'", "", [(white, 1.0)])
         ("fill='white'", "", "", [(white, 1.0)]), ("fill='white' opacity='.5'", "", "", [(white, 1.0)]), ("fill='white'", "fill='none'", "", []), ("visibility='hidden'", "", "fill='white'", [])
-        ("style='color:black;color:white'", "", "fill='currentColor'", [(white, 1.0)])
+        ("style='color:black;color:white'", "", "fill='currentColor'", [(white, 1.0)]), ("fill='white'", "", "style='all:unset'", [])
     ]
     for (around, mask, shape, want) in cases {
         let reg = FontRegistry.new()
@@ -1661,6 +1661,48 @@ test "a mask passes on its style and that of the elements around it" {
         }
     }
     assert sizes == [16.0]
+}
+
+test "the opacity of a mask only counts for what has an opacity of its own" {
+    let cases: Vec<(str, str, Vec<f64>, u64)> = [("0", "", [], 1), (".5", "", [], 1), (".5", "fill-opacity='.5'", [], 1), ("0", "opacity='.5'", [], 0), (".5", "opacity='.5'", [0.25], 1), ("1", "opacity='.5'", [0.5], 1)]
+    for (mask, shape, groups, shapes) in cases {
+        let reg = FontRegistry.new()
+        let alphas: Vec<f64> = []
+        let count: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' opacity='$mask'><g $shape><path d='M0 0H9V9z'/></g></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                for c in mask_cmds {
+                    if c is DrawCommand.BeginOpacityGroup { alpha } { alphas.push(alpha) }
+                    if c is DrawCommand.DrawPath { .. } { count += 1 }
+                }
+            }
+        }
+        assert alphas == groups && count == shapes
+    }
+}
+
+test "a value that can't be read is ignored in a mask, and a reset still counts outside masks" {
+    let path = "<path d='M0 5H9' stroke='red' stroke-width='4' stroke-dasharray='1 2' style='stroke-width:-1;stroke-dasharray:bogus'/>"
+    let shown = "<path d='M0 5H9' stroke='red' visibility='hidden' style='visibility:revert'/>"
+    let reg = FontRegistry.new()
+    let found: Vec<(f64, u64)> = []
+    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m'>$path</mask>$shown<rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        let paths: Vec<DrawCommand> = if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { mask_cmds.clone() } else { [cmd.clone()] }
+        for c in paths { if c is DrawCommand.DrawPath { path } { if path.stroke_color.is_some() { found.push((path.stroke_width, path.dash_array.len())) } } }
+    }
+    assert found == [(1.0, 0u64), (4.0, 2u64)]
+}
+
+test "text is anchored by the direction and by its first span" {
+    for (attrs, content, is_left) in [
+        ("", "Abc", false), ("style='direction:rtl'", "Abc", true), ("direction='rtl'", "Abc", true), ("direction='rtl' text-anchor='end'", "Abc", false)
+        ("", "<tspan text-anchor='end'>Abc</tspan>", true), ("", "A<tspan text-anchor='end'>bc</tspan>", false)
+    ] {
+        let reg = FontRegistry.new()
+        for cmd in render_svg_str("<svg viewBox='0 0 99 99'><style>g{fill:red}</style><text x='50' y='50' $attrs>$content</text></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawText { run } { assert (run.x < 49.0) == is_left }
+        }
+    }
 }
 
 test "what is in a mask inherits from the mask" {
