@@ -3306,34 +3306,43 @@ test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embe
     assert res.warnings[0] == "no glyph for U+2212"
 }
 
-test "a streamed document has the measurements and the PDF of one that isn't streamed" {
-    let css = "<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:8px}td{padding:3px}</style>"
-    let (blocks, rows, plain_rows): (str, str, str) = ("", "", "")
+// Measures a document that has to be streamed: each value with its page, top edge, height and scroll height.
+priv fn measure_streamed(html: str) -> str {
+    let opts = RenderOptions.default()
+    let plain = render_html_to_pdf(html, opts)
+    opts.measure_attr = "Data-M"
+    let sr = StreamingRenderer.new(opts.clone())
+    sr.push_html_chunk(std.bytes.of_str(html).view_of())
+    assert sr.active
+    let got = render_html_to_pdf(html, opts)
+    assert got.pdf_bytes == plain.pdf_bytes
+    let out = ""
+    for m in got.measurements { out.push("${m.value}:${m.page}/${m.rect.y}/${m.rect.h}/${m.scroll_h} ") }
+    out
+}
+
+test "a streamed document is measured as a whole and prints the same" {
+    let css = "<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}table{border-spacing:0}td,th{padding:0;height:20px}</style>"
+    let cut = "style=\"height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>"
+    // 18 rows of 20px fit on a page.
+    let (blocks, rows, marked): (str, str, str) = ("", "", "")
     for i in 0..200u64 {
-        plain_rows.push("<tr><td>a<td>b")
-        blocks.push("<div data-m=\"b$i\" style=\"margin:${i % 5u64}px 0;height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>")
-        rows.push("<tr data-m=\"r$i\"><td>a<td><div data-m=\"d$i\" style=\"height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>")
+        blocks.push(if i % 100u64 == 99u64 { "<div data-m=\"b$i\" $cut" } else { "<div $cut" })
+        rows.push("<tr><td></td><td></td></tr>")
+        marked.push(if i % 100u64 == 99u64 { "<tr data-m=\"r$i\"><td></td><td data-m=\"c$i\"><div $cut</td></tr>" } else { "<tr><td></td><td></td></tr>" })
     }
-    for html in [
-        "$css<body data-m=\"body\">$blocks<p data-m=\"none\" hidden>x</p>",
+    for (html, want) in [
+        ("$css<body data-m=\"body\">$blocks<p data-m=\"none\" hidden>x</p>", "body:1/20.0/4000.0/4000.0 b99:6/200.0/20.0/33.0 b199:12/40.0/20.0/33.0 none:0/0.0/0.0/0.0 "),
         // Only one row to measure: the other rows are painted together.
-        "$css<style>table{border-collapse:collapse}td{border:1px solid}</style><body><table><tr data-m=\"one\"><td>a<td>b$plain_rows</table>",
+        ("$css<style>table{border-collapse:collapse}td{border:2px solid}</style><body><table data-m=\"t\"><tr data-m=\"one\"><td></td><td></td></tr>$rows</table>", "t:1/20.0/4424.0/4423.0 one:1/21.0/22.0/22.0 "),
         // The table was the last child of its wrapper so far, so its margin was the wrapper's too.
-        "$css<body data-m=\"body\"><main data-m=\"main\"><table data-m=\"table\" style=\"margin-bottom:7px\">$plain_rows</table><div>x</div></main>",
-        // What stands between the rows is printed before the table, also when it comes after the first batch.
-        "$css<body><table data-m=\"table\"><tbody><div data-m=\"before\">x</div>$plain_rows</table>",
-        "$css<body><table data-m=\"table\"><tbody>$plain_rows<div data-m=\"before\">x</div>$plain_rows</table>",
-        "$css<body data-m=\"body\"><main data-m=\"main\" style=\"padding:9px\"><h1 data-m=\"h\">x</h1><table data-m=\"table\"><thead><tr><th data-m=\"th\">a<th>b<tbody>$rows</table><p data-m=\"after\">x</p></main>",
+        ("$css<body data-m=\"body\"><main data-m=\"main\"><table data-m=\"t\" style=\"margin-bottom:7px\">$rows</table><div style=\"height:9px\"></div></main>", "body:1/20.0/4016.0/4016.0 main:1/20.0/4016.0/4016.0 t:1/20.0/4000.0/4000.0 "),
+        ("$css<body data-m=\"body\"><main data-m=\"main\" style=\"padding:10px\"><div data-m=\"h\" style=\"height:30px\"></div><table data-m=\"t\"><thead><tr><th data-m=\"th\"></th><th></th></tr></thead><tbody>$marked</tbody></table><div data-m=\"after\" style=\"height:9px\"></div></main>", "body:1/20.0/4079.0/4079.0 main:1/20.0/4079.0/4079.0 h:1/30.0/30.0/30.0 t:1/60.0/4020.0/4020.0 th:1/60.0/20.0/20.0 r99:6/360.0/20.0/20.0 c99:6/360.0/20.0/20.0 r199:12/320.0/20.0/20.0 c199:12/320.0/20.0/20.0 after:12/340.0/9.0/9.0 "),
+        // What stands between the first rows is printed before the table. After those it isn't printed.
+        ("$css<body><table data-m=\"t\"><tbody><div data-m=\"before\" style=\"height:20px\"></div>$rows</tbody></table>", "before:1/20.0/20.0/20.0 t:1/40.0/4000.0/4000.0 "),
+        ("$css<body><table data-m=\"t\"><tbody>$rows<div data-m=\"lost\">x</div>$rows</tbody></table>", "t:1/20.0/8000.0/8000.0 lost:0/0.0/0.0/0.0 "),
     ] {
-        let opts = RenderOptions.default()
-        let plain = render_html_to_pdf(html, opts)
-        opts.measure_attr = "Data-M"
-        let got = render_html_to_pdf(html, opts)
-        assert got.page_count > 5u32 && got.pdf_bytes == plain.pdf_bytes
-        let (fonts, images) = (FontRegistry.new(), ImageCache.new())
-        let whole = render_dom_impl(parse_html(html), opts.clone(), mut fonts, mut images, true)
-        assert got.measurements.len() > 0u64
-        assert measurements_to_json(got.measurements.view_of()) == measurements_to_json(whole.measurements.view_of())
+        assert measure_streamed(html) == want
     }
 }
 
