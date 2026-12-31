@@ -240,10 +240,17 @@ priv fn style_has_any_background(s: ComputedStyle) -> bool {
     false
 }
 
-// What was counted before a child was laid out.
+// What was there before an item was laid out: counts, and how many positioned boxes were waiting.
 priv struct Counted {
     counters: Vec<CounterEntry> = []
     footnotes: u32 = 0u32
+    quote_depth: u32 = 0u32
+    line_clamp: i32 = -1i32
+    abs: u64 = 0u64
+    fixed: u64 = 0u64
+    fixed_boxes: u64 = 0u64
+    // Whether the item is laid out again for the container queries in it.
+    twice: bool = false
 }
 
 priv struct GridRows {
@@ -306,7 +313,7 @@ priv struct LayoutState {
     // are asked for once per text node and per decorated run.
     last_font_ctx: Option<(u32, ParentFontCtx)> = .None
     last_dec_style: Option<(u32, u32)> = .None
-    // Found when the first container is entered.
+    // Found when they are first needed.
     has_height_readers: bool = false
     height_readers: ContainerHeightReaders = ContainerHeightReaders {}
     // Inside a column's item that fits its content, where an image has no height to be a percentage of.
@@ -316,6 +323,8 @@ priv struct LayoutState {
     // What was measured by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     measured: Map<u32, Measured> = Map.new<u32, Measured>()
+    // How many items around this one are laid out twice for the container queries in them.
+    twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
@@ -1497,10 +1506,7 @@ priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_o
     let kind = state.styled.pool.styles[sid.to_u64()].container_type
     let is_container = kind != ContainerType.Normal && state.styled.container_sheet.is_some()
     if is_container {
-        if !state.has_height_readers {
-            state.has_height_readers = true
-            state.height_readers = find_container_height_readers(state)
-        }
+        ensure_height_readers(mut state)
         let name = state.styled.pool.styles[sid.to_u64()].container_name.clone()
         state.active_containers.push(ActiveContainer { node_id, name, width_pt: cw, height_pt: ch_opt ?? 0.0, is_size: kind == ContainerType.Size })
         restyle_subtree_for_containers(
@@ -15064,35 +15070,35 @@ priv fn subtree_needs_relayout_on_stretch(state: LayoutState, node_id: u32, dept
     false
 }
 
-priv fn has_size_container(state: LayoutState, node_id: u32, depth: u32) -> bool {
+// Whether a definite height for an element gives one to a size container that has none without it. Flex and grid
+// containers pass it on, and so do percentages.
+priv fn gives_container_height(state: LayoutState, node_id: u32, depth: u32) -> bool {
     if depth >= 64u32 { return true }
     let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
-    if s.display == Display.None { return false }
-    if s.container_type == ContainerType.Size { return s.height.resolve_opt(-1.0).is_none() }
+    if s.display == Display.None || s.height.resolve_opt(-1.0).is_some() { return false }
+    if s.container_type == ContainerType.Size { return true }
+    let passes = s.display == Display.Flex || s.display == Display.InlineFlex || s.display == Display.Grid
+        || s.display == Display.InlineGrid || s.display == Display.Contents
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
-        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element && has_size_container(state, cid, depth + 1u32) { return true }
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+            if (passes || cs.display == Display.Contents || length_has_pct(cs.height)) && gives_container_height(state, cid, depth + 1u32) { return true }
+        }
         cid = state.dom.next_sibling(cid)
     }
     false
 }
 
-// Grids and rows that wrap lay such items out twice at every level. Inside this many they do so once.
-priv const MAX_TWICE_LEVELS: u32 = 6u32
+// Items inside this many that are laid out twice are laid out once, since each level doubles the work.
+priv const MAX_TWICE_DEPTH: u32 = 6u32
 
-// Whether an item without a height is, or contains, a size container that has none either. Its queries can
-// change once the item is stretched, even if it stays as high as it was.
-priv fn queries_need_height(state: LayoutState, node_id: u32) -> bool {
-    if state.styled.container_sheet.is_none() { return false }
-    let levels = 0u32
-    let cur = state.dom.nodes[node_id.to_u64()].parent
-    while cur != DOM_NONE {
-        let s = state.styled.pool.styles[state.styled.node_style_id(cur).to_u64()]
-        let is_flex = s.display == Display.Flex || s.display == Display.InlineFlex
-        if s.display == Display.Grid || s.display == Display.InlineGrid || (is_flex && s.flex_wrap != FlexWrap.Nowrap) { levels += 1u32 }
-        cur = state.dom.nodes[cur.to_u64()].parent
-    }
-    levels <= MAX_TWICE_LEVELS && has_size_container(state, node_id, 0u32)
+// Whether container queries in an item can change once it is stretched, even if it stays as high as it was.
+@inline(never)
+priv fn queries_need_height(mut state: LayoutState, node_id: u32) -> bool {
+    if state.styled.container_sheet.is_none() || state.twice_depth >= MAX_TWICE_DEPTH { return false }
+    ensure_height_readers(mut state)
+    (state.height_readers.has_units || !state.height_readers.names.is_empty()) && gives_container_height(state, node_id, 0u32)
 }
 
 priv fn flex_cross_offset(
@@ -15275,6 +15281,12 @@ priv fn find_container_height_readers(state: LayoutState) -> ContainerHeightRead
     out
 }
 
+priv fn ensure_height_readers(mut state: LayoutState) {
+    if state.has_height_readers { return }
+    state.has_height_readers = true
+    state.height_readers = find_container_height_readers(state)
+}
+
 // The sizes of a container that its content can read. A query reads the nearest container with its name,
 // and a unit such as `cqh` the nearest one with `container-type: size`.
 priv fn container_size(active: [ActiveContainer], i: u64, readers: ContainerHeightReaders) -> (f64, f64) {
@@ -15324,19 +15336,64 @@ priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f
     state.measured.insert(node_id, move known)
 }
 
-// Lays out a child again at the size it is stretched to. What it counts starts from what was counted before it.
+@inline(never)
+priv fn count_state(state: LayoutState, twice: bool) -> Counted {
+    Counted {
+        counters: state.counters.clone(), footnotes: state.footnote_counter, quote_depth: state.quote_depth
+        line_clamp: state.line_clamp_remaining, abs: state.pending_abs.len(), fixed: state.pending_fixed.len()
+        fixed_boxes: state.fixed_boxes.len(), twice
+    }
+}
+
+// Lays out item `i` again at the size it is stretched to. What it counts starts from what was counted before it,
+// and its positioned boxes take the place of those from the first time. `before` ends with the state after all items.
 @inline(never)
 priv fn layout_again(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, avail_w: f64, avail_h: f64, href: str,
-    outer_w: f64, outer_h: f64, before: Counted,
+    outer_w: f64, outer_h: f64, mut before: Vec<Counted>, i: u64,
 ) -> LayoutBox {
-    let counted = std.mem.replace(mut state.counters, before.counters.clone())
-    let footnotes = state.footnote_counter
-    state.footnote_counter = before.footnotes
+    let after = count_state(state, false)
+    let depth = state.twice_depth
+    state.counters = before[i].counters.clone()
+    state.footnote_counter = before[i].footnotes
+    state.quote_depth = before[i].quote_depth
+    state.line_clamp_remaining = before[i].line_clamp
+    if before[i].twice { state.twice_depth += 1u32 }
     let b = layout_element_sized(mut state, mut fonts, node_id, avail_w, avail_h, href, .Some(outer_w), .Some(outer_h))
-    state.counters = move counted
-    state.footnote_counter = footnotes
+    state.twice_depth = depth
+    state.counters = after.counters.clone()
+    state.footnote_counter = after.footnotes
+    state.quote_depth = after.quote_depth
+    state.line_clamp_remaining = after.line_clamp
+    let abs = put_tail(mut state.pending_abs, after.abs, before[i].abs, before[i + 1u64].abs)
+    let fixed = put_tail(mut state.pending_fixed, after.fixed, before[i].fixed, before[i + 1u64].fixed)
+    let boxes = put_tail(mut state.fixed_boxes, after.fixed_boxes, before[i].fixed_boxes, before[i + 1u64].fixed_boxes)
+    if abs != 0i64 || fixed != 0i64 || boxes != 0i64 {
+        for j in i + 1u64..before.len() {
+            before[j].abs = (before[j].abs.to_i64() + abs).to_u64()
+            before[j].fixed = (before[j].fixed.to_i64() + fixed).to_u64()
+            before[j].fixed_boxes = (before[j].fixed_boxes.to_i64() + boxes).to_u64()
+        }
+    }
     b
+}
+
+// Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
+priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
+    let added = v.len() - tail
+    if added > 0u64 || from < to {
+        let head = std.mem.take(mut v)
+        let new: Vec<T> = []
+        let rest: Vec<T> = []
+        let i: u64 = 0
+        for x in move head {
+            if i < from { v.push(move x) } else if i >= tail { new.push(move x) } else if i >= to { rest.push(move x) }
+            i += 1u64
+        }
+        for x in move new { v.push(move x) }
+        for x in move rest { v.push(move x) }
+    }
+    added.to_i64() - (to - from).to_i64()
 }
 
 @inline(never)
@@ -15888,7 +15945,8 @@ priv fn layout_flex_box_impl(
             || s_align_content == AlignContent.Stretch)
 
     let all_line_boxes: Vec<Vec<Option<LayoutBox>>> = Vec.with_capacity<Vec<Option<LayoutBox>>>(n_lines)
-    let counted_before: Vec<Counted> = Vec.filled<Counted>(items.len(), Counted {})
+    let counted_before: Vec<Counted> = Vec.filled<Counted>(items.len() + 1u64, Counted {})
+    let twice_depth = state.twice_depth
     let line_cross_sizes: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_max_baselines: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_final_mains: Vec<f64> = Vec.with_capacity<f64>(n_lines)
@@ -16039,7 +16097,11 @@ priv fn layout_flex_box_impl(
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
 
-            counted_before[i] = Counted { counters: state.counters.clone(), footnotes: state.footnote_counter }
+            state.twice_depth = twice_depth
+            let has_height = single_line_uses_container_cross && definite_ch.is_some()
+            let twice = is_row && !it.is_anon_text && !it.is_pseudo && !has_height && queries_need_height(mut state, it.node_id)
+            counted_before[i] = count_state(state, twice)
+            if twice { state.twice_depth += 1u32 }
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
@@ -16308,6 +16370,8 @@ priv fn layout_flex_box_impl(
         }
     }
 
+    state.twice_depth = twice_depth
+    counted_before[items.len()] = count_state(state, false)
     let children_boxes: Vec<LayoutBox> = []
     let max_y = content_y
     let cross_cursor = cross_start
@@ -16409,13 +16473,12 @@ priv fn layout_flex_box_impl(
                     let raw_ch = std.f64.max(0.0, line_cross - bm.top - bm.bottom - ivc)
                     let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
                     let target_h = std.f64.max(b.rect.h, clamped_h)
-                    let had_height = single_line_uses_container_cross && definite_ch.is_some()
                     if !it.is_anon_text && !it.is_pseudo
                         && ((target_h > b.rect.h + 0.01
                                 && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32)))
-                            || (!had_height && queries_need_height(state, it.node_id)))
+                            || counted_before[info_idx].twice)
                     {
-                        b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, it.target_main, target_h, counted_before[info_idx])
+                        b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, it.target_main, target_h, mut counted_before, info_idx)
                     } else if target_h > b.rect.h + 0.01 {
                         stretch_box_height(mut state, mut fonts, mut b, target_h)
                     }
@@ -16448,7 +16511,7 @@ priv fn layout_flex_box_impl(
                             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
                             b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
                         } else {
-                            b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, target_w, cur_h, counted_before[info_idx])
+                            b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, target_w, cur_h, mut counted_before, info_idx)
                         }
                     }
                 }
@@ -17897,10 +17960,14 @@ priv fn layout_grid_box_impl(
     }
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let counted_before: Vec<Counted> = []
+    let twice_depth = state.twice_depth
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     for i in 0..placed.len() {
-        counted_before.push(Counted { counters: state.counters.clone(), footnotes: state.footnote_counter })
         let p = placed[i]
+        state.twice_depth = twice_depth
+        let twice = !p.is_anon_text && !p.is_pseudo && queries_need_height(mut state, p.node_id)
+        counted_before.push(count_state(state, twice))
+        if twice { state.twice_depth += 1u32 }
         let span_w = 0.0
         let active_span_cnt: u64 = 0
         for dc in 0..p.col_span {
@@ -18308,6 +18375,8 @@ priv fn layout_grid_box_impl(
     }
     let auto_ch = std.f64.max(0.0, total_gh)
 
+    state.twice_depth = twice_depth
+    counted_before.push(count_state(state, false))
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
     for i in 0..placed.len() {
         let p = placed[i]
@@ -18354,7 +18423,7 @@ priv fn layout_grid_box_impl(
             let needs_relayout = is_subgrid_r
                 || (target_h > b.rect.h + 0.01 && !p.is_pseudo
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
-                || (!p.is_pseudo && queries_need_height(state, p.node_id))
+                || counted_before[i].twice
             if needs_relayout {
                 let saved_sub_sid = p.style_id
                 if is_subgrid_c || is_subgrid_r {
@@ -18393,7 +18462,7 @@ priv fn layout_grid_box_impl(
                     }
                     state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
                 }
-                b = layout_again(mut state, mut fonts, p.node_id, span_w, span_h, href, b.rect.w, target_h, counted_before[i])
+                b = layout_again(mut state, mut fonts, p.node_id, span_w, span_h, href, b.rect.w, target_h, mut counted_before, i)
                 if is_subgrid_c || is_subgrid_r {
                     state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
                 }
