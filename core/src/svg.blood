@@ -1344,6 +1344,7 @@ priv struct SvgDefs {
     // Measuring the text of elements with a mask has counters of its own.
     measure_visits: u32 = 0u32
     measure_uses: u32 = 0u32
+    text_visits: u32 = 0u32
 }
 
 priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
@@ -1919,14 +1920,20 @@ priv fn svg_compute_element_local_bbox(
     Rect.zero()
 }
 
-// Whether an element can have text. What a `use` refers to isn't looked at.
-priv fn svg_can_have_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
+// Whether an element, or what a `use` in it refers to, can have text.
+priv fn svg_can_have_text(dom: DomTree, node_id: u32, mut defs: SvgDefs, depth: u32) -> bool {
+    defs.text_visits += 1
     let tag = svg_lower_ascii(dom.node_tag(node_id))
-    if tag == "text" || tag == "use" { return true }
+    if tag == "text" || defs.text_visits > SVG_MAX_RENDER_VISITS { return true }
     if depth > 16 { return false }
+    if tag == "use" {
+        let .Some(ref_id) = svg_parse_href_id(dom, node_id) else { return false }
+        let .Some(target) = svg_lookup_def(dom, mut defs, SVG_DEF_IDS, ref_id) else { return false }
+        return svg_can_have_text(dom, target, mut defs, depth + 1)
+    }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
-        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && svg_can_have_text(dom, cid, depth + 1) { return true }
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && svg_can_have_text(dom, cid, mut defs, depth + 1) { return true }
         cid = dom.next_sibling(cid)
     }
     false
@@ -1939,7 +1946,7 @@ priv fn svg_masked_bbox(
     mut defs: SvgDefs, styled: StyledTree, depth: u32, mut reg: FontRegistry,
 ) -> Rect {
     let bbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-    if !svg_can_have_text(dom, node_id, 0) { return bbox }
+    if !svg_can_have_text(dom, node_id, mut defs, 0) { return bbox }
     let .Some(to_local) = svg_matrix_inverse(st.ctm) else { return bbox }
     let (visits, uses) = (defs.render_visits, defs.use_expansions)
     defs.render_visits = defs.measure_visits
