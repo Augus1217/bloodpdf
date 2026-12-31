@@ -170,6 +170,49 @@ priv fn t3_resolve_unicode(raw_cp: u32, seqs: [str]) -> (u32, str) {
     (0u32, "")
 }
 
+priv fn t3_intern_slot(
+    src: RegisteredTtf,
+    slot: u64,
+    mut glyphs: Vec<Type3GlyphDef>,
+    mut total_ops: u64,
+) -> Option<u8> {
+    if slot >= src.new_to_orig.len() || slot >= src.gid_primary_cp.len() { return .None }
+    let slot32 = slot.to_u32()
+    for gi in 0..glyphs.len() {
+        if glyphs[gi].subset_slot == slot32 {
+            return .Some(glyphs[gi].code)
+        }
+    }
+    if glyphs.len() >= 254u64 { return .None }
+    let c = (glyphs.len() + 1u64).to_u8()
+    let orig = src.new_to_orig[slot]
+    let g_ops: Vec<PathOp> = if orig == 0xFFFFu16 {
+        []
+    } else {
+        let .Some(decoded_ops) = ttf_glyph_path_1000(src.ttf, orig) else { return .None }
+        move decoded_ops
+    }
+    total_ops += g_ops.len()
+    if total_ops > 65536u64 { return .None }
+    let adv = src.gid_adv_override[slot]
+    let width = if adv != 65535u16 { adv } else if orig == 0xFFFFu16 { 0u16 } else { ttf_glyph_advance_1000(src.ttf, orig) }
+    let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 16)
+    let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[slot], src.to_unicode_seqs.view_of())
+    glyphs.push(Type3GlyphDef {
+        subset_slot: slot32
+        code: c
+        width_1000: width.to_i32()
+        bbox_min_x: min_x
+        bbox_min_y: min_y
+        bbox_max_x: max_x
+        bbox_max_y: max_y
+        ops: move g_ops
+        unicode: uni_cp
+        unicode_seq: move uni_seq
+    })
+    .Some(c)
+}
+
 // Build a PDF Type3 font glyph set for synthetic-bold TrueType runs so Poppler
 // and PDF viewers render unhinted symmetric 1/32 em bold outlines via the exact
 // Type3 d1 pipeline Chrome/Skia uses, with native /ToUnicode text extraction.
@@ -185,49 +228,13 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
     let src = fonts.ttfs[idx]
     if src.ttf.units_per_em == 0u16 { return false }
 
-    let slot_to_code: Map<u64, u8> = Map.new()
     let glyphs: Vec<Type3GlyphDef> = []
     let codes: Vec<u8> = Vec.with_capacity<u8>(run.gids.len())
     let total_ops = 0u64
 
     for i in 0..run.gids.len() {
-        let slot = run.gids[i].to_u64()
-        if slot >= src.new_to_orig.len() || slot >= src.gid_primary_cp.len() { return false }
-        let code = match slot_to_code.lookup(slot) {
-            .Some(c) => c
-            .None => {
-                if glyphs.len() >= 254u64 { return false }
-                let c = (glyphs.len() + 1u64).to_u8()
-                let orig = src.new_to_orig[slot]
-                let g_ops: Vec<PathOp> = if orig == 0xFFFFu16 {
-                    []
-                } else {
-                    let .Some(decoded_ops) = ttf_glyph_path_1000(src.ttf, orig) else { return false }
-                    move decoded_ops
-                }
-                total_ops += g_ops.len()
-                if total_ops > 65536u64 { return false }
-                let adv = src.gid_adv_override[slot]
-                let width = if adv != 65535u16 { adv } else if orig == 0xFFFFu16 { 0u16 } else { ttf_glyph_advance_1000(src.ttf, orig) }
-                let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 16)
-                let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[slot], src.to_unicode_seqs.view_of())
-                glyphs.push(Type3GlyphDef {
-                    subset_slot: slot.to_u32()
-                    code: c
-                    width_1000: width.to_i32()
-                    bbox_min_x: min_x
-                    bbox_min_y: min_y
-                    bbox_max_x: max_x
-                    bbox_max_y: max_y
-                    ops: move g_ops
-                    unicode: uni_cp
-                    unicode_seq: move uni_seq
-                })
-                slot_to_code.insert(slot, c)
-                c
-            }
-        }
-        codes.push(code)
+        let .Some(code) = t3_intern_slot(src, run.gids[i].to_u64(), mut glyphs, mut total_ops) else { return false }
+        vpush_u8(mut codes, code)
     }
 
     let mark_codes: Vec<u8> = []
@@ -236,42 +243,8 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
         while mi + 2u64 < run.y_offsets.len() {
             let gv = run.y_offsets[mi + 2u64]
             let mslot = if gv > 0.0f32 { gv.to_u32().to_u64() } else { 0u64 }
-            if mslot >= src.new_to_orig.len() || mslot >= src.gid_primary_cp.len() { return false }
-            let code = match slot_to_code.lookup(mslot) {
-                .Some(c) => c
-                .None => {
-                    if glyphs.len() >= 254u64 { return false }
-                    let c = (glyphs.len() + 1u64).to_u8()
-                    let morig = src.new_to_orig[mslot]
-                    let m_ops: Vec<PathOp> = if morig == 0xFFFFu16 {
-                        []
-                    } else {
-                        let .Some(decoded_m) = ttf_glyph_path_1000(src.ttf, morig) else { return false }
-                        move decoded_m
-                    }
-                    total_ops += m_ops.len()
-                    if total_ops > 65536u64 { return false }
-                    let adv = src.gid_adv_override[mslot]
-                    let width = if adv != 65535u16 { adv } else if morig == 0xFFFFu16 { 0u16 } else { ttf_glyph_advance_1000(src.ttf, morig) }
-                    let (min_x, min_y, max_x, max_y) = t3_ops_bbox(m_ops.view_of(), 16)
-                    let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[mslot], src.to_unicode_seqs.view_of())
-                    glyphs.push(Type3GlyphDef {
-                        subset_slot: mslot.to_u32()
-                        code: c
-                        width_1000: width.to_i32()
-                        bbox_min_x: min_x
-                        bbox_min_y: min_y
-                        bbox_max_x: max_x
-                        bbox_max_y: max_y
-                        ops: move m_ops
-                        unicode: uni_cp
-                        unicode_seq: move uni_seq
-                    })
-                    slot_to_code.insert(mslot, c)
-                    c
-                }
-            }
-            mark_codes.push(code)
+            let .Some(code) = t3_intern_slot(src, mslot, mut glyphs, mut total_ops) else { return false }
+            vpush_u8(mut mark_codes, code)
             mi += 3u64
         }
     }
