@@ -6366,85 +6366,12 @@ test "raster images inside an SVG image are drawn" {
     }
 }
 
-priv fn lt_svg_warnings(svg: str) -> Vec<str> {
-    let defs = "<filter id='f'/><linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath><clipPath id='h'><text visibility='hidden'>A</text><use href='#n'/></clipPath><clipPath id='u'><use href='#t'/></clipPath><defs><text id='t'>A</text><text id='n' display='none'>A</text></defs>"
-    lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${svg}</svg>", 300.0, 300.0).warnings
-}
-
-test "an SVG warns once about what it doesn't paint" {
-    let uri = "data:image/svg+xml,<svg viewBox=\"0 0 9 9\"><style>.b{mix-blend-mode:multiply}</style><filter id=\"f\"/><g filter=\"url(%23f)\"><rect width=\"9\" height=\"9\"/><rect class=\"b\" width=\"9\" height=\"9\"/></g></svg>"
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$uri'><img src='$uri'>", 300.0, 300.0)
-    assert lo.warnings == ["svg: mix-blend-mode is not supported", "svg: <filter> is not supported"]
-    let root = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
-    assert root.warnings == ["svg: <filter> is not supported"]
-}
-
-test "an effect that an SVG only warns about doesn't change the box" {
-    let lo = lt_run_layout("<!DOCTYPE html><svg id='a' width='9' height='9' filter='opacity(0)' mix-blend-mode='multiply'><rect width='9' height='9'/></svg>", 300.0, 300.0)
-    let st = lo.style_pool.styles[lt_must_id(lo, "a").style_id.to_u64()]
-    assert st.mix_blend_mode == BlendMode.Normal && st.opacity == 1.0
-}
-
-test "an SVG warns when content is lost with its paint or clip" {
-    for (node, want) in [
-        ("<text fill='none' stroke='url(#g)'>A</text>", "gradient on a <text> stroke"), ("<text fill='none' stroke='url(#p)'>A</text>", "<pattern> on a <text> stroke"),
-        ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
-        ("<pattern id='t' width='.01' height='.01'><rect width='1' height='1'/></pattern><rect width='9' height='9' fill='url(#t)'/>", "<pattern> with more than 4096 tiles"),
-        ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
-        ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
-        ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
-        ("<text><tspan><tspan filter='blur(2px)'>A</tspan></tspan></text>", "<filter>"), ("<text><tspan>A<tspan fill='url(#g)'>B</tspan></tspan></text>", "gradient on a nested <tspan>"),
-        ("<rect width='9' height='9' filter='var(--a, blur(2px))'/>", "<filter>"), ("<rect width='9' height='9' style='--a:blur(2px)' filter='var(--a, none)'/>", "<filter>"),
-        ("<g visibility='hidden' clip-path='url(#c)'><g><rect visibility='visible' width='9' height='9'/></g></g>", "<text> in <clipPath>"),
-        ("<foreignObject style='width:9px;height:50%'>x</foreignObject>", "<foreignObject>"),
-        ("<g clip-path='url(#c)'><use href='#t'/></g>", "<text> in <clipPath>"), ("<g clip-path='url(#c)'><rect width='9' height='9' fill='none' stroke='red'/></g>", "<text> in <clipPath>"),
-        ("<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"),
-        ("<marker markerUnits='userSpaceOnUse' id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<line x2='9' stroke='red' clip-path='url(#c)'/>", "<text> in <clipPath>"),
-        ("<rect width='9' height='9' style='mix-blend-mode:plus-lighter'/>", "mix-blend-mode"), ("<rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:other'/>", "mix-blend-mode"),
-        ("<style>.d{mix-blend-mode:multiply;mix-blend-mode:other}</style><rect class='d' width='9' height='9'/>", "mix-blend-mode"),
-    ] {
-        assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
-    }
-    for (attrs, warns) in [("filter='blur(2px)'", true), ("style='--a:blur(2px)' filter='var(--a, none)'", true), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
-        let lo = lt_run_layout("<!DOCTYPE html><svg width='9' height='9' ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
-        assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
-    }
-}
-
-test "an SVG doesn't warn about what isn't seen anyway" {
-    for node in [
-        "<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text fill='url(#g)'>A<tspan fill='url(#p)'>B</tspan></text>",
-        "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
-        "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
-        "<text stroke='url(#g)'> </text><text stroke='url(#g)' stroke-opacity='0'>A</text><text stroke='url(#g)'><tspan stroke='red'>B</tspan></text>",
-        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/><foreignObject>x</foreignObject>",
-        "<text><tspan fill='url(#g)' filter='url(#f)' visibility='hidden'>A</tspan><tspan fill='url(#g)'>B<tspan>C</tspan></tspan></text>",
-        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/></g><rect width='9' height='9' filter='var(--a, none)'/>",
-        "<g style='--a:none'><rect width='9' height='9' filter='var(--a, blur(2px))'/></g><rect width='9' height='9' style='filter:none' filter='url(#f)'/>",
-        "<foreignObject width='9' height='9' style='width:0'>x</foreignObject><text><tspan opacity='0'><tspan filter='url(#f)'>A</tspan></tspan></text>",
-        "<text><tspan>A<tspan filter='url(#f)' fill='none'>B</tspan><tspan filter='url(#f)'> </tspan></tspan></text>",
-        "<g visibility='hidden' clip-path='url(#c)'><rect visibility='visible' opacity='0' width='9' height='9'/></g>",
-        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/><g visibility='visible'/></g>",
-        "<g clip-path='url(#c)'><rect width='9' height='9' fill='none'/><rect width='9' height='9' fill-opacity='0'/><text fill='none'>A</text><use href='#n'/></g>",
-        "<rect width='9' height='9' style='mix-blend-mode:other'/><rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:initial'/>",
-        "<marker id='e'><path fill='none' d='M0 0h9v9'/></marker><path d='M0 0h9' fill='none' marker-end='url(#e)' clip-path='url(#c)'/><line x2='9' marker-end='url(#missing)' clip-path='url(#c)'/>",
-        "<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-mid='url(#m)' clip-path='url(#c)'/><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>",
-        "<marker id='w' markerWidth='0'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#w)' clip-path='url(#c)'/>",
-        "<g clip-path='url(#c)'/><rect clip-path='url(#c)' visibility='hidden' width='9' height='9'/><rect clip-path='url(#h)' width='9' height='9'/>",
-    ] {
-        assert lt_svg_warnings(node).is_empty()
-    }
-    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/><image width='9' height='9' href='data:image/svg+xml,<svg/>'/></svg>", 300.0, 300.0).warnings.is_empty()
-}
-
-test "an image in a format that can't be decoded gives one warning without its content" {
-    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
-    assert lo.warnings == [
-        "img format not supported: image/webp (use PNG or JPEG)",
-        "bg-image format not supported: image/webp (use PNG or JPEG)",
-        "img format not supported: unknown (use PNG or JPEG)",
-    ]
+test "rem in an SVG in the page is the font size of the document" {
+    let lo = lt_run_layout("<!DOCTYPE html><style>html{font-size:10px}</style><svg id='a' viewBox='0 0 75 75' width='100' height='100'><rect width='5rem' height='9'/></svg>", 300.0, 300.0)
+    let drawn = for cmd in lo.extras[lt_must_id(lo, "a").extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawPath { path } { break lt_approx(svg_ops_bbox(path.ops.view_of()).w, 50.0, 0.1) }
+    } else { false }
+    assert drawn
 }
 
 test "an SVG only loads the images it paints and shares them with list markers" {
@@ -6456,6 +6383,16 @@ test "an SVG only loads the images it paints and shares them with list markers" 
     for extra in shared.extras {
         for cmd in extra.svg_commands { if cmd is DrawCommand.DrawImage { image_id, .. } { assert image_id == shared.images[0].id } }
     }
+}
+
+test "an image in a format that can't be decoded gives one warning without its content" {
+    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
+    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
+    assert lo.warnings == [
+        "img format not supported: image/webp (use PNG or JPEG)",
+        "bg-image format not supported: image/webp (use PNG or JPEG)",
+        "img format not supported: unknown (use PNG or JPEG)",
+    ]
 }
 
 test "image data with a generic type is recognised by its content" {
@@ -7375,4 +7312,73 @@ test "img align right floats the picture" {
     let i = lt_must_id(lo, "i").rect
     assert lt_approx(i.x + i.w, 300.0, 0.01) && lt_approx(i.w, 60.0, 0.01)
     assert lt_approx(i.y, 0.0, 0.01)
+}
+
+test "gh269 table-layout fixed percentage widths include content-box padding and borders like Chrome" {
+    let html_collapse = """
+    <style>
+      body { margin: 0 }
+      table { table-layout: fixed; width: 500px; border-collapse: collapse }
+      th { border: 1px solid #000; padding: 3px 10px }
+    </style>
+    <table><tr><th id="a">A</th><th id="b" style="width:8%">B</th><th id="c" style="width:15%">C</th><th id="d" style="width:15%">D</th></tr></table>
+    """
+    let lo = lt_run_layout(html_collapse, 500.0, 400.0)
+    let b = lt_must_id(lo, "b").rect
+    let c = lt_must_id(lo, "c").rect
+    let d = lt_must_id(lo, "d").rect
+    // 8% of 499px + 20px padding + 1px collapsed border ≈ 60.92px = 45.69pt (not 40px = 30pt)
+    assert lt_approx(b.w, 45.69, 0.5)
+    // 15% of 499px + 20px padding + 1px collapsed border ≈ 95.85px = 71.89pt (not 75px = 56.25pt)
+    assert lt_approx(c.w, 71.89, 0.5)
+    assert lt_approx(d.w, 71.89, 0.5)
+
+    // With box-sizing: border-box, padding + border are NOT added on top of the percentage.
+    let html_bb = """
+    <style>
+      body { margin: 0 }
+      table { table-layout: fixed; width: 500px; border-collapse: collapse }
+      th { box-sizing: border-box; border: 1px solid #000; padding: 3px 10px }
+    </style>
+    <table><tr><th id="a">A</th><th id="b" style="width:8%">B</th><th id="c" style="width:15%">C</th><th id="d" style="width:15%">D</th></tr></table>
+    """
+    let lo_bb = lt_run_layout(html_bb, 500.0, 400.0)
+    let b_bb = lt_must_id(lo_bb, "b").rect
+    assert lt_approx(b_bb.w, 29.94, 0.5)
+}
+
+test "td max-width clamps column min-content width like Chrome and td flex keeps own content height" {
+    let html_mw = """
+    <style>
+      body { margin: 0; font: 8pt sans-serif }
+      table { width: 400px; border-collapse: collapse }
+      th, td { padding: 6px 8px; border: 1px solid #000 }
+      .ell { max-width: 100px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+    </style>
+    <table>
+      <tr><th style="width:30%">M</th><th style="width:70%">X</th></tr>
+      <tr><td id="c1" class="ell">VeryVeryLongUnbreakableTextThatExceedsMaxWidth1234567890</td><td id="c2">B</td></tr>
+    </table>
+    """
+    let lo_mw = lt_run_layout(html_mw, 400.0, 400.0)
+    let c1 = lt_must_id(lo_mw, "c1").rect
+    // 30% of 400px = 120px = 90pt (clamped by max-width: 100px + padding, not blown out to 340px)
+    assert c1.w < 95.0 && c1.w > 85.0
+
+    let html_fl = """
+    <style>
+      body { margin: 0; font: 9pt/1.35 sans-serif }
+      table { width: 300px; border-collapse: collapse }
+      td { border: 1px solid #000; padding: 4pt 6pt }
+    </style>
+    <table><tr>
+      <td id="fcell" style="display:flex;align-items:center;justify-content:space-between"><span>L</span><span>R</span></td>
+      <td id="tcell">Tall 1<br>Tall 2<br>Tall 3</td>
+    </tr></table>
+    """
+    let lo_fl = lt_run_layout(html_fl, 400.0, 400.0)
+    let fcell = lt_must_id(lo_fl, "fcell").rect
+    let tcell = lt_must_id(lo_fl, "tcell").rect
+    // Flex <td> keeps its 1-line content height instead of stretching to the 3-line sibling height
+    assert fcell.h + 15.0 < tcell.h
 }
