@@ -2154,6 +2154,51 @@ pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {
     std.num.max(rows, 1u32)
 }
 
+// Whether the rest of the open table, in the input fed so far, has an element outside its cells. It
+// belongs before the table, so the rows can't be written yet.
+pub fn StreamingHtmlParser.fosters_after_batch(p: StreamingHtmlParser) -> bool {
+    let s = p.buf_str
+    let n = s.len()
+    let i = p.cursor
+    let tables: u32 = 0u32
+    let in_cell = false
+    while i < n {
+        if s.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+            i += 4
+            while i + 2 < n && !(s.byte(i) == '-' && s.byte(i + 1) == '-' && s.byte(i + 2) == '>') { i += 1 }
+            continue
+        }
+        let close = i + 1 < n && s.byte(i + 1) == '/'
+        let from = if close { i + 2 } else { i + 1 }
+        i = from
+        while i < n && html_is_tag_name_char(s.byte(i)) { i += 1 }
+        if i == from { continue }
+        let name: view str = s[from..i]
+        if std.text.eq_ignore_ascii_case(name, "table") {
+            if !close { tables += 1u32 } else if tables == 0u32 { return false } else { tables -= 1u32 }
+        } else if tables == 0u32 {
+            if std.text.eq_ignore_ascii_case(name, "td") || std.text.eq_ignore_ascii_case(name, "th")
+                || std.text.eq_ignore_ascii_case(name, "caption")
+            {
+                in_cell = !close
+            } else if std.text.eq_ignore_ascii_case(name, "tr") || std.text.eq_ignore_ascii_case(name, "tbody")
+                || std.text.eq_ignore_ascii_case(name, "thead") || std.text.eq_ignore_ascii_case(name, "tfoot")
+            {
+                in_cell = false
+            } else if !close && !in_cell
+                && (html_compute_tag_flags(std.text.ascii_lower_str(name.to_owned())) & HTML_TF_IN_TABLE) == 0u32
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
 pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> DomTree {
     let nodes = std.mem.take(mut p.builder.nodes)
     let attrs = std.mem.take(mut p.builder.attrs)
