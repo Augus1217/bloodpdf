@@ -1200,7 +1200,8 @@ async function main() {
       // Four levels of patterns in two groups, and one in six.
       for (const [fill, groups] of [['p3', 2], ['p0', 6]]) {
         const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(groups)}<rect width="10" height="10" fill="url(#${fill})"/>${'</g>'.repeat(groups)}</svg>`;
-        assertValidPdf(engine.render(html), `${fill} in ${groups} groups`);
+        const pdf = Buffer.from(engine.render(html, { compress: false })).toString('latin1');
+        assert.match(pdf, /\n1 0 0 rg\n/, `${fill} in ${groups} groups paints its red tile`);
       }
     } finally {
       engine.dispose();
