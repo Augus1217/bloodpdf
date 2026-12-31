@@ -3868,4 +3868,41 @@ test "css gradient interpolation method keeps the direction and the stops" {
     if r2 is .Some(g) {
         assert g.stops.len() == 2 && g.stops[0].color == Color.rgb(255, 0, 0)
     }
+
+test "css transform arguments keep nested calc and 3D rotations draw their flat projection" {
+    let css = """
+        #c { transform: translate(calc(10px + 50%), calc(2 * 4px)) rotate(calc(10deg + 0.0125turn)); }
+        #z { transform: rotate3d(0, 0, -1, 30deg); }
+        #x { transform: rotateX(60deg); }
+        #y { transform: rotateY(60deg) scale(2); }
+        #g { transform: rotate3d(1, 1, 0, 90deg); }
+        #p { transform: perspective(100px) rotateX(60deg); }
+    """
+    let dom = parse_html("<div id=\"c\">C</div><div id=\"z\">Z</div><div id=\"x\">X</div><div id=\"y\">Y</div><div id=\"g\">G</div><div id=\"p\">P</div>")
+    let st = compute_styles(dom, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    // calc() with its own brackets no longer ends the argument list early.
+    let c = st.style_of(css_find_id(dom, "c"))
+    assert c.transforms.len() == 2
+    assert c.transforms[0] is TransformOp.Translate { x, y, x_pct, .. }
+        && css_test_approx(x, 7.5) && css_test_approx(y, 6.0) && css_test_approx(x_pct, 50.0)
+    assert c.transforms[1] is TransformOp.Rotate { deg } && css_test_approx(deg, 14.5)
+
+    let z = st.style_of(css_find_id(dom, "z"))
+    assert z.transforms.len() == 1 && z.transforms[0] is TransformOp.Rotate { deg } && css_test_approx(deg, -30.0)
+
+    let x = st.style_of(css_find_id(dom, "x"))
+    assert x.transforms[0] is TransformOp.Scale { x: sx, y: sy } && css_test_approx(sx, 1.0) && css_test_approx(sy, 0.5)
+    let y = st.style_of(css_find_id(dom, "y"))
+    assert y.transforms.len() == 2
+    assert y.transforms[0] is TransformOp.Scale { x: sx, y: sy } && css_test_approx(sx, 0.5) && css_test_approx(sy, 1.0)
+
+    // rotate3d(1, 1, 0, 90deg): the 2D part of the rotation matrix.
+    let g = st.style_of(css_find_id(dom, "g"))
+    assert g.transforms[0] is TransformOp.Matrix { m }
+        && css_test_approx(m.a, 0.5) && css_test_approx(m.b, 0.5) && css_test_approx(m.c, 0.5) && css_test_approx(m.d, 0.5)
+
+    // After perspective() the rotation is left out, as before.
+    let p = st.style_of(css_find_id(dom, "p"))
+    assert p.transforms.len() == 2 && p.transforms[1] is TransformOp.Translate { x, y, .. } && x == 0.0 && y == 0.0
 }
