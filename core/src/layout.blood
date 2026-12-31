@@ -5884,27 +5884,38 @@ priv fn find_footnote_marker_target(state: LayoutState, node_id: u32) -> u32 {
     if first_blk != DOM_NONE { first_blk } else { node_id }
 }
 
-priv fn running_max_line_w(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
-    if depth >= 32u32 { return 0.0 }
+// Left and right edge of what a running element shows: its text, images, tables, and nested
+// boxes with a background or border. Nested columns and bands need more room than the longest line.
+priv fn running_content_span(b: LayoutBox, state: LayoutState, depth: u32) -> (f64, f64) {
+    if depth >= 32u32 { return (1.0e18, -1.0e18) }
     if b.kind == BoxKind.TextLine {
-        let cr = box_content_rect(b, edge_pool, extras)
-        return cr.w
+        let cr = box_content_rect(b, state.edges, state.extras.view_of())
+        return (cr.x, cr.x + cr.w)
     }
-    let best = 0.0
-    if b.children.is_empty() && b.run_len > 0u16 {
+    let left = 1.0e18
+    let right = -1.0e18
+    let bdr = state.edges.edges[b.edges_id.to_u64()].border
+    if depth > 0u32
+        && (b.kind == BoxKind.Image || b.kind == BoxKind.Svg || b.kind == BoxKind.Table
+            || bdr.top + bdr.right + bdr.bottom + bdr.left > 0.0
+            || style_has_any_background(state.styled.pool.styles[b.style_id.to_u64()]))
+    {
+        left = b.rect.x
+        right = b.rect.x + b.rect.w
+    }
+    if b.children.is_empty() {
         let rs = b.run_start.to_u64()
-        let rl = b.run_len.to_u64()
-        let total_w = 0.0
-        for ri in 0..rl {
-            total_w = total_w + runs.run_width(rs + ri)
+        for ri in rs..(rs + b.run_len.to_u64()) {
+            left = std.f64.min(left, state.runs.run_x(ri))
+            right = std.f64.max(right, state.runs.run_x(ri) + state.runs.run_width(ri))
         }
-        best = total_w
     }
-    for i in 0..b.children.len() {
-        let cw = running_max_line_w(b.children[i], edge_pool, runs, extras, depth + 1u32)
-        if cw > best { best = cw }
+    for child in b.children {
+        let (cl, cr) = running_content_span(child, state, depth + 1u32)
+        left = std.f64.min(left, cl)
+        right = std.f64.max(right, cr)
     }
-    best
+    (left, right)
 }
 
 priv fn box_min_content_x(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
@@ -6174,16 +6185,15 @@ priv fn layout_running_box(
     if std.f64.abs(rbox.rect.x) > 0.001 || std.f64.abs(rbox.rect.y) > 0.001 {
         shift_box_tree(mut state, mut rbox, -rbox.rect.x, -rbox.rect.y)
     }
-    // Shrink auto-width running block to its natural line width so margin-box alignment works cleanly
+    // Shrink auto-width running block to its natural content width so margin-box alignment works cleanly
     if shrink_running {
-        let max_lw = running_max_line_w(rbox, state.edges, state.runs, state.extras.view_of(), 0u32)
-        if max_lw > 0.0 {
+        let (min_x, max_x) = running_content_span(rbox, state, 0u32)
+        if max_x > min_x {
             let re = state.edges.edges[rbox.edges_id.to_u64()]
-            let tight_w = max_lw + re.padding.left + re.padding.right + re.border.left + re.border.right
+            let tight_w = max_x - min_x + re.padding.left + re.padding.right + re.border.left + re.border.right
             if tight_w < rbox.rect.w {
                 let content_left = rbox.rect.x + re.border.left + re.padding.left
-                let min_x = box_min_content_x(rbox, state.edges, state.runs, state.extras.view_of(), 0u32)
-                if min_x < 1.0e15 && min_x > content_left + 0.01 {
+                if min_x > content_left + 0.01 {
                     shift_box_contents_x(mut state, mut rbox, content_left - min_x)
                 }
                 rbox.rect.w = tight_w

@@ -1686,6 +1686,51 @@ test "engine CSS GCPM running elements position:running() and content:element() 
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Page three body content.)")
 }
 
+test "engine running element keeps nested columns and bands inside the page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("""
+        <!DOCTYPE html><style>
+          @page { size: 400px 300px; margin: 40px 20px; @top-center { content: element(rest); } }
+          @page :first { margin-top: 100px; @top-center { content: element(first); } @bottom-right { content: element(sign); } }
+          body { margin: 0; font: 16px/20px sans-serif; }
+          .first { position: running(first); } .rest { position: running(rest); } .sign { position: running(sign); }
+          .cols { display: flex; justify-content: space-between; } .row { display: flex; }
+          .band { padding: 0 8px; background: #c00; }
+        </style>
+        <div class="first"><div class="cols"><div>LOGO</div><div>QUOTE</div></div><div class="band">BAND</div></div>
+        <div class="rest">REST</div>
+        <div class="sign"><div class="row"><div>NAME</div><div>DATE</div></div></div>
+        <p>One</p><p style="break-before: page">Two</p>
+    """, opts)
+    assert res.page_count == 2u32
+    let pdf = res.pdf_bytes.view_of()
+    // The page area runs from 15pt to 285pt. The columns and the band fill it.
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 15 192.054 Tm\n(LOGO) Tj\n227.328 0 Td\n(QUOTE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "15 172.62 270 15 re")
+    // A row without a band ends at the right edge, and a single line stays centered.
+    assert engine_test_bytes_contains_ascii(pdf, "197.328 -165.12 Td\n(NAME) Tj\n34.668 0 Td\n(DATE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 133.998 207.054 Tm\n(REST) Tj")
+}
+
+test "engine fixed watermark after a long table repeats on every page" {
+    let rows = ""
+    for _ in 0..200 { rows.push("<tr><td>Row</td></tr>") }
+    let mark = "<div class='mark'>DRAFT</div>"
+    let table = "<table><tbody>$rows</tbody></table>"
+    let css = "<style>.mark { position: fixed; top: 40%; left: 20%; transform: rotate(-30deg); opacity: .2; }</style>"
+    for body in ["$mark$table", "$table$mark", "$table<div>$mark</div>"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let res = render_html_to_pdf("<html><head>$css</head><body>$body</body></html>", opts)
+        assert res.page_count > 2u32
+        let marks = 0u32
+        let pdf = std.text.from_utf8_lossy(res.pdf_bytes.view_of())
+        for _ in pdf.split("(DRAFT) Tj") { marks += 1u32 }
+        assert marks == res.page_count + 1u32
+    }
+}
+
 test "engine running elements show the page number and page count of each page" {
     let html = """
         <!DOCTYPE html>
