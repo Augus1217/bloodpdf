@@ -50,6 +50,8 @@ priv struct PageBuilder {
     content_y: f64
     content_w: f64
     content_h: f64
+    raw_content_w: f64 = 0.0
+    raw_content_h: f64 = 0.0
     fragment_h: f64
     print_scale: f64
     margin_left_lu: f64
@@ -545,6 +547,8 @@ priv fn new_page_builder_named(
         content_y: spec.margin_top + page_bdr_w(spec.border_top) + spec.padding_top
         content_w
         content_h
+        raw_content_w: w
+        raw_content_h: h
         fragment_h: blink_ceil_px_pt(h / print_scale)
         print_scale
         margin_left_lu
@@ -731,14 +735,20 @@ priv fn begin_page_content(
         }
         paint_borders_sides(mut cmds, pbox, CornerRadii.zero(), bt, br, bb, bl)
     }
-    // R2-PAG-17: Always clip painted page-area content to the physical page area
-    // (not the ceil-rounded layout width) so overflow and right-edge borders match
-    // Blink's page-area clip and cannot bleed into @page margins.
-    let clip_inset_r = page_bdr_w(pb.spec.border_right) + pb.spec.padding_right
-    let clip_x1 = std.f64.max(pb.content_x, std.f64.min(pb.content_x + pb.content_w, pb.raw_right_x - clip_inset_r))
+    // R2-PAG-17: Always clip painted page-area content to the physical LayoutUnit page area
+    // (raw_content_w x raw_content_h, not the ceil-rounded layout box) so overflow and right/bottom-edge
+    // collapsed borders match Blink's exact page-area clip and cannot bleed into @page margins.
+    let clip_w = if pb.raw_content_w > 0.0 {
+        std.f64.min(pb.content_w, pb.raw_content_w)
+    } else {
+        let clip_inset_r = page_bdr_w(pb.spec.border_right) + pb.spec.padding_right
+        let clip_x1 = std.f64.max(pb.content_x, std.f64.min(pb.content_x + pb.content_w, pb.raw_right_x - clip_inset_r))
+        clip_x1 - pb.content_x
+    }
+    let clip_h = if pb.raw_content_h > 0.0 { std.f64.min(pb.content_h, pb.raw_content_h) } else { pb.content_h }
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.ClipRect {
-        rect: Rect { x: pb.content_x, y: pb.content_y, w: clip_x1 - pb.content_x, h: pb.content_h }
+        rect: Rect { x: pb.content_x, y: pb.content_y, w: clip_w, h: clip_h }
         radii: CornerRadii.zero()
     })
     if pb.print_scale != 1.0 {
@@ -1316,11 +1326,33 @@ priv fn flush_ready_pages(
                             prev_bot = boxes[run_end].rect.y + boxes[run_end].rect.h
                             run_end += 1u64
                         }
-                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts, page_clip)
-                        for clr_i in bi..run_end {
-                            boxes[clr_i].children = []
+                        // If a non-plain TableRow (e.g. a rowspan cell with opaque background) follows immediately,
+                        // paint the contiguous TableRow run via paint_children_z_ordered so collapsed borders paint
+                        // AFTER all cell backgrounds on this page (CSS 2.1 Appendix E, O(rows_on_page) streaming).
+                        if run_end < n_top && boxes[run_end].kind == BoxKind.TableRow {
+                            let all_end = run_end
+                            while all_end < n_top && is_table_part_kind(boxes[all_end].kind) {
+                                all_end += 1u64
+                            }
+                            let batch: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(all_end - bi)
+                            for k in bi..all_end {
+                                batch.push(std.mem.replace(mut boxes[k], empty_box_sid(BoxKind.Block, 0u32)))
+                            }
+                            paint_children_z_ordered(
+                                mut p.stream_cmds, move batch, p.style_pool, p.edge_pool,
+                                p.run_pool, mut p.extras, fonts, images, page_clip,
+                            )
+                            if p.stream_cmds.len() >= 64u64 {
+                                enc_append_cmds(mut p, pw, ph)
+                            }
+                            bi = all_end
+                        } else {
+                            paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts, page_clip)
+                            for clr_i in bi..run_end {
+                                boxes[clr_i].children = []
+                            }
+                            bi = run_end
                         }
-                        bi = run_end
                     } else if is_plain_text_block_fast(boxes[bi], p.style_pool, p.extras.view_of()) {
                         if !p.stream_cmds.is_empty() {
                             enc_append_cmds(mut p, pw, ph)
@@ -6505,10 +6537,8 @@ priv fn paginate_border_rank(b: BorderSide) -> i32 {
         BorderStyle.Solid => 7
         BorderStyle.Dashed => 6
         BorderStyle.Dotted => 5
-        BorderStyle.Ridge => 4
-        BorderStyle.Outset => 3
-        BorderStyle.Groove => 2
-        BorderStyle.Inset => 1
+        BorderStyle.Ridge | BorderStyle.Inset => 4
+        BorderStyle.Groove | BorderStyle.Outset => 2
         BorderStyle.None | BorderStyle.Hidden => 0
     }
     w_rank + s_rank
@@ -6631,18 +6661,18 @@ priv fn place_table_restore_cont_border(
             return
         }
     }
-    // Fallback for lazy/streaming rows without grid edges: only restore when no <thead> repeats
-    if repeat_thead_h <= 0.0 {
-        for ci in 0..row.children.len() {
-            let csid = row.children[ci].style_id.to_u64()
-            if p.style_pool.styles[csid].border_top.style == BorderStyle.None
-                && p.style_pool.styles[csid].border_bottom.style != BorderStyle.None
-                && p.style_pool.styles[csid].border_bottom.style != BorderStyle.Hidden
-            {
-                let cst = p.style_pool.get(row.children[ci].style_id)
-                cst.border_top = cst.border_bottom
-                row.children[ci].style_id = p.style_pool.intern(move cst)
-            }
+    // Fallback for lazy/streaming rows without grid edges: restore stripped top border on continuation
+    // pages (including below repeated <thead>, matching Blink where the continuation body row's own
+    // collapsed top border paints over the repeated <thead> bottom seam).
+    for ci in 0..row.children.len() {
+        let csid = row.children[ci].style_id.to_u64()
+        if p.style_pool.styles[csid].border_top.style == BorderStyle.None
+            && p.style_pool.styles[csid].border_bottom.style != BorderStyle.None
+            && p.style_pool.styles[csid].border_bottom.style != BorderStyle.Hidden
+        {
+            let cst = p.style_pool.get(row.children[ci].style_id)
+            cst.border_top = cst.border_bottom
+            row.children[ci].style_id = p.style_pool.intern(move cst)
         }
     }
 }
@@ -6949,7 +6979,7 @@ priv fn un_align_and_tighten_cell(mut p: Paginator, mut c: LayoutBox, fonts: Fon
         let lh = resolve_line_height_for_font(fonts, fid, cs)
         if va != VerticalAlign.Top {
             let asc = fonts.ascent_pt(fid, fsz)
-            let desc = fonts.descent_pt(fid, fsz)
+            let desc = -fonts.descent_pt(fid, fsz)
             let (asc_lead, _) = blink_leading_space(fonts.is_truetype(fid), lh, asc, desc)
             let v_shift = r0.y - (content_top + asc + asc_lead)
             if v_shift > 0.01 {
@@ -7064,6 +7094,7 @@ priv fn split_box_vertical(
     let bottom_margin_gap = 0.0
     let split_orig_k_end = 0.0
     let had_split_child = false
+    let forced_tail_break = false
 
     if is_text_only {
         let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
@@ -7116,6 +7147,10 @@ priv fn split_box_vertical(
             }
             let child_st_k = p.style_pool.styles[child.style_id.to_u64()]
             if !head_kids.is_empty() && is_forced_break(child_st_k.break_before) {
+                let clr = p.style_pool.get(child.style_id)
+                clr.break_before = BreakValue.Auto
+                child.style_id = p.style_pool.intern(move clr)
+                forced_tail_break = true
                 tail_kids.push(move child)
                 splitting_done = true
                 k = k + 1u64
@@ -7138,6 +7173,7 @@ priv fn split_box_vertical(
                 used = used + gap + c_h
                 prev_end_y = c_y + c_h
                 if child_ba_forced && (k + 1u64) < n {
+                    forced_tail_break = true
                     splitting_done = true
                 }
             } else {
@@ -7220,7 +7256,12 @@ priv fn split_box_vertical(
     }
 
     let tail_y = box.rect.y + tail_top
-    let dy_0 = tail_y - tail_kids[0].rect.y
+    let tail_mt = if forced_tail_break && !had_split_child {
+        std.f64.max(0.0, p.edge_pool.edges[tail_kids[0].edges_id.to_u64()].margin.top)
+    } else {
+        0.0
+    }
+    let dy_0 = (tail_y + tail_mt) - tail_kids[0].rect.y
     let dy_rest = if had_split_child { (tail_y + tail_kids[0].rect.h) - split_orig_k_end } else { dy_0 }
     for ti in 0..tail_kids.len() {
         let dyt = if ti == 0u64 { dy_0 } else { dy_rest }
@@ -7267,6 +7308,7 @@ priv fn place_fragmented_table_row(
     let nc = orig_cells.len()
     let cell_shells: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nc)
     let cell_rem: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(nc)
+    let cell_finished_early: Vec<bool> = Vec.filled<bool>(nc, false)
     for c in move orig_cells {
         un_align_and_tighten_cell(mut p, mut c, fonts)
         let cr = box_content_rect(c, p.edge_pool, p.extras.view_of())
@@ -7284,14 +7326,20 @@ priv fn place_fragmented_table_row(
         let any_head = false
         let any_tail = false
         let broke_for_retry = false
+        let broke_early_forced = false
         for pass in 0..2u32 {
             let force_p = pass == 1u32
             any_tail = false
             for ci in 0..nc {
                 if std.mem.take(mut cell_rem[ci]) is .Some(rem_c) {
+                    let rem_forced_fit = rem_c.rect.h <= avail_slice_h + 0.05
+                        && children_have_forced_break(rem_c, p.style_pool, p.cur_page_name)
                     let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, false, 0u32)
                     if h_opt.is_some() { any_head = true }
-                    if t_opt.is_some() { any_tail = true }
+                    if t_opt.is_some() {
+                        any_tail = true
+                        if rem_forced_fit { broke_early_forced = true }
+                    }
                     heads[ci] = move h_opt
                     cell_rem[ci] = move t_opt
                 }
@@ -7316,16 +7364,22 @@ priv fn place_fragmented_table_row(
 
         let is_first_slice = slice_idx == 0u64
         let is_last_slice = !any_tail
-        let slice_row_h = if !is_last_slice {
-            avail_slice_h
-        } else {
-            let mh = 0.0
+        let max_head_h = 0.0
+        for ci in 0..nc {
+            if heads[ci] is .Some(hc) {
+                max_head_h = std.f64.max(max_head_h, hc.rect.h)
+            }
+        }
+        let slice_row_h = if !is_last_slice { avail_slice_h } else { max_head_h }
+        // Track cells that finished cleanly before the fragmentainer edge on a forced inner break
+        // (Blink creates no break token for a sibling cell that ended before a forced break in another
+        // cell, whereas on unforced overflow all cells are cut at the fragmentainer edge and continue).
+        if !is_last_slice && broke_early_forced {
             for ci in 0..nc {
-                if heads[ci] is .Some(hc) {
-                    mh = std.f64.max(mh, hc.rect.h)
+                if cell_rem[ci].is_none() {
+                    cell_finished_early[ci] = true
                 }
             }
-            mh
         }
 
         let need_cont_thead_bdr = !is_first_slice && table_bdr_collapse == BorderCollapse.Collapse && thead_h > 0.0
@@ -7341,10 +7395,21 @@ priv fn place_fragmented_table_row(
                     w: cell_shells[ci].rect.w
                     h: slice_row_h
                 }
-                clone_shell_box(
+                let empty_cont = clone_shell_box(
                     cell_shells[ci], sh_r, sh_r, is_first_slice, is_last_slice, [],
                     mut p.style_pool, mut p.edge_pool, mut p.extras,
                 )
+                // Blink: a cell that finished cleanly before a forced break in a sibling cell
+                // does not repaint its background in subsequent slices of the fragmented row.
+                if cell_finished_early[ci] {
+                    let ec_st = p.style_pool.get(empty_cont.style_id)
+                    ec_st.background_color = Color.transparent()
+                    ec_st.background_gradient = .None
+                    ec_st.background_radial_gradient = .None
+                    ec_st.background_image_url = ""
+                    empty_cont.style_id = p.style_pool.intern(move ec_st)
+                }
+                move empty_cont
             }
             // Paint collapsed <thead>/<tbody> seam AFTER continuation cell backgrounds so fills never cover it
             if need_cont_thead_bdr && row.extra_id == BOX_EXTRA_NONE {
@@ -8286,8 +8351,21 @@ priv fn emit_table_groups_at(
         shift_box_tree_pools(mut g, dx, dy, mut p.run_pool, mut p.extras)
         if record_meta {
             record_subtree_metadata(mut p, g, page_idx)
-        } else if p.options.tagged {
-            clear_repeated_tags(mut g, mut p.run_pool)
+        } else {
+            if p.options.tagged {
+                clear_repeated_tags(mut g, mut p.run_pool)
+            }
+            if g.kind == BoxKind.TableHeaderGroup {
+                for rch in mut g.children {
+                    if rch.kind == BoxKind.TableRow && rch.extra_id != BOX_EXTRA_NONE && rch.extra_id.to_u64() < p.extras.len() {
+                        let re_u = rch.extra_id.to_u64()
+                        if std.mem.take(mut p.extras[re_u].collapsed_row_edges) is .Some(cre) {
+                            cre.is_repeated_thead = true
+                            p.extras[re_u].collapsed_row_edges = .Some(move cre)
+                        }
+                    }
+                }
+            }
         }
         let gh = g.rect.h
         p.pages[page_idx.to_u64()].boxes.push(move g)
@@ -10008,8 +10086,9 @@ priv fn compute_box_overflow_clip(
     let edges = edge_pool.edges[b.edges_id.to_u64()]
     let border = edges.border
     let radii = clamp_radii_to_rect(st.border_radius, paint_r)
-    let pad_r = inset_background_rect(paint_r, border)
-    let pad_rad = inset_radii(radii, border)
+    let is_collapsed_tbl = b.kind == BoxKind.Table && st.border_collapse == BorderCollapse.Collapse
+    let pad_r = if is_collapsed_tbl { paint_r } else { inset_background_rect(paint_r, border) }
+    let pad_rad = if is_collapsed_tbl { radii } else { inset_radii(radii, border) }
     // Captions sit outside the grid, so a grid without content must not clip them away.
     if b.kind == BoxKind.Table && has_extra && extras[b.extra_id.to_u64()].table_grid_rect.is_some() {
         let has_rows = for ch in b.children { if is_table_part(ch.kind) { break true } } else { false }
@@ -10773,10 +10852,8 @@ priv fn cge_style_rank(st: BorderStyle) -> i32 {
         BorderStyle.Solid => 7
         BorderStyle.Dashed => 6
         BorderStyle.Dotted => 5
-        BorderStyle.Ridge => 4
-        BorderStyle.Outset => 3
-        BorderStyle.Groove => 2
-        BorderStyle.Inset => 1
+        BorderStyle.Ridge | BorderStyle.Inset => 4
+        BorderStyle.Groove | BorderStyle.Outset => 2
         BorderStyle.None | BorderStyle.Hidden => 0
     }
 }
@@ -10919,10 +10996,10 @@ priv fn paint_collapsed_row_edges_group(
             }
             let h_eff = bw
             let y_top = blink_snap_px_pt(y_grid[r] - bw * 0.5)
-            if is_top_frag {
+            if is_top_frag && bw > 1.0 {
                 h_eff = std.f64.max(0.75, blink_snap_px_pt(bw * 0.5))
                 y_top = blink_snap_px_pt(y_grid[0])
-            } else if is_bot_frag {
+            } else if is_bot_frag && bw > 1.0 {
                 h_eff = std.f64.max(0.75, blink_snap_px_pt(bw * 0.5))
                 y_top = blink_snap_px_pt(y_grid[nr]) - h_eff
             }
@@ -10958,7 +11035,7 @@ priv fn paint_collapsed_row_edges_group(
             let s_v_cmp = cge_compare_for_paint(s_over, s_under)
             let s_v_win = if s_v_cmp == 1 { s_over } else { s_under }
             let s_hv_cmp = cge_compare_for_paint(s_h_win, s_v_win)
-            let start_wins = s_hv_cmp == -1 && s_v_cmp != 1
+            let start_wins = s_hv_cmp != 1 && s_v_cmp != 1
 
             // End joint at bottom corner (r + 1, c)
             let is_bot_frag = (r + 1u64) == nr && frag_bot_half
@@ -10972,7 +11049,7 @@ priv fn paint_collapsed_row_edges_group(
             let e_v_cmp = cge_compare_for_paint(e_over, e_under)
             let e_v_win = if e_v_cmp == 1 { e_over } else { e_under }
             let e_hv_cmp = cge_compare_for_paint(e_h_win, e_v_win)
-            let end_wins = e_hv_cmp == -1 && e_v_cmp != -1
+            let end_wins = e_hv_cmp != 1 && e_v_cmp != -1
 
             let y0 = if is_top_frag {
                 blink_snap_px_pt(y_grid[0])
@@ -11019,7 +11096,8 @@ priv fn flush_deferred_collapsed_rows(
                 && std.f64.abs(prev.edges.col_xs[0] - cur.edges.col_xs[0]) < 0.5
                 && std.f64.abs(prev.edges.col_xs[prev.edges.col_xs.len() - 1u64] - cur.edges.col_xs[cur.edges.col_xs.len() - 1u64]) < 0.5
             let contiguous_y = std.f64.abs(cur.y0 - prev.y1) < 1.0
-            if same_cols && contiguous_y {
+            let split_repeated_thead = prev.edges.is_repeated_thead && !cur.edges.is_repeated_thead
+            if same_cols && contiguous_y && !split_repeated_thead {
                 g1 = g1 + 1u64
             } else {
                 break
