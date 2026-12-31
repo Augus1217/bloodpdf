@@ -4436,6 +4436,27 @@ priv fn push_form_stroke_rect(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64
     })
 }
 
+priv fn is_native_form_field_border(s: ComputedStyle, disabled: bool) -> bool {
+    !disabled
+        && s.background_color == Color.white()
+        && s.border_top.style == BorderStyle.Solid
+        && s.border_top.color == Color.rgb(118u8, 118u8, 118u8)
+        && std.f64.abs(s.border_top.width - 0.75) < 0.01
+        && border_side_eq(s.border_right, s.border_top)
+        && border_side_eq(s.border_bottom, s.border_top)
+        && border_side_eq(s.border_left, s.border_top)
+}
+
+priv fn push_form_hairline_stroke_rect(mut cmds: Vec<DrawCommand>, x: f64, y: f64, w: f64, h: f64, rad: f64, color: Color) -> () {
+    cmds.push(DrawCommand.StrokeRect {
+        rect: Rect { x, y, w, h }
+        radii: CornerRadii.uniform(rad)
+        color
+        width: 0.001
+        style: BorderStyle.Solid
+    })
+}
+
 priv fn push_form_clipped_fill(mut cmds: Vec<DrawCommand>, clip_r: Rect, clip_rad: f64, fill_w: f64, color: Color) -> () {
     if fill_w > 0.0 {
         cmds.push(DrawCommand.SaveState)
@@ -4580,9 +4601,12 @@ priv fn layout_form_control(
                 let ratio = if mx > mn { std.f64.clamp((val - mn) / (mx - mn), 0.0, 1.0) } else { 0.5 }
                 let track_h = 6.0
                 let track_y = (rh - track_h) * 0.5
-                let thumb_d = 11.25
+                let thumb_d = 12.0
                 let thumb_x = ratio * std.f64.max(0.0, rw - thumb_d)
                 let cmds: Vec<DrawCommand> = []
+                let track_r = Rect { x: 0.75, y: track_y, w: std.f64.max(2.0, rw - 1.5), h: track_h }
+                push_form_fill_rect(mut cmds, track_r.x, track_r.y, track_r.w, track_r.h, track_h * 0.5, Color.rgb(239u8, 239u8, 239u8))
+                push_form_clipped_fill(mut cmds, track_r, track_h * 0.5, std.f64.max(0.0, thumb_x + thumb_d * 0.5 - track_r.x), accent_col)
                 let tx = 1.125
                 let ty = track_y + 0.375
                 let tw = std.f64.max(2.0, rw - 2.25)
@@ -4600,11 +4624,9 @@ priv fn layout_form_control(
                     PathOp.CurveTo { x1: tx, y1: ty + tr - tk, x2: tx + tr - tk, y2: ty, x: tx + tr, y: ty }
                     PathOp.Close
                 ]
-                trk.fill_color = .Some(Color.rgb(239u8, 239u8, 239u8))
                 trk.stroke_color = .Some(Color.rgba(118u8, 118u8, 118u8, 128u8))
                 trk.stroke_width = 0.75
                 cmds.push(DrawCommand.DrawPath { path: move trk })
-                push_form_fill_rect(mut cmds, 0.75, track_y, std.f64.max(0.0, thumb_x + thumb_d * 0.5 - 0.75), track_h, track_h * 0.5, accent_col)
                 push_form_fill_rect(mut cmds, thumb_x, (rh - thumb_d) * 0.5, thumb_d, thumb_d, thumb_d * 0.5, accent_col)
                 return make_form_svg_box(mut state, node_id, sid, margin, rw, rh, move cmds, inherited_href)
             }
@@ -4730,7 +4752,7 @@ priv fn layout_form_control(
                 box_set_content_rect(mut b, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, state.edges, mut state.extras)
                 let cmds: Vec<DrawCommand> = []
                 push_form_fill_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.white())
-                push_form_stroke_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.rgba(118u8, 118u8, 118u8, 191u8))
+                push_form_hairline_stroke_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.rgba(118u8, 118u8, 118u8, 191u8))
                 let eidx = box_extra_ensure(mut b, mut state.extras)
                 state.extras[eidx].svg_commands = move cmds
             }
@@ -4748,7 +4770,20 @@ priv fn layout_form_control(
             let bw = resolve_form_dim(s.width, avail_w, 30.0, std.f64.min(ta_cw + fp.left + fp.right + border.left + border.right, avail_w))
             let bh = resolve_form_dim(s.height, avail_h, 16.0, rows * lh + fp.top + fp.bottom + border.top + border.bottom)
             let bg_def = if disabled { Color.rgb(248u8, 250u8, 252u8) } else { Color.white() }
-            let (ta_sid, ta_ls) = intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 1.5, true)
+            let use_native_ta = is_native_form_field_border(s, disabled)
+            let (ta_sid, ta_ls) = if use_native_ta {
+                let st = state.styled.pool.get(sid)
+                st.background_color = Color.transparent()
+                st.border_top = BorderSide.none()
+                st.border_right = BorderSide.none()
+                st.border_bottom = BorderSide.none()
+                st.border_left = BorderSide.none()
+                st.overflow = Overflow.Hidden
+                let ls = st.letter_spacing
+                (state.styled.pool.intern(move st), ls)
+            } else {
+                intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 1.5, true)
+            }
             let wrap_s = state.styled.pool.get(ta_sid)
             wrap_s.white_space = WhiteSpace.PreWrap
             let inner_txt = dom_text_content(state.dom, node_id)
@@ -4769,23 +4804,41 @@ priv fn layout_form_control(
                     cy = cy + lh
                 }
             }
-            let b = make_form_inline_box(mut state, node_id, ta_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
+            let box_pad = if use_native_ta {
+                EdgeValues { top: fp.top + border.top, right: fp.right + border.right, bottom: fp.bottom + border.bottom, left: fp.left + border.left }
+            } else {
+                fp
+            }
+            let box_bdr = if use_native_ta { EdgeValues.zero() } else { border }
+            let b = make_form_inline_box(mut state, node_id, ta_sid, margin, box_pad, box_bdr, bw, bh, r_start, r_len, inherited_href)
             let ta_iw = std.f64.max(0.0, bw - border.left - border.right)
             let ta_ih = std.f64.max(0.0, bh - border.top - border.bottom)
-            box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: ta_iw, h: ta_ih }, state.edges, mut state.extras)
+            let cmds: Vec<DrawCommand> = []
+            let ox = if use_native_ta { border.left } else { 0.0 }
+            let oy = if use_native_ta { border.top } else { 0.0 }
+            if use_native_ta {
+                box_set_content_rect(mut b, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, state.edges, mut state.extras)
+                push_form_fill_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.white())
+                push_form_hairline_stroke_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.rgba(118u8, 118u8, 118u8, 191u8))
+            } else {
+                box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: ta_iw, h: ta_ih }, state.edges, mut state.extras)
+            }
             // Subtle Blink bottom-right diagonal resize grip
             if ta_iw >= 12.0 && ta_ih >= 12.0 {
                 let grip = VectorPath.empty()
                 grip.ops = [
-                    PathOp.MoveTo { x: ta_iw - 1.5, y: ta_ih - 6.75 }
-                    PathOp.LineTo { x: ta_iw - 6.75, y: ta_ih - 1.5 }
-                    PathOp.MoveTo { x: ta_iw - 1.5, y: ta_ih - 3.75 }
-                    PathOp.LineTo { x: ta_iw - 3.75, y: ta_ih - 1.5 }
+                    PathOp.MoveTo { x: ox + ta_iw - 1.5, y: oy + ta_ih - 6.75 }
+                    PathOp.LineTo { x: ox + ta_iw - 6.75, y: oy + ta_ih - 1.5 }
+                    PathOp.MoveTo { x: ox + ta_iw - 1.5, y: oy + ta_ih - 3.75 }
+                    PathOp.LineTo { x: ox + ta_iw - 3.75, y: oy + ta_ih - 1.5 }
                 ]
                 grip.stroke_color = .Some(Color.rgba(0u8, 0u8, 0u8, 128u8))
                 grip.stroke_width = 0.75
+                cmds.push(DrawCommand.DrawPath { path: move grip })
+            }
+            if !cmds.is_empty() {
                 let eidx = box_extra_ensure(mut b, mut state.extras)
-                state.extras[eidx].svg_commands = [DrawCommand.DrawPath { path: move grip }]
+                state.extras[eidx].svg_commands = move cmds
             }
             return b
         }
@@ -4832,7 +4885,8 @@ priv fn layout_form_control(
                 for oi in 0..opts.len() {
                     let ofid = if opts[oi].2 { bold_fid } else { font_id }
                     let o_indent = if opts[oi].3 { 15.0 } else { 1.5 }
-                    let ow = o_indent + fonts.measure_text(ofid, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric) + 0.75
+                    // Blink html.css: option { padding-inline: 2px } (1.5pt right pad)
+                    let ow = o_indent + fonts.measure_text(ofid, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric) + 1.5
                     if ow > max_opt_w { max_opt_w = ow }
                 }
                 // Blink listbox option row height = line_height (18px) + 1px padding-bottom = 19px (14.25pt)
@@ -4904,23 +4958,41 @@ priv fn layout_form_control(
                 return b
             }
             let label = if !selected_label.is_empty() { selected_label } else { first_label }
+            let space_w = fonts.measure_text(font_id, " ", font_size, s.letter_spacing, s.ligatures, s.numeric)
             let max_single_w = fonts.measure_text(font_id, label, font_size, s.letter_spacing, s.ligatures, s.numeric)
             for oi in 0..opts.len() {
                 if !opts[oi].2 {
-                    let ow = fonts.measure_text(font_id, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric)
+                    // Blink HTMLOptionElement::DisplayLabelWithSpaces adds 4-space optgroup indent to menulist intrinsic width
+                    let grp_pad = if opts[oi].3 { space_w * 4.0 } else { 0.0 }
+                    let ow = grp_pad + fonts.measure_text(font_id, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric)
                     if ow > max_single_w { max_single_w = ow }
                 }
             }
             let fp = EdgeValues {
                 top: if pad.top > 0.0 { pad.top } else { 1.5 }
-                right: std.f64.max(pad.right, 21.55)
+                right: std.f64.max(pad.right, 12.375)
                 bottom: if pad.bottom > 0.0 { pad.bottom } else { 1.5 }
                 left: std.f64.max(pad.left, 3.0)
             }
             let h_bdr = if border.left == 0.0 && border.right == 0.0 { 1.5 } else { border.left + border.right }
-            let bw = if s.width.resolve_opt(avail_w) is .Some(w) { std.f64.max(30.0, w) } else { std.f64.min(std.f64.max(23.25, max_single_w + fp.left + fp.right + h_bdr), avail_w) }
+            let raw_bw = std.f64.max(23.25, max_single_w + fp.left + fp.right + h_bdr)
+            let snapped_bw = std.f64.floor(raw_bw * (96.0 / 72.0) + 0.5) * 0.75
+            let bw = if s.width.resolve_opt(avail_w) is .Some(w) { std.f64.max(30.0, w) } else { std.f64.min(snapped_bw, avail_w) }
             let bh = if s.height.resolve_opt(avail_h) is .Some(h) { std.f64.max(12.0, h) } else { std.f64.max(16.5, norm_lh + 3.0) }
-            let (sel_sid, sel_ls) = intern_form_field_style(mut state, sid, mut border, Color.white(), gray_bdr, 1.5, true)
+            let use_native_ml = is_native_form_field_border(s, disabled)
+            let (sel_sid, sel_ls) = if use_native_ml {
+                let st = state.styled.pool.get(sid)
+                st.background_color = Color.transparent()
+                st.border_top = BorderSide.none()
+                st.border_right = BorderSide.none()
+                st.border_bottom = BorderSide.none()
+                st.border_left = BorderSide.none()
+                st.overflow = Overflow.Hidden
+                let ls = st.letter_spacing
+                (state.styled.pool.intern(move st), ls)
+            } else {
+                intern_form_field_style(mut state, sid, mut border, Color.white(), gray_bdr, 1.5, true)
+            }
             let inner_w = std.f64.max(0.0, bw - border.left - border.right)
             let inner_h = std.f64.max(0.0, bh - border.top - border.bottom)
             let r_start: u32 = 0u32
@@ -4934,9 +5006,16 @@ priv fn layout_form_control(
                 r_start = state.runs.push_text_run(final_run)
                 r_len = 1u16
             }
+            let cmds: Vec<DrawCommand> = []
+            let ox_ml = if use_native_ml { border.left } else { 0.0 }
+            let oy_ml = if use_native_ml { border.top } else { 0.0 }
+            if use_native_ml {
+                push_form_fill_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.white())
+                push_form_hairline_stroke_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.rgba(118u8, 118u8, 118u8, 191u8))
+            }
             let chev = VectorPath.empty()
-            let cx = std.f64.max(4.0, inner_w - 7.5)
-            let cy = inner_h * 0.5
+            let cx = ox_ml + std.f64.max(4.0, inner_w - 6.0)
+            let cy = oy_ml + inner_h * 0.5
             chev.ops = [
                 PathOp.MoveTo { x: cx - 3.0, y: cy - 1.5 }
                 PathOp.LineTo { x: cx, y: cy + 1.5 }
@@ -4946,10 +5025,21 @@ priv fn layout_form_control(
             chev.stroke_width = 1.5
             chev.line_cap = LineCap.Butt
             chev.line_join = LineJoin.Miter
-            let b = make_form_inline_box(mut state, node_id, sel_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
-            box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: inner_w, h: inner_h }, state.edges, mut state.extras)
+            cmds.push(DrawCommand.DrawPath { path: move chev })
+            let box_pad = if use_native_ml {
+                EdgeValues { top: fp.top + border.top, right: fp.right + border.right, bottom: fp.bottom + border.bottom, left: fp.left + border.left }
+            } else {
+                fp
+            }
+            let box_bdr = if use_native_ml { EdgeValues.zero() } else { border }
+            let b = make_form_inline_box(mut state, node_id, sel_sid, margin, box_pad, box_bdr, bw, bh, r_start, r_len, inherited_href)
+            if use_native_ml {
+                box_set_content_rect(mut b, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, state.edges, mut state.extras)
+            } else {
+                box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: inner_w, h: inner_h }, state.edges, mut state.extras)
+            }
             let eidx = box_extra_ensure(mut b, mut state.extras)
-            state.extras[eidx].svg_commands = [DrawCommand.DrawPath { path: move chev }]
+            state.extras[eidx].svg_commands = move cmds
             return b
         }
         3 => {
@@ -5000,9 +5090,13 @@ priv fn layout_form_control(
     }
     let bar_h = std.f64.min(mh, 4.5)
     let bar_y = std.f64.max(0.0, (mh - bar_h) * 0.5)
+    let bar_r = Rect { x: 0.0, y: bar_y, w: mw, h: bar_h }
     let cmds: Vec<DrawCommand> = []
-    push_form_fill_rect(mut cmds, 0.0, bar_y, mw, bar_h, bar_h * 0.5, Color.rgb(239u8, 239u8, 239u8))
+    cmds.push(DrawCommand.SaveState)
+    cmds.push(DrawCommand.ClipRect { rect: bar_r, radii: CornerRadii.uniform(bar_h * 0.5) })
+    push_form_fill_rect(mut cmds, 0.0, bar_y, mw, bar_h, 0.0, Color.rgb(239u8, 239u8, 239u8))
     push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, mw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgba(118u8, 118u8, 118u8, 77u8))
+    cmds.push(DrawCommand.RestoreState)
     let fill_w = std.f64.floor(ratio * std.f64.max(0.0, mw * (96.0 / 72.0) - 2.0) + 1.0e-9) * 0.75
     let inner_h = std.f64.max(1.0, bar_h - 1.5)
     push_form_clipped_fill(mut cmds, Rect { x: 0.75, y: bar_y + 0.75, w: std.f64.max(0.0, mw - 1.5), h: inner_h }, inner_h * 0.5, fill_w, fill_col)
@@ -12887,9 +12981,9 @@ priv fn push_summary_disclosure_atom(
         ]
     } else {
         tri.ops = [
-            PathOp.MoveTo { x: sz * 0.14, y: 0.0 }
-            PathOp.LineTo { x: sz * 1.0, y: sz * 0.5 }
-            PathOp.LineTo { x: sz * 0.14, y: sz }
+            PathOp.MoveTo { x: 0.0, y: 0.0 }
+            PathOp.LineTo { x: sz * 0.86, y: sz * 0.5 }
+            PathOp.LineTo { x: 0.0, y: sz }
             PathOp.Close
         ]
     }
@@ -13223,9 +13317,9 @@ priv fn layout_block_push_legend(
         content_x + ml
     }
     // Blink FieldsetLayoutAlgorithm::LayoutLegend:
-    // Inset the fieldset top border/background down by max(0, (leg_h - border_top)/2),
+    // Inset the fieldset top border/background down by round((leg_h - border_top)/2) in CSS px,
     // place <legend> straddling the top border cleanly, and advance content below legend + pad_top.
-    let border_inset = std.f64.max(0.0, (leg_h - border_top) * 0.5)
+    let border_inset = std.f64.floor(std.f64.max(0.0, (leg_h - border_top) * 0.5) * (96.0 / 72.0) + 0.5) * 0.75
     let leg_y = std.f64.max(0.0, (border_top - leg_h) * 0.5)
     shift_box_tree(mut state, mut leg_b, leg_x - leg_b.rect.x, leg_y - leg_b.rect.y)
     out_border_inset = border_inset
