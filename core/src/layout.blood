@@ -17347,8 +17347,9 @@ priv fn layout_with_limit(
 
 // Whether an item whose basis is a percentage, as in `flex: 1`, takes the height of its content whatever its own
 // height, since the column has none to count from. Without a height, a limit or a scrolled overflow it does so already.
+// An item with an aspect ratio keeps the height of that.
 priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
-    length_has_pct(s.flex_basis) && avail_h < 0.0 && !(s.display == Display.Flex && s.flex_wrap != FlexWrap.Nowrap && is_flex_column(s))
+    length_has_pct(s.flex_basis) && avail_h < 0.0 && s.aspect_ratio <= 0.001 && !(s.display == Display.Flex && s.flex_wrap != FlexWrap.Nowrap && is_flex_column(s))
         && (!s.min_height.is_auto() || style_is_scroll_container(s) || !s.height.is_auto() || s.calc_height.is_some() || is_without_content(s))
 }
 
@@ -17467,7 +17468,6 @@ priv fn column_item_width(state: LayoutState, fonts: FontRegistry, node_id: u32,
 // Kept out of the caller, whose stack frame every nested column repeats.
 @inline(never)
 priv fn measured_style(mut state: LayoutState, node_id: u32, sid: u32, fits: bool) -> u32 {
-    let is_replaced = is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
     let st = state.styled.pool.get(sid)
     // Neither the height nor the width it would give through an aspect ratio counts here.
     st.calc_height = .None
@@ -17478,7 +17478,6 @@ priv fn measured_style(mut state: LayoutState, node_id: u32, sid: u32, fits: boo
         // Its limits don't count in the height of the content. The flex container applies them.
         if !st.min_height.is_auto() { st.min_height = Length.pt(0.0) }
         st.max_height = Length.none()
-        if !is_replaced { st.aspect_ratio = 0.0 }
     }
     state.styled.pool.intern(move st)
 }
@@ -17516,7 +17515,6 @@ priv fn measure_column_item(
     } else {
         .None
     }
-    let ratio_counts = fits && st.aspect_ratio <= 0.001
     // Restore side effects of layout, including positioned descendants.
     let saved_counters = state.counters.clone()
     let saved_cdepth = state.counter_depth
@@ -17550,20 +17548,7 @@ priv fn measure_column_item(
     state.runs.rewind(run_mark)
     state.in_fitted_item = saved_in_fitted
     state.styled.node_style[node_id.to_u64()] = sid
-    let own = state.styled.pool.styles[sid.to_u64()]
     let height = probe.rect.h
-    if ratio_counts && own.aspect_ratio > 0.001 {
-        // A ratio gives a height for the width of the item, which the content can exceed.
-        let (pad, border) = (resolve_padding(own, cw), resolve_border(own))
-        let content_w = f64_max(0.0, probe.rect.w - pad.left - pad.right - border.left - border.right)
-        if aspect_ratio_raw_h(own, content_w, pad, border) is .Some(h) {
-            let from_ratio = to_content_h(own, h, pad, border) + pad.top + pad.bottom + border.top + border.bottom
-            if own.height.resolve_opt(avail_h) is .Some(h) {
-                height = f64_min(height, to_content_h(own, h, pad, border) + pad.top + pad.bottom + border.top + border.bottom)
-            }
-            height = if style_is_scroll_container(own) || !own.min_height.is_auto() || children_read_height(state, node_id, own) { from_ratio } else { f64_max(height, from_ratio) }
-        }
-    }
     keep_column_height(mut state, node_id, sid, cw, avail_h, fits, height)
     height
 }
@@ -17854,7 +17839,7 @@ priv fn layout_flex_box_impl(
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             let stretches = column_item_stretches(s_align_items, cs)
-            fits = can_fit && fits_content(cs, child_avail_h) && (cs.aspect_ratio <= 0.001 || stretches || !style_is_scroll_container(cs))
+            fits = can_fit && fits_content(cs, child_avail_h)
             let is_empty = s_flex_wrap == FlexWrap.Nowrap && length_has_pct(cs.flex_basis) && is_without_content(cs)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
             // Without limits, an item that fits its content is laid out with an automatic height right away.
@@ -18279,7 +18264,7 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0 || (its.max_height.kind != LengthKind.None && holds_grid(state, it.node_id, 0u32))) && definite_ch.is_some()))
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let has_content_height = it.content_main >= 1.0e9 || (it.content_main > 0.0 && its.aspect_ratio <= 0.001 && std.f64.abs(it.target_main - it.content_main) <= 0.001)
+                let has_content_height = it.content_main >= 1.0e9 || (it.content_main > 0.0 && std.f64.abs(it.target_main - it.content_main) <= 0.001)
                 let has_limit_height = it.content_main >= 0.0
                 let item_box = if has_content_height {
                     let saved_in_fitted = state.in_fitted_item
@@ -18299,7 +18284,7 @@ priv fn layout_flex_box_impl(
                         if laid.kind != BoxKind.Block { printed_h = laid.rect.h }
                         laid.rect.h = it.target_main
                         laid
-                    } else if has_limit_height && its.aspect_ratio <= 0.001 && !(definite_ch.is_some() && is_grid_style(its)) {
+                    } else if has_limit_height && !(definite_ch.is_some() && is_grid_style(its)) {
                         // The rows of a grid count from the height that the column shares.
                         layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                     } else {
