@@ -1065,6 +1065,7 @@ export class BloodPdfEngine {
     if (ptr === 0) throw new BloodPdfError(`Wasm blood_alloc(${len}) failed for measurements`);
     try {
       const n = Number(this._e.bloodpdf_copy_measurements(handle, ptr, len));
+      if (n < 0) throw new BloodPdfError(`bloodpdf_copy_measurements failed (${n})`, { code: n });
       return JSON.parse(textDecoder.decode(new Uint8Array(this._e.memory.buffer, ptr, n)));
     } finally {
       this._e.blood_free(ptr, len);

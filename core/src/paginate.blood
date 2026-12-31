@@ -2144,6 +2144,25 @@ priv fn record_measured_place(mut p: Paginator, measured: u32, page: u32, print:
     }
 }
 
+// Once all of a box that starts at `start_y` on `start_page` is placed: if nothing of it fitted there, it
+// is on the first page that has some of it.
+priv fn settle_measured_box(mut p: Paginator, measured: u32, x: f64, start_page: u32, start_y: f64) -> () {
+    let i = measured.to_u64()
+    if i >= p.measured.all.len() || p.measured.all[i].page != .Some(start_page) { return }
+    for pg in start_page..(p.cur_page + 1u32) {
+        let u = pg.to_u64()
+        if p.pages[u].is_blank { continue }
+        let y0 = if pg == start_page { start_y } else { p.continuation_top }
+        let y1 = if pg == p.cur_page { p.cursor_y } else { p.pages[u].fragment_h - p.reserved_bottom }
+        if y1 - y0 < 0.01 { continue }
+        if pg != start_page {
+            p.measured.all[i].page = .None
+            record_measured_place(mut p, measured, pg, p.pages[u].print_transform(), p.pages[u].content_x + x, p.pages[u].content_y + y0)
+        }
+        return
+    }
+}
+
 priv fn Paginator.measure_box(mut p: Paginator, b: LayoutBox, fonts: FontRegistry, fixed: bool = false) -> () {
     if p.measured.all.is_empty() { return }
     measure_boxes(b, p.style_pool, mut p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32, fixed)
@@ -3598,6 +3617,8 @@ priv struct PlaceFrame {
     slice_start_y: f64
     slice_box_start_idx: u64
     slice_existing_boxes: Vec<u64>
+    measured: u32
+    measured_x: f64
     prev_abs_page: u32
     prev_abs_y: f64
     prev_abs_orig_y: f64
@@ -4043,6 +4064,7 @@ priv fn Paginator.place_box_iterative(
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
             p.abs_cb_orig_y = frame.prev_abs_orig_y
+            settle_measured_box(mut p, frame.measured, frame.measured_x, frame.slice_start_page, frame.slice_start_y)
             if frame.draw_chrome {
                 let min_emit_pg = frame.slice_start_page
                 if frame.streaming_chrome {
@@ -4537,6 +4559,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         slice_start_y
         slice_box_start_idx
         slice_existing_boxes: move slice_existing_boxes
+        measured: info.measured
+        measured_x: x_offset + info.box_rect_x
         prev_abs_page
         prev_abs_y
         prev_abs_orig_y
@@ -6242,11 +6266,6 @@ priv fn Paginator.place_banded_container(
         } else if (bands_on_page > 0u64 || is_first_slice) && band_gap > 0.0 {
             p.cursor_y = p.cursor_y + band_gap
         }
-        // Nothing of the container is printed on a page that its first row didn't fit on.
-        if pos == 0u64 && !parallel {
-            record_measured_box(mut p, box, slice_start_page, x_offset, p.page_origin_y() + slice_start_y)
-        }
-
         if fragment {
             place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, band_start_y, x_offset, fixed_boxes, mut fonts, images)
         } else {
@@ -6263,6 +6282,10 @@ priv fn Paginator.place_banded_container(
                 }
             }
             p.cursor_y = p.cursor_y + band_h
+        }
+        // Nothing of the container is printed on a page that has none of its height.
+        if !parallel && p.cursor_y - slice_start_y > 0.01 {
+            record_measured_box(mut p, box, slice_start_page, x_offset, p.page_origin_y() + slice_start_y)
         }
         p.page_is_empty = false
         bands_on_page = bands_on_page + 1u64
@@ -6292,13 +6315,18 @@ priv fn Paginator.place_banded_container(
             }
             p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
         }
+        settle_measured_box(mut p, measured_slot(box, p.edge_pool), x_offset + box.rect.x, start_page, start_y)
         finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, existing_boxes.view_of())
         p.stream_defer_depth -= 1u32
-    } else if draw_chrome {
-        emit_table_chrome_slice(
-            mut p, box, x_offset, slice_start_page, slice_start_y, p.cursor_y,
-            slice_box_start_idx, is_first_slice, true,
-        )
+    } else {
+        let (page, y) = if p.cursor_y - slice_start_y > 0.01 { (slice_start_page, slice_start_y) } else { (start_page, start_y) }
+        record_measured_box(mut p, box, page, x_offset, p.pages[page.to_u64()].content_y + y)
+        if draw_chrome {
+            emit_table_chrome_slice(
+                mut p, box, x_offset, slice_start_page, slice_start_y, p.cursor_y,
+                slice_box_start_idx, is_first_slice, true,
+            )
+        }
     }
 }
 
@@ -7440,6 +7468,7 @@ priv fn place_single_cell_flow(
     }
     p.depth = p.depth - 1u32
     p.stream_defer_depth = p.stream_defer_depth - 1u32
+    settle_measured_box(mut p, measured_slot(row, p.edge_pool), x_offset + row.rect.x, first_pg, row_y)
     if wrap_row {
         finish_row_fragments(mut p, row, x_offset, first_pg, row_y, existing_boxes.view_of())
     }
@@ -13307,6 +13336,7 @@ priv fn open_streaming_wrapper_frame(
         style_id: box.style_id
         edges_id: box.edges_id
         extra_id: box.extra_id
+        measure_id: box.measure_id
         flags: box.flags
         run_start: 0u32
         run_len: 0u16
@@ -13396,6 +13426,7 @@ priv fn close_streaming_wrapper_frame(mut p: Paginator, move wf: OpenWrapperFram
         p.cursor_y = p.cursor_y + wf.bot_inset
         p.page_is_empty = false
     }
+    settle_measured_box(mut p, measured_slot(wf.box_shell, p.edge_pool), wf.x_offset + wf.box_shell.rect.x, wf.slice_start_page, wf.slice_start_y)
     if wf.draw_chrome {
         let min_emit_pg = wf.slice_start_page
         if wf.streaming_chrome {

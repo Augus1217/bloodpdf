@@ -102,14 +102,15 @@ class ElementMeasurement:
     """Where an element is printed and whether its content fits.
 
     Lengths are in CSS px, without CSS transforms. ``x`` and ``y`` are on the paper, the sizes are those
-    before the print ``scale`` and before page breaks. ``client_width`` and ``client_height`` are the
-    size inside the borders, but for a table they include the borders, as in the browser. Content is too
-    tall for its box when ``scroll_height`` exceeds ``client_height`` by more than rounding:
+    before the print ``scale``, before content that is too wide for the page is shrunk to fit it, and
+    before page breaks. ``client_width`` and ``client_height`` are the size inside the borders, but for a
+    table they include the borders, as in the browser. Content is too tall for its box when ``scroll_height`` exceeds ``client_height`` by more than rounding:
     ``scroll_height - client_height > 0.5``.
 
-    ``page`` is the page the element starts on, from 1. An element that has no box of its own (``display: none`` or ``contents``, inline elements,
-    table row groups) or isn't placed in the text (running elements, footnotes, and positioned boxes
-    that a parent clips completely) has the ``page`` ``None`` and every length 0.
+    ``page`` is the page the element starts on, from 1. An element that has no box of its own
+    (``display: none`` or ``contents``, inline elements, table row groups) or isn't placed in the text
+    (running elements, footnotes, and positioned boxes that a parent clips completely) has the ``page``
+    ``None`` and every length 0.
     """
 
     value: str
@@ -595,6 +596,8 @@ class Engine:
             raise BloodPdfError(f"Wasm blood_alloc({n}) failed for measurements")
         try:
             copied = int(self._funcs["bloodpdf_copy_measurements"](self._store, handle, ptr, n))
+            if copied < 0:
+                raise BloodPdfError(f"bloodpdf_copy_measurements failed ({copied})", code=copied)
             rows = json.loads(bytes(self._memory.read(self._store, ptr, ptr + copied)))
         finally:
             self._funcs["blood_free"](self._store, ptr, n)

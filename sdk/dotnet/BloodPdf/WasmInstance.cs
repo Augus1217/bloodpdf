@@ -441,6 +441,11 @@ internal sealed class WasmInstance
             throw new BloodPdfException($"Wasm blood_alloc({len}) failed for measurements.");
 
         var copied = _copyMeasurements!(handle, ptr, len);
+        if (copied < 0)
+        {
+            _bloodFree(ptr, len);
+            throw new BloodPdfException($"bloodpdf_copy_measurements failed ({copied})", copied);
+        }
         var rows = JsonSerializer.Deserialize<ElementMeasurement[]>(
             _memory.GetSpan((long)(uint)ptr, copied), MeasurementJson);
         _bloodFree(ptr, len);

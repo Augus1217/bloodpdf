@@ -178,8 +178,9 @@ export interface TopLevelRenderOptions extends RenderOptions {
 
 /**
  * Where an element is printed and whether its content fits. All lengths are in CSS px with up to four
- * decimals, and don't include CSS transforms on the element or around it. Sizes are those before the print `scale`,
- * so a box is `width * scale` wide on paper. Content is too tall for its box when
+ * decimals, and don't include CSS transforms on the element or around it. Sizes are those before the
+ * print `scale`, and before content that is too wide for the page is shrunk to fit it, so they can be larger
+ * than on paper. Content is too tall for its box when
  * `scrollHeight` exceeds `clientHeight` by more than rounding: `scrollHeight - clientHeight > 0.5`.
  */
 export interface ElementMeasurement {

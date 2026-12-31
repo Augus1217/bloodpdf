@@ -2,7 +2,8 @@ namespace BloodPdf;
 
 /// <summary>
 /// Where an element is printed and whether its content fits. Lengths are in CSS px, without CSS transforms.
-/// Sizes are those before <see cref="RenderOptions.Scale"/> and before page breaks. Content is too tall for its box
+/// Sizes are those before <see cref="RenderOptions.Scale"/>, before content that is too wide for the page is
+/// shrunk to fit it, and before page breaks. Content is too tall for its box
 /// when <see cref="ScrollHeight"/> exceeds <see cref="ClientHeight"/> by more than rounding:
 /// <c>ScrollHeight - ClientHeight &gt; 0.5</c>.
 /// </summary>
