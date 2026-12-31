@@ -50,6 +50,8 @@ priv struct PageBuilder {
     content_y: f64
     content_w: f64
     content_h: f64
+    page_area_w: f64
+    page_area_h: f64
     fragment_h: f64
     print_scale: f64
     margin_left_lu: f64
@@ -545,6 +547,8 @@ priv fn new_page_builder_named(
         content_y: spec.margin_top + page_bdr_w(spec.border_top) + spec.padding_top
         content_w
         content_h
+        page_area_w: w
+        page_area_h: h
         fragment_h: blink_ceil_px_pt(h / print_scale)
         print_scale
         margin_left_lu
@@ -696,7 +700,7 @@ priv fn begin_page_content(
         }
     }
     if !pb.is_blank {
-        let canvas_r = Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w, h: pb.content_h }
+        let canvas_r = Rect { x: pb.content_x, y: pb.content_y, w: pb.page_area_w, h: pb.page_area_h }
         if canvas_bg_style_id != STYLE_NONE && canvas_bg_style_id.to_u64() < style_pool.styles.len() {
             let cst = style_pool.styles[canvas_bg_style_id.to_u64()]
             if !cst.background_color.is_transparent() {
@@ -731,14 +735,12 @@ priv fn begin_page_content(
         }
         paint_borders_sides(mut cmds, pbox, CornerRadii.zero(), bt, br, bb, bl)
     }
-    // R2-PAG-17: Always clip painted page-area content to the physical page area
-    // (not the ceil-rounded layout width) so overflow and right-edge borders match
-    // Blink's page-area clip and cannot bleed into @page margins.
-    let clip_inset_r = page_bdr_w(pb.spec.border_right) + pb.spec.padding_right
-    let clip_x1 = std.f64.max(pb.content_x, std.f64.min(pb.content_x + pb.content_w, pb.raw_right_x - clip_inset_r))
+    // R2-PAG-17: Always clip painted page-area content to Blink's exact LayoutUnit
+    // page-area rectangle (anchored at snapped content_x/content_y with exact raw_page_area
+    // width & height) so overflow and right-edge borders match Blink's page-area clip.
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.ClipRect {
-        rect: Rect { x: pb.content_x, y: pb.content_y, w: clip_x1 - pb.content_x, h: pb.content_h }
+        rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.page_area_w, h: pb.page_area_h }
         radii: CornerRadii.zero()
     })
     if pb.print_scale != 1.0 {
@@ -762,10 +764,8 @@ priv fn page_side_clip(pb: PageBuilder) -> Rect {
     if pb.is_blank || pb.print_scale <= 0.0 {
         return paint_clip_unbounded()
     }
-    let inset_l = page_bdr_w(pb.spec.border_left) + pb.spec.padding_left
-    let inset_r = page_bdr_w(pb.spec.border_right) + pb.spec.padding_right
-    let x0 = std.f64.max(pb.content_x, pb.margin_left_lu + inset_l)
-    let x1 = std.f64.max(x0, std.f64.min(pb.content_x + pb.content_w, pb.raw_right_x - inset_r))
+    let x0 = pb.content_x
+    let x1 = pb.content_x + pb.page_area_w
     let s = pb.print_scale
     let far: f64 = 1.0e9
     Rect { x: pb.content_x + (x0 - pb.content_x) / s, y: -far, w: (x1 - x0) / s, h: 2.0 * far }
@@ -9747,11 +9747,95 @@ priv fn paint_borders_sides(
         return
     }
 
-    // PNT-03: Sharp-cornered non-uniform borders draw diagonal mitered trapezoids (CSS triangles & translucent corners)
+    // PNT-03: Sharp-cornered non-uniform borders.
+    // When every active side is Solid with the exact same color (e.g. single-side borders or
+    // 3-sided fragmented box borders), emit non-overlapping axis-aligned FillRects (`re f`)
+    // matching Chrome/Skia instead of 4-vertex miter polygons whose diagonal edges disable
+    // Poppler/Cairo's crisp axis-aligned rectangle fast path.
     let x0 = rect.x
     let y0 = rect.y
     let x1 = rect.x + rect.w
     let y1 = rect.y + rect.h
+    let all_solid_same = true
+    let solid_col = Color.transparent()
+    let has_solid_col = false
+    if bt > 0.0 {
+        if border_top.style != BorderStyle.Solid || border_top.color.is_transparent() {
+            all_solid_same = false
+        } else {
+            solid_col = border_top.color
+            has_solid_col = true
+        }
+    }
+    if all_solid_same && br > 0.0 {
+        if border_right.style != BorderStyle.Solid || border_right.color.is_transparent() {
+            all_solid_same = false
+        } else if !has_solid_col {
+            solid_col = border_right.color
+            has_solid_col = true
+        } else if border_right.color != solid_col {
+            all_solid_same = false
+        }
+    }
+    if all_solid_same && bb > 0.0 {
+        if border_bottom.style != BorderStyle.Solid || border_bottom.color.is_transparent() {
+            all_solid_same = false
+        } else if !has_solid_col {
+            solid_col = border_bottom.color
+            has_solid_col = true
+        } else if border_bottom.color != solid_col {
+            all_solid_same = false
+        }
+    }
+    if all_solid_same && bl > 0.0 {
+        if border_left.style != BorderStyle.Solid || border_left.color.is_transparent() {
+            all_solid_same = false
+        } else if !has_solid_col {
+            solid_col = border_left.color
+            has_solid_col = true
+        } else if border_left.color != solid_col {
+            all_solid_same = false
+        }
+    }
+    if all_solid_same && has_solid_col {
+        if bt > 0.0 && rect.w > 0.0 {
+            cmds.push(DrawCommand.FillRect {
+                rect: Rect { x: x0, y: y0, w: rect.w, h: std.f64.min(bt, rect.h) }
+                radii: CornerRadii.zero()
+                color: solid_col
+            })
+        }
+        if bb > 0.0 && rect.w > 0.0 {
+            let bh = std.f64.min(bb, std.f64.max(0.0, rect.h - bt))
+            if bh > 0.0 {
+                cmds.push(DrawCommand.FillRect {
+                    rect: Rect { x: x0, y: y1 - bh, w: rect.w, h: bh }
+                    radii: CornerRadii.zero()
+                    color: solid_col
+                })
+            }
+        }
+        let side_y0 = if solid_col.a == 255u8 { y0 } else { y0 + bt }
+        let side_h = if solid_col.a == 255u8 { rect.h } else { std.f64.max(0.0, rect.h - bt - bb) }
+        if bl > 0.0 && side_h > 0.0 {
+            cmds.push(DrawCommand.FillRect {
+                rect: Rect { x: x0, y: side_y0, w: std.f64.min(bl, rect.w), h: side_h }
+                radii: CornerRadii.zero()
+                color: solid_col
+            })
+        }
+        if br > 0.0 && side_h > 0.0 {
+            let rw = std.f64.min(br, std.f64.max(0.0, rect.w - bl))
+            if rw > 0.0 {
+                cmds.push(DrawCommand.FillRect {
+                    rect: Rect { x: x1 - rw, y: side_y0, w: rw, h: side_h }
+                    radii: CornerRadii.zero()
+                    color: solid_col
+                })
+            }
+        }
+        return
+    }
     let top_pts: [(f64, f64); 4] = [(x0, y0), (x1, y0), (x1 - br, y0 + bt), (x0 + bl, y0 + bt)]
     emit_border_miter_side(mut cmds, border_top, top_pts, x0, y0 + bt * 0.5, x1, y0 + bt * 0.5, true)
     let bot_pts: [(f64, f64); 4] = [(x0, y1), (x1, y1), (x1 - br, y1 - bb), (x0 + bl, y1 - bb)]
@@ -12247,41 +12331,71 @@ priv fn run_paint_stack(
                         let eidx = b.extra_id.to_u64()
                         let has_spans = !extras[eidx].column_rule_spans.is_empty()
                         let has_xs = !extras[eidx].column_rule_xs.is_empty()
+                        let cr_side = clamp_border_side(style_pool.styles[sid].column_rule)
                         if (has_spans || has_xs)
-                            && style_pool.styles[sid].column_rule.width > 0.0
-                            && style_pool.styles[sid].column_rule.style != BorderStyle.None
-                            && style_pool.styles[sid].column_rule.style != BorderStyle.Hidden
-                            && !style_pool.styles[sid].column_rule.color.is_transparent()
+                            && cr_side.width > 0.0
+                            && cr_side.style != BorderStyle.None
+                            && cr_side.style != BorderStyle.Hidden
+                            && !cr_side.color.is_transparent()
                         {
+                            let rw = cr_side.width
                             if has_spans {
                                 for ci in 0..extras[eidx].column_rule_spans.len() {
                                     let sp = extras[eidx].column_rule_spans[ci]
                                     if sp.2 > sp.1 {
-                                        cmds.push(DrawCommand.DrawLine {
-                                            x1: sp.0
-                                            y1: sp.1
-                                            x2: sp.0
-                                            y2: sp.2
-                                            color: style_pool.styles[sid].column_rule.color
-                                            width: style_pool.styles[sid].column_rule.width
-                                            style: style_pool.styles[sid].column_rule.style
-                                        })
+                                        let rx0 = blink_snap_px_pt(sp.0 - rw * 0.5)
+                                        let ry0 = blink_snap_px_pt(sp.1)
+                                        let ry1 = blink_snap_px_pt(sp.2)
+                                        if ry1 > ry0 {
+                                            if cr_side.style == BorderStyle.Solid {
+                                                cmds.push(DrawCommand.FillRect {
+                                                    rect: Rect { x: rx0, y: ry0, w: rw, h: ry1 - ry0 }
+                                                    radii: CornerRadii.zero()
+                                                    color: cr_side.color
+                                                })
+                                            } else {
+                                                let rx_c = rx0 + rw * 0.5
+                                                cmds.push(DrawCommand.DrawLine {
+                                                    x1: rx_c
+                                                    y1: ry0
+                                                    x2: rx_c
+                                                    y2: ry1
+                                                    color: cr_side.color
+                                                    width: rw
+                                                    style: cr_side.style
+                                                })
+                                            }
+                                        }
                                     }
                                 }
                             } else {
                                 let cr = box_content_rect(b, edge_pool, extras.view_of())
                                 if cr.h > 0.0 {
-                                    for ci in 0..extras[eidx].column_rule_xs.len() {
-                                        let rx = extras[eidx].column_rule_xs[ci]
-                                        cmds.push(DrawCommand.DrawLine {
-                                            x1: rx
-                                            y1: cr.y
-                                            x2: rx
-                                            y2: cr.y + cr.h
-                                            color: style_pool.styles[sid].column_rule.color
-                                            width: style_pool.styles[sid].column_rule.width
-                                            style: style_pool.styles[sid].column_rule.style
-                                        })
+                                    let ry0 = blink_snap_px_pt(cr.y)
+                                    let ry1 = blink_snap_px_pt(cr.y + cr.h)
+                                    if ry1 > ry0 {
+                                        for ci in 0..extras[eidx].column_rule_xs.len() {
+                                            let rx = extras[eidx].column_rule_xs[ci]
+                                            let rx0 = blink_snap_px_pt(rx - rw * 0.5)
+                                            if cr_side.style == BorderStyle.Solid {
+                                                cmds.push(DrawCommand.FillRect {
+                                                    rect: Rect { x: rx0, y: ry0, w: rw, h: ry1 - ry0 }
+                                                    radii: CornerRadii.zero()
+                                                    color: cr_side.color
+                                                })
+                                            } else {
+                                                let rx_c = rx0 + rw * 0.5
+                                                cmds.push(DrawCommand.DrawLine {
+                                                    x1: rx_c
+                                                    y1: ry0
+                                                    x2: rx_c
+                                                    y2: ry1
+                                                    color: cr_side.color
+                                                    width: rw
+                                                    style: cr_side.style
+                                                })
+                                            }
+                                        }
                                     }
                                 }
                             }

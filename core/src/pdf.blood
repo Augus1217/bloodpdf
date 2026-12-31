@@ -1967,8 +1967,10 @@ priv fn emit_stroke_rect(
                     }
                 }
                 s.push_str("S\n")
-            } else if style == BorderStyle.Dashed && width >= 2.25 && resolved.is_zero() {
-                // PNT-13 / PNT-09: Thick sharp dashed border draws 4 symmetric miter-clipped sides with 2:1 Blink dash/gap ratio (crisp L-corners, zero alpha double-composite)
+            } else if style == BorderStyle.Dashed && resolved.is_zero() {
+                // PNT-13 / PNT-09: Sharp dashed borders draw 4 symmetric miter-clipped sides
+                // matching Blink's StyledStrokeData::SetupPaintDashPathEffect (3:2 SelectBestDashGap
+                // for thin borders < 3px, 2:1 for thick borders >= 3px) with exact start/end corners.
                 let hw = width * 0.5
                 let ox0 = rect.x - hw
                 let ox1 = rect.x + rect.w + hw
@@ -1982,46 +1984,114 @@ priv fn emit_stroke_rect(
                 let y_bot = page_h - (rect.y + rect.h)
                 let ow = ox1 - ox0
                 let oh = oy_top - oy_bot
-                let hn = std.f64.max(2.0, std.f64.floor((ow + width) / (width * 3.0) + 0.5))
-                let vn = std.f64.max(2.0, std.f64.floor((oh + width) / (width * 3.0) + 0.5))
-                let hu = ow / (hn * 2.0 + (hn - 1.0))
-                let vu = oh / (vn * 2.0 + (vn - 1.0))
-                // Top side (clipped to top miter trapezoid)
-                s.push_str("q\n")
-                push_point(mut s, ox0, oy_top); s.push_str(" m ")
-                push_point(mut s, ox1, oy_top); s.push_str(" l ")
-                push_point(mut s, ix1, iy_top); s.push_str(" l ")
-                push_point(mut s, ix0, iy_top); s.push_str(" l h W n\n")
-                s.push_str("0 J ["); push_num(mut s, hu * 2.0); s.push_byte(32u8); push_num(mut s, hu); s.push_str("] 0 d\n")
-                push_stroke_seg(mut s, ox0, y_top, ox1, y_top)
-                s.push_str("Q\n")
-                // Bottom side
-                s.push_str("q\n")
-                push_point(mut s, ox0, oy_bot); s.push_str(" m ")
-                push_point(mut s, ox1, oy_bot); s.push_str(" l ")
-                push_point(mut s, ix1, iy_bot); s.push_str(" l ")
-                push_point(mut s, ix0, iy_bot); s.push_str(" l h W n\n")
-                s.push_str("0 J ["); push_num(mut s, hu * 2.0); s.push_byte(32u8); push_num(mut s, hu); s.push_str("] 0 d\n")
-                push_stroke_seg(mut s, ox0, y_bot, ox1, y_bot)
-                s.push_str("Q\n")
-                // Left side
-                s.push_str("q\n")
-                push_point(mut s, ox0, oy_top); s.push_str(" m ")
-                push_point(mut s, ix0, iy_top); s.push_str(" l ")
-                push_point(mut s, ix0, iy_bot); s.push_str(" l ")
-                push_point(mut s, ox0, oy_bot); s.push_str(" l h W n\n")
-                s.push_str("0 J ["); push_num(mut s, vu * 2.0); s.push_byte(32u8); push_num(mut s, vu); s.push_str("] 0 d\n")
-                push_stroke_seg(mut s, rect.x, oy_top, rect.x, oy_bot)
-                s.push_str("Q\n")
-                // Right side
-                s.push_str("q\n")
-                push_point(mut s, ox1, oy_top); s.push_str(" m ")
-                push_point(mut s, ox1, oy_bot); s.push_str(" l ")
-                push_point(mut s, ix1, iy_bot); s.push_str(" l ")
-                push_point(mut s, ix1, iy_top); s.push_str(" l h W n\n")
-                s.push_str("0 J ["); push_num(mut s, vu * 2.0); s.push_byte(32u8); push_num(mut s, vu); s.push_str("] 0 d\n")
-                push_stroke_seg(mut s, rect.x + rect.w, oy_top, rect.x + rect.w, oy_bot)
-                s.push_str("Q\n")
+                let w_eff = if width > 0.5 { width } else { 0.5 }
+                let h_dash = if width >= 2.25 { w_eff * 2.0 } else { w_eff * 3.0 }
+                let h_gap = if width >= 2.25 { w_eff } else { w_eff * 2.0 }
+                let v_dash = h_dash
+                let v_gap = h_gap
+                if width >= 2.25 {
+                    let hn = std.f64.max(2.0, std.f64.floor((ow + width) / (width * 3.0) + 0.5))
+                    let vn = std.f64.max(2.0, std.f64.floor((oh + width) / (width * 3.0) + 0.5))
+                    let hu = ow / (hn * 2.0 + (hn - 1.0))
+                    let vu = oh / (vn * 2.0 + (vn - 1.0))
+                    h_dash = hu * 2.0
+                    h_gap = hu
+                    v_dash = vu * 2.0
+                    v_gap = vu
+                } else {
+                    if ow > w_eff * 6.0 {
+                        let hn = std.f64.floor((ow + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
+                        if hn >= 2.0 { h_gap = std.f64.max(w_eff, (ow - hn * h_dash) / (hn - 1.0)) }
+                    }
+                    if oh > w_eff * 6.0 {
+                        let vn = std.f64.floor((oh + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
+                        if vn >= 2.0 { v_gap = std.f64.max(w_eff, (oh - vn * v_dash) / (vn - 1.0)) }
+                    }
+                }
+                if width < 2.25 {
+                    // Emit crisp filled dash rectangles matching Chrome/Skia (avoiding Poppler/Cairo
+                    // 1px stroke-adjust shift on thin dashed borders).
+                    push_rgb_triplet(mut s, color)
+                    s.push_str(" rg\n")
+                    let need_clip = color.a < 255u8
+                    // Top side
+                    if need_clip {
+                        s.push_str("q\n")
+                        push_point(mut s, ox0, oy_top); s.push_str(" m ")
+                        push_point(mut s, ox1, oy_top); s.push_str(" l ")
+                        push_point(mut s, ix1, iy_top); s.push_str(" l ")
+                        push_point(mut s, ix0, iy_top); s.push_str(" l h W n\n")
+                    }
+                    push_filled_dashed_h(mut s, ox0, ox1, iy_top, width, h_dash, h_gap)
+                    if need_clip { s.push_str("Q\n") }
+                    // Bottom side
+                    if need_clip {
+                        s.push_str("q\n")
+                        push_point(mut s, ox0, oy_bot); s.push_str(" m ")
+                        push_point(mut s, ox1, oy_bot); s.push_str(" l ")
+                        push_point(mut s, ix1, iy_bot); s.push_str(" l ")
+                        push_point(mut s, ix0, iy_bot); s.push_str(" l h W n\n")
+                    }
+                    push_filled_dashed_h(mut s, ox0, ox1, oy_bot, width, h_dash, h_gap)
+                    if need_clip { s.push_str("Q\n") }
+                    // Left side
+                    if need_clip {
+                        s.push_str("q\n")
+                        push_point(mut s, ox0, oy_top); s.push_str(" m ")
+                        push_point(mut s, ix0, iy_top); s.push_str(" l ")
+                        push_point(mut s, ix0, iy_bot); s.push_str(" l ")
+                        push_point(mut s, ox0, oy_bot); s.push_str(" l h W n\n")
+                    }
+                    push_filled_dashed_v(mut s, ox0, oy_top, oy_bot, width, v_dash, v_gap)
+                    if need_clip { s.push_str("Q\n") }
+                    // Right side
+                    if need_clip {
+                        s.push_str("q\n")
+                        push_point(mut s, ox1, oy_top); s.push_str(" m ")
+                        push_point(mut s, ox1, oy_bot); s.push_str(" l ")
+                        push_point(mut s, ix1, iy_bot); s.push_str(" l ")
+                        push_point(mut s, ix1, iy_top); s.push_str(" l h W n\n")
+                    }
+                    push_filled_dashed_v(mut s, ix1, oy_top, oy_bot, width, v_dash, v_gap)
+                    if need_clip { s.push_str("Q\n") }
+                } else {
+                    // Top side (clipped to top miter trapezoid)
+                    s.push_str("q\n")
+                    push_point(mut s, ox0, oy_top); s.push_str(" m ")
+                    push_point(mut s, ox1, oy_top); s.push_str(" l ")
+                    push_point(mut s, ix1, iy_top); s.push_str(" l ")
+                    push_point(mut s, ix0, iy_top); s.push_str(" l h W n\n")
+                    s.push_str("0 J ["); push_num(mut s, h_dash); s.push_byte(32u8); push_num(mut s, h_gap); s.push_str("] 0 d\n")
+                    push_stroke_seg(mut s, ox0, y_top, ox1, y_top)
+                    s.push_str("Q\n")
+                    // Bottom side
+                    s.push_str("q\n")
+                    push_point(mut s, ox0, oy_bot); s.push_str(" m ")
+                    push_point(mut s, ox1, oy_bot); s.push_str(" l ")
+                    push_point(mut s, ix1, iy_bot); s.push_str(" l ")
+                    push_point(mut s, ix0, iy_bot); s.push_str(" l h W n\n")
+                    s.push_str("0 J ["); push_num(mut s, h_dash); s.push_byte(32u8); push_num(mut s, h_gap); s.push_str("] 0 d\n")
+                    push_stroke_seg(mut s, ox0, y_bot, ox1, y_bot)
+                    s.push_str("Q\n")
+                    // Left side
+                    s.push_str("q\n")
+                    push_point(mut s, ox0, oy_top); s.push_str(" m ")
+                    push_point(mut s, ix0, iy_top); s.push_str(" l ")
+                    push_point(mut s, ix0, iy_bot); s.push_str(" l ")
+                    push_point(mut s, ox0, oy_bot); s.push_str(" l h W n\n")
+                    s.push_str("0 J ["); push_num(mut s, v_dash); s.push_byte(32u8); push_num(mut s, v_gap); s.push_str("] 0 d\n")
+                    push_stroke_seg(mut s, rect.x, oy_top, rect.x, oy_bot)
+                    s.push_str("Q\n")
+                    // Right side
+                    s.push_str("q\n")
+                    push_point(mut s, ox1, oy_top); s.push_str(" m ")
+                    push_point(mut s, ox1, oy_bot); s.push_str(" l ")
+                    push_point(mut s, ix1, iy_bot); s.push_str(" l ")
+                    push_point(mut s, ix1, iy_top); s.push_str(" l h W n\n")
+                    s.push_str("0 J ["); push_num(mut s, v_dash); s.push_byte(32u8); push_num(mut s, v_gap); s.push_str("] 0 d\n")
+                    push_stroke_seg(mut s, rect.x + rect.w, oy_top, rect.x + rect.w, oy_bot)
+                    s.push_str("Q\n")
+                }
             } else if !resolved.is_zero() && (style == BorderStyle.Dashed && width >= 2.25 || style == BorderStyle.Dotted && width > 1.5) {
                 // PNT-13: Adjust dash/dot period around closed rounded-rect contour so seam never fuses
                 let q_arc = 0.7853981633974483
@@ -2062,6 +2132,50 @@ priv fn emit_stroke_rect(
         }
     }
     s.push_str("Q\n")
+}
+
+priv fn push_filled_dashed_h(mut s: std.bytes.Bytes, x0: f64, x1: f64, y_bot_pdf: f64, h: f64, dash: f64, gap: f64) -> () {
+    let step = std.f64.max(0.1, dash + gap)
+    let pos = x0
+    let count: u32 = 0u32
+    while pos < x1 - 0.001 && count < 4096u32 {
+        let seg_w = std.f64.min(dash, x1 - pos)
+        if seg_w > 0.001 {
+            push_num(mut s, pos)
+            s.push_byte(32u8)
+            push_num(mut s, y_bot_pdf)
+            s.push_byte(32u8)
+            push_num(mut s, seg_w)
+            s.push_byte(32u8)
+            push_num(mut s, h)
+            s.push_str(" re\n")
+        }
+        pos = pos + step
+        count += 1u32
+    }
+    s.push_str("f\n")
+}
+
+priv fn push_filled_dashed_v(mut s: std.bytes.Bytes, x_left: f64, y_top_pdf: f64, y_bot_pdf: f64, w: f64, dash: f64, gap: f64) -> () {
+    let step = std.f64.max(0.1, dash + gap)
+    let pos = y_top_pdf
+    let count: u32 = 0u32
+    while pos > y_bot_pdf + 0.001 && count < 4096u32 {
+        let seg_h = std.f64.min(dash, pos - y_bot_pdf)
+        if seg_h > 0.001 {
+            push_num(mut s, x_left)
+            s.push_byte(32u8)
+            push_num(mut s, pos - seg_h)
+            s.push_byte(32u8)
+            push_num(mut s, w)
+            s.push_byte(32u8)
+            push_num(mut s, seg_h)
+            s.push_str(" re\n")
+        }
+        pos = pos - step
+        count += 1u32
+    }
+    s.push_str("f\n")
 }
 
 priv fn push_stroke_seg(mut s: std.bytes.Bytes, x1: f64, y1: f64, x2: f64, y2: f64) -> () {
@@ -2164,12 +2278,26 @@ priv fn emit_draw_line(
                 let n = std.f64.floor((len + w_eff * 2.0) / (w_eff * 5.0) + 0.5)
                 if n >= 2.0 { gap = std.f64.max(w_eff, (len - n * dash) / (n - 1.0)) }
             }
-            s.push_str("0 J [")
-            push_num(mut s, dash)
-            s.push_byte(32u8)
-            push_num(mut s, gap)
-            s.push_str("] 0 d\n")
-            push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
+            if width < 2.25 && std.f64.abs(x1 - x2) < 0.001 {
+                push_rgb_triplet(mut s, color)
+                s.push_str(" rg\n")
+                let y_top_pdf = page_h - std.f64.min(y1, y2)
+                let y_bot_pdf = page_h - std.f64.max(y1, y2)
+                push_filled_dashed_v(mut s, x1 - width * 0.5, y_top_pdf, y_bot_pdf, width, dash, gap)
+            } else if width < 2.25 && std.f64.abs(y1 - y2) < 0.001 {
+                push_rgb_triplet(mut s, color)
+                s.push_str(" rg\n")
+                let x_left = std.f64.min(x1, x2)
+                let x_right = std.f64.max(x1, x2)
+                push_filled_dashed_h(mut s, x_left, x_right, page_h - y1 - width * 0.5, width, dash, gap)
+            } else {
+                s.push_str("0 J [")
+                push_num(mut s, dash)
+                s.push_byte(32u8)
+                push_num(mut s, gap)
+                s.push_str("] 0 d\n")
+                push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
+            }
         }
         BorderStyle.Solid | BorderStyle.Dotted | BorderStyle.None | BorderStyle.Hidden => {
             push_stroke_color_w(mut s, color, width)

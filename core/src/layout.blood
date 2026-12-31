@@ -7921,6 +7921,81 @@ priv fn word_ends_cjk_expand(a: InlineAtom) -> bool {
     }
 }
 
+// Pre-split Word atoms at lowercase-vs-non-lowercase boundaries when ::first-line has
+// font-variant: small-caps so build_first_line_styled_atoms stays strictly 1-to-1 with src_atoms.
+priv fn presplit_first_line_small_caps(
+    move src_atoms: Vec<InlineAtom>,
+    state: LayoutState,
+    mut fonts: FontRegistry,
+    fln_sid: u32,
+    block_sid: u32,
+) -> Vec<InlineAtom> {
+    let fln_s = state.styled.pool.styles[fln_sid.to_u64()]
+    if fln_s.font_variant != FontVariant.SmallCaps {
+        return move src_atoms
+    }
+    let blk_s = state.styled.pool.styles[block_sid.to_u64()]
+    let out: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(src_atoms.len())
+    for a in move src_atoms {
+        let should_split = match a.kind {
+            InlineAtomKind.Word { text } => {
+                let child_has_own_fs = std.f64.abs(a.props.font_size - blk_s.font_size) > 0.01
+                if child_has_own_fs || text.is_empty() {
+                    false
+                } else {
+                    let cps = decode_utf8_codepoints(text)
+                    if cps.len() <= 1u64 {
+                        false
+                    } else {
+                        let first_low = is_small_caps_lowercase_cp(cps[0u64])
+                        for ci in 1..cps.len() {
+                            if is_small_caps_lowercase_cp(cps[ci]) != first_low {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+            _ => false
+        }
+        if !should_split {
+            out.push(move a)
+            continue
+        }
+        let word_text = match a.kind {
+            InlineAtomKind.Word { text } => text.clone()
+            _ => ""
+        }
+        let cps = decode_utf8_codepoints(word_text)
+        let cn = cps.len()
+        let ci: u64 = 0u64
+        let first_seg = true
+        while ci < cn {
+            let cp = cps[ci]
+            let is_low = is_small_caps_lowercase_cp(cp)
+            let seg: Vec<u32> = [cp]
+            ci += 1u64
+            while ci < cn {
+                let c2 = cps[ci]
+                if is_small_caps_lowercase_cp(c2) != is_low { break }
+                seg.push(c2)
+                ci += 1u64
+            }
+            let raw_seg = encode_utf8_codepoints(seg)
+            let sa = a.clone()
+            sa.kind = InlineAtomKind.Word { text: raw_seg.clone() }
+            sa.width = fonts.measure_text(sa.font_id, raw_seg, sa.props.font_size, sa.props.letter_spacing, sa.props.ligatures, sa.props.numeric)
+            if !first_seg { sa.span_pad_left = 0.0 }
+            if ci < cn { sa.span_pad_right = 0.0 }
+            out.push(move sa)
+            first_seg = false
+        }
+    }
+    out
+}
+
 priv fn build_first_line_styled_atoms(
     state: LayoutState,
     mut fonts: FontRegistry,
@@ -7932,13 +8007,11 @@ priv fn build_first_line_styled_atoms(
     let blk_s = state.styled.pool.styles[block_sid.to_u64()]
     let blk_fid = fonts.resolve(blk_s.font_family, blk_s.font_weight, blk_s.font_style)
     let fln_fid = fonts.resolve(fln_s.font_family, fln_s.font_weight, fln_s.font_style)
-    let fln_asc = fonts.ascent_pt(fln_fid, fln_s.font_size)
-    let fln_desc = -fonts.descent_pt(fln_fid, fln_s.font_size)
-    let fln_lh = resolve_line_height_for_font(fonts, fln_fid, fln_s)
     let fln_props = extract_inline_props(fln_s)
     let fln_bg = !fln_s.background_color.is_transparent()
     let fln_dec = fln_s.has_own_decoration()
     let fln_sc = fln_s.font_variant == FontVariant.SmallCaps || fln_s.font_variant == FontVariant.AllSmallCaps
+    let fln_all_caps = fln_s.font_variant == FontVariant.AllSmallCaps
     let out: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(src_atoms.len())
     for i in 0..src_atoms.len() {
         let fa = src_atoms[i].clone()
@@ -7955,17 +8028,18 @@ priv fn build_first_line_styled_atoms(
                 } else {
                     text.clone()
                 }
-                let t2 = if fln_sc && !child_has_own_fs {
+                let base_fid = if child_has_own_font { fa.font_id } else { fln_fid }
+                let is_low_seg = fln_sc && !child_has_own_fs && !t_base.is_empty() && {
+                    let (cp0, _) = layout_utf8_next(t_base, 0u64)
+                    is_small_caps_lowercase_cp(cp0)
+                }
+                let is_sc_seg = fln_sc && !child_has_own_fs && (is_low_seg || fln_all_caps)
+                let t2 = if is_low_seg {
                     transform_text_locale(t_base, TextTransform.Uppercase, fln_s.lang)
                 } else {
-                    t_base
+                    t_base.clone()
                 }
-                let sc_fs = if fln_sc && !child_has_own_fs && t2 != text {
-                    blink_small_caps_size_pt(eff_fs)
-                } else {
-                    eff_fs
-                }
-                let base_fid = if child_has_own_font { fa.font_id } else { fln_fid }
+                let sc_fs = if is_sc_seg { blink_small_caps_size_pt(eff_fs) } else { eff_fs }
                 let fid2 = if !t2.is_empty() {
                     let (cp0, _) = layout_utf8_next(t2, 0u64)
                     fonts.resolve_for_codepoint_with_primary(base_fid, fln_s.font_family, fln_s.font_weight, fln_s.font_style, cp0)
@@ -7980,9 +8054,11 @@ priv fn build_first_line_styled_atoms(
                 p2.hyphens_auto = fa.props.hyphens_auto
                 p2.vertical_align = fa.props.vertical_align
                 p2.vertical_align_offset = fa.props.vertical_align_offset
+                p2.synthetic_bold = fa.props.synthetic_bold || fonts.needs_synthetic_bold(fid2, fln_s.font_weight)
                 fa.kind = InlineAtomKind.Word { text: t2.clone() }
                 fa.props = p2
                 fa.font_id = fid2
+                fa.actual_text = if is_low_seg { t_base } else { "" }
                 fa.width = fonts.measure_text(fid2, t2, sc_fs, fln_s.letter_spacing, fln_s.ligatures, fln_s.numeric)
                 if !child_has_own_fs {
                     // CSS Fonts 4: small-caps glyphs retain the full font-size ascent/descent for line-box metrics!
@@ -8000,15 +8076,26 @@ priv fn build_first_line_styled_atoms(
                 }
             }
             InlineAtomKind.Space { text, .. } => {
+                let child_has_own_color = fa.props.color != blk_s.color
+                let child_has_own_fs = std.f64.abs(fa.props.font_size - blk_s.font_size) > 0.01
+                let child_has_own_font = fa.font_id != blk_fid
+                let eff_fs = if child_has_own_fs { fa.props.font_size } else { fln_s.font_size }
+                let eff_col = if child_has_own_color { fa.props.color } else { fln_s.color }
+                let sp_fid = if child_has_own_font { fa.font_id } else { fln_fid }
                 let p2 = fln_props
+                p2.color = eff_col
+                p2.font_size = eff_fs
                 p2.white_space = fa.props.white_space
+                p2.synthetic_bold = fa.props.synthetic_bold || fonts.needs_synthetic_bold(sp_fid, fln_s.font_weight)
                 fa.props = p2
-                fa.font_id = fln_fid
-                fa.width = fonts.measure_text(fln_fid, text, fln_s.font_size, fln_s.letter_spacing, fln_s.ligatures, fln_s.numeric) + fln_s.word_spacing
-                fa.ascent = fln_asc
-                fa.descent = fln_desc
-                fa.line_height = fln_lh
-                fa.css_line_height = fln_lh
+                fa.font_id = sp_fid
+                fa.width = fonts.measure_text(sp_fid, text, eff_fs, fln_s.letter_spacing, fln_s.ligatures, fln_s.numeric) + fln_s.word_spacing
+                if !child_has_own_fs {
+                    fa.ascent = fonts.ascent_pt(sp_fid, eff_fs)
+                    fa.descent = -fonts.descent_pt(sp_fid, eff_fs)
+                    fa.line_height = resolve_line_height_for_font(fonts, sp_fid, fln_s)
+                    fa.css_line_height = fa.line_height
+                }
                 if fln_dec && fa.dec_style_id == STYLE_NONE {
                     fa.dec_style_id = fln_sid
                 }
@@ -8339,6 +8426,9 @@ priv fn layout_inline_atoms_with_mut_floats(
     }
     // Lines hold indices into src_atoms. The ::first-line variants follow the
     // originals there, and then the pieces of split words, hyphens and tabs.
+    if first_line_sid is .Some(fln_sid) {
+        src_atoms = presplit_first_line_small_caps(move src_atoms, state, mut fonts, fln_sid, block_sid)
+    }
     let n = src_atoms.len()
     let first_line_base: Option<u64> = if first_line_sid is .Some(fln_sid) {
         let styled = build_first_line_styled_atoms(state, mut fonts, src_atoms.view_of(), fln_sid, block_sid)
@@ -12564,10 +12654,21 @@ priv fn layout_multicol_segment(
         )
     }
     if col_has_item && col_prev_mb > 0.0 {
-        max_col_h = std.f64.max(max_col_h, (col_y - seg_top_y) + col_prev_mb)
+        let with_mb = (col_y - seg_top_y) + col_prev_mb
+        // CSS Fragmentation 3 §5.2: trailing block-end margin inside a balanced column
+        // fragmentainer is truncated at the column's balanced block-size (target_h).
+        let eff_h = if max_used_col > 0u64 && target_h > 0.0 { std.f64.min(target_h, with_mb) } else { with_mb }
+        max_col_h = std.f64.max(max_col_h, eff_h)
     }
     // PAG-19 & R2-PAG-09: Only emit column rules between NON-EMPTY adjacent columns (LTR or RTL)!
-    if max_used_col > 0u64 && max_col_h > 0.0 {
+    // Under column-fill: auto with an explicit height, Blink draws rules down the full column
+    // (explicit content box) height rather than truncating at the shortest content height.
+    let rule_h = if allow_overflow_cols && explicit_h_opt is .Some(eh) {
+        std.f64.max(max_col_h, eh)
+    } else {
+        max_col_h
+    }
+    if max_used_col > 0u64 && rule_h > 0.0 {
         for c in 0..max_used_col {
             let rx = if is_rtl {
                 let vc = (mc_cols.to_f64() - 1.0) - c.to_f64()
@@ -12575,7 +12676,7 @@ priv fn layout_multicol_segment(
             } else {
                 content_x + c.to_f64() * (mc_col_w + mc_gap) + mc_col_w + mc_gap * 0.5
             }
-            col_rule_spans.push((rx, seg_top_y, seg_top_y + max_col_h))
+            col_rule_spans.push((rx, seg_top_y, seg_top_y + rule_h))
         }
     }
     max_col_h
