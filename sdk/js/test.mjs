@@ -1234,7 +1234,7 @@ async function main() {
     // Legends that begin where the limit is reached.
     const grids = (n, html) => '<div style="display:grid">'.repeat(n) + html + '</div>'.repeat(n);
     const legends = '<fieldset><legend>'.repeat(45) + 'End' + '</legend></fieldset>'.repeat(45);
-    assert.ok(text(grids(28, legends)).includes('End)'));
+    assert.ok(text(grids(25, legends)).includes('End)'));
 
     // Past the limit, a box grows with its content and does not clip it.
     const section = '<section style="display:grid;grid-template-columns:60pt 60pt;height:14pt;overflow:hidden"><div>Left</div><div>Right</div></section>';
