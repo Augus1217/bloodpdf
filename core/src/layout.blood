@@ -16729,10 +16729,7 @@ priv fn grid_height_in_row(
     state.grid_item_depth -= 1u32
     state.measured_grid = saved_grid
     let e = state.edges.edges[b.edges_id.to_u64()]
-    state.counters = mark.counters.clone()
-    state.counter_depth = mark.counter_depth
-    state.quote_depth = mark.quote_depth
-    state.line_clamp_remaining = mark.line_clamp
+    restore_counts(mut state, mark)
     state.pending_abs.truncate(mark.abs)
     state.pending_fixed.truncate(mark.fixed)
     state.fixed_boxes.truncate(mark.fixed_boxes)
@@ -16784,6 +16781,96 @@ priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
         counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
         line_clamp: state.line_clamp_remaining
     }
+}
+
+priv fn restore_counts(mut state: LayoutState, mark: ItemLayoutMark) {
+    state.counters = mark.counters.clone()
+    state.counter_depth = mark.counter_depth
+    state.quote_depth = mark.quote_depth
+    state.line_clamp_remaining = mark.line_clamp
+}
+
+// The style of a subgrid with the sizes and the gap of the tracks of its parent that it is in.
+@inline(never)
+priv fn style_with_parent_tracks(
+    mut state: LayoutState, sid: u32, rows: bool, start: u64, span: u64, sizes: [f64], collapsed: [bool], gap: f64,
+) -> u32 {
+    let tracks: Vec<GridTrackSize> = []
+    for t in start..start + span {
+        if t < sizes.len() && !collapsed[t] {
+            let v = sizes[t]
+            tracks.push(GridTrackSize { kind: TrackSizeKind.Pt, value: v, min_pt: v, max_val: v, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
+        }
+    }
+    let st = state.styled.pool.get(sid)
+    if rows {
+        st.grid_template_rows = move tracks
+        st.subgrid_rows = false
+        if st.row_gap == 0.0 && st.row_gap_pct == 0.0 { st.row_gap = gap }
+    } else {
+        st.grid_template_columns = move tracks
+        st.subgrid_cols = false
+        if st.column_gap == 0.0 && st.column_gap_pct == 0.0 { st.column_gap = gap }
+    }
+    state.styled.pool.intern(move st)
+}
+
+@inline(never)
+priv fn style_without_pct_height(mut state: LayoutState, sid: u32) -> u32 {
+    let st = state.styled.pool.get(sid)
+    if length_has_pct(st.height) { st.height = Length.auto() }
+    if length_has_pct(st.min_height) { st.min_height = Length.auto() }
+    if length_has_pct(st.max_height) { st.max_height = Length.auto() }
+    state.styled.pool.intern(move st)
+}
+
+// How high an item is in a row of the height `row_h` that can grow for it, if the row does so.
+@inline(never)
+priv fn grid_item_need(
+    mut state: LayoutState, mut fonts: FontRegistry, p: PlacedGridItem, ib: LayoutBox, area_w: f64, row_h: f64, is_alone: bool, href: str,
+) -> Option<f64> {
+    let need = ib.rect.h
+    if p.is_anon_text || p.is_pseudo { return .Some(need) }
+    if is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg) { return .None }
+    let ps = state.styled.pool.styles[p.style_id.to_u64()]
+    if !ps.height.is_auto() { return .None }
+    let e = state.edges.edges[ib.edges_id.to_u64()]
+    let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
+    if need > row_h + 0.01 && ps.calc_height.is_none() {
+        if ib.kind != BoxKind.Grid && has_pct_height_child(state, p.node_id) { return .None }
+        if !is_alone { return .None }
+        let h = std.f64.max(vc, row_h - e.margin.top - e.margin.bottom)
+        if ib.kind == BoxKind.Flex {
+            need = flex_height_in_row(state, ib, h)
+        } else if ib.kind == BoxKind.Grid && !ps.subgrid_cols && !ps.subgrid_rows && state.grid_item_depth < MAX_MEASURE_DEPTH {
+            need = grid_height_in_row(mut state, mut fonts, p.node_id, area_w, row_h, href, ib.rect.w, h)
+        }
+    }
+    let st = state.styled.pool.styles[p.style_id.to_u64()]
+    .Some(clamp_content_height(st, need - vc, row_h, e.padding, e.border) + vc)
+}
+
+// Lays out item `i` of a grid for the second time, now that its row is known. What the first time added
+// is taken out, and `moved` says how far the marks of the items after this one moved.
+@inline(never)
+priv fn layout_grid_item_again(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, area_w: f64, area_h: f64, href: str,
+    forced_w: Option<f64>, forced_h: Option<f64>, marks: [ItemLayoutMark], i: u64, mut moved: (i64, i64, i64),
+) -> LayoutBox {
+    let (abs_tail, fixed_tail, boxes_tail) = (state.pending_abs.len(), state.pending_fixed.len(), state.fixed_boxes.len())
+    restore_counts(mut state, marks[i])
+    state.grid_item_depth += 1u32
+    let b = layout_element_sized(mut state, mut fonts, node_id, area_w, area_h, href, forced_w, forced_h)
+    state.grid_item_depth -= 1u32
+    restore_counts(mut state, marks[marks.len() - 1u64])
+    let m = marks[i]
+    let after = marks[i + 1u64]
+    moved = (
+        moved.0 + put_tail(mut state.pending_abs, abs_tail, moved_mark(m.abs, moved.0), moved_mark(after.abs, moved.0)),
+        moved.1 + put_tail(mut state.pending_fixed, fixed_tail, moved_mark(m.fixed, moved.1), moved_mark(after.fixed, moved.1)),
+        moved.2 + put_tail(mut state.fixed_boxes, boxes_tail, moved_mark(m.fixed_boxes, moved.2), moved_mark(after.fixed_boxes, moved.2)),
+    )
+    b
 }
 
 // Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
@@ -17726,30 +17813,12 @@ priv fn layout_grid_box_impl(
             let subgrid_level = if (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows { 1u32 } else { 0u32 }
             let saved_sub_sid = p.style_id
             if is_subgrid_c {
-                let sub_st = state.styled.pool.get(saved_sub_sid)
-                let sub_cols: Vec<GridTrackSize> = []
-                for dc in 0..p.col_span {
-                    let c = p.col + dc
-                    if c < num_cols && !col_collapsed[c] {
-                        let tw = col_w[c]
-                        sub_cols.push(GridTrackSize { kind: TrackSizeKind.Pt, value: tw, min_pt: tw, max_val: tw, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
-                    }
-                }
-                sub_st.grid_template_columns = sub_cols
-                sub_st.subgrid_cols = false
-                if sub_st.column_gap == 0.0 && sub_st.column_gap_pct == 0.0 {
-                    sub_st.column_gap = eff_col_gap
-                    sub_st.column_gap_pct = 0.0
-                }
-                state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
+                state.styled.node_style[p.node_id.to_u64()] = style_with_parent_tracks(
+                    mut state, saved_sub_sid, false, p.col, p.col_span, col_w.view_of(), col_collapsed.view_of(), eff_col_gap)
             }
             if has_pct && is_rep {
                 // An image would take a percentage of the page instead.
-                let auto_st = state.styled.pool.get(saved_sub_sid)
-                if length_has_pct(auto_st.height) { auto_st.height = Length.auto() }
-                if length_has_pct(auto_st.min_height) { auto_st.min_height = Length.auto() }
-                if length_has_pct(auto_st.max_height) { auto_st.max_height = Length.auto() }
-                state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move auto_st)
+                state.styled.node_style[p.node_id.to_u64()] = style_without_pct_height(mut state, saved_sub_sid)
             }
             state.grid_item_depth += 1u32
             state.subgrid_depth += subgrid_level
@@ -18180,28 +18249,9 @@ priv fn layout_grid_box_impl(
         if !by_content && grid_breadth_is_definite(max_k, has_def_ch) { continue }
         if !grid_h_auto && grid_breadth_is_definite(min_k, has_def_ch) { continue }
         let .Some(ib) = item_boxes[i] else { continue }
-        let need = ib.rect.h
-        if !p.is_anon_text && !p.is_pseudo {
-            if is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg) { continue }
-            let ps = state.styled.pool.styles[p.style_id.to_u64()]
-            if !ps.height.is_auto() { continue }
-            let e = state.edges.edges[ib.edges_id.to_u64()]
-            let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
-            if need > row_h[r] + 0.01 && ps.calc_height.is_none() {
-                if ib.kind != BoxKind.Grid && has_pct_height_child(state, p.node_id) { continue }
-                // Inside an item, Chrome doesn't let a row grow next to another one with an automatic height.
-                let is_alone = for ar in auto_rows { if ar != r { break false } } else { true }
-                if !is_alone { continue }
-                let h = std.f64.max(vc, row_h[r] - e.margin.top - e.margin.bottom)
-                if ib.kind == BoxKind.Flex {
-                    need = flex_height_in_row(state, ib, h)
-                } else if ib.kind == BoxKind.Grid && !ps.subgrid_cols && !ps.subgrid_rows && state.grid_item_depth < MAX_MEASURE_DEPTH {
-                    need = grid_height_in_row(mut state, mut fonts, p.node_id, item_span_ws[i], row_h[r], href, ib.rect.w, h)
-                }
-            }
-            let st = state.styled.pool.styles[p.style_id.to_u64()]
-            need = clamp_content_height(st, need - vc, row_h[r], e.padding, e.border) + vc
-        }
+        // Inside an item, Chrome doesn't let a row grow next to another one with an automatic height.
+        let is_alone = for ar in auto_rows { if ar != r { break false } } else { true }
+        let .Some(need) = grid_item_need(mut state, mut fonts, p, ib, item_span_ws[i], row_h[r], is_alone, href) else { continue }
         item_needs[i] = need
         if need > row_h[r] + 0.01 {
             row_needs[r] = std.f64.max(row_needs[r], need)
@@ -18237,7 +18287,6 @@ priv fn layout_grid_box_impl(
     let auto_ch = (if any_fr { content_h } else { std.f64.max(content_h, total_gh) }) + grown_h
 
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
-    // How far the marks of the items after this one moved in the lists of positioned boxes.
     let moved: (i64, i64, i64) = (0, 0, 0)
     for i in 0..placed.len() {
         let p = placed[i]
@@ -18300,66 +18349,18 @@ priv fn layout_grid_box_impl(
         }
         if relayout {
             let saved_sub_sid = p.style_id
-            if is_subgrid_c || is_subgrid_r {
-                let sub_st = state.styled.pool.get(saved_sub_sid)
-                if is_subgrid_c {
-                    let sub_cols: Vec<GridTrackSize> = []
-                    for dc in 0..p.col_span {
-                        let c = p.col + dc
-                        if c < num_cols && !col_collapsed[c] {
-                            let tw = col_w[c]
-                            sub_cols.push(GridTrackSize { kind: TrackSizeKind.Pt, value: tw, min_pt: tw, max_val: tw, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
-                        }
-                    }
-                    sub_st.grid_template_columns = sub_cols
-                    sub_st.subgrid_cols = false
-                    if sub_st.column_gap == 0.0 && sub_st.column_gap_pct == 0.0 {
-                        sub_st.column_gap = eff_col_gap
-                        sub_st.column_gap_pct = 0.0
-                    }
-                }
-                if is_subgrid_r {
-                    let sub_rows: Vec<GridTrackSize> = []
-                    for dr in 0..p.row_span {
-                        let r = p.row + dr
-                        if r < num_rows && !row_collapsed[r] {
-                            let th = row_h[r]
-                            sub_rows.push(GridTrackSize { kind: TrackSizeKind.Pt, value: th, min_pt: th, max_val: th, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
-                        }
-                    }
-                    sub_st.grid_template_rows = sub_rows
-                    sub_st.subgrid_rows = false
-                    if sub_st.row_gap == 0.0 && sub_st.row_gap_pct == 0.0 {
-                        sub_st.row_gap = eff_row_gap
-                        sub_st.row_gap_pct = 0.0
-                    }
-                }
-                state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
+            if is_subgrid_c {
+                state.styled.node_style[p.node_id.to_u64()] = style_with_parent_tracks(
+                    mut state, saved_sub_sid, false, p.col, p.col_span, col_w.view_of(), col_collapsed.view_of(), eff_col_gap)
             }
-            let m = item_marks[i]
-            let after = item_marks[i + 1u64]
-            let (abs_tail, fixed_tail, boxes_tail) = (state.pending_abs.len(), state.pending_fixed.len(), state.fixed_boxes.len())
-            state.counters = m.counters.clone()
-            state.counter_depth = m.counter_depth
-            state.quote_depth = m.quote_depth
-            state.line_clamp_remaining = m.line_clamp
+            if is_subgrid_r {
+                state.styled.node_style[p.node_id.to_u64()] = style_with_parent_tracks(
+                    mut state, state.styled.node_style_id(p.node_id), true, p.row, p.row_span, row_h.view_of(), row_collapsed.view_of(), eff_row_gap)
+            }
             let forced_w: Option<f64> = if has_pct && is_rep { .None } else { .Some(b.rect.w) }
-            let subgrid_level = if is_subgrid_r { 1u32 } else { 0u32 }
-            state.grid_item_depth += 1u32
-            state.subgrid_depth += subgrid_level
-            b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h)
-            state.subgrid_depth -= subgrid_level
-            state.grid_item_depth -= 1u32
-            let done = item_marks[placed.len()]
-            state.counters = done.counters.clone()
-            state.counter_depth = done.counter_depth
-            state.quote_depth = done.quote_depth
-            state.line_clamp_remaining = done.line_clamp
-            moved = (
-                moved.0 + put_tail(mut state.pending_abs, abs_tail, moved_mark(m.abs, moved.0), moved_mark(after.abs, moved.0)),
-                moved.1 + put_tail(mut state.pending_fixed, fixed_tail, moved_mark(m.fixed, moved.1), moved_mark(after.fixed, moved.1)),
-                moved.2 + put_tail(mut state.fixed_boxes, boxes_tail, moved_mark(m.fixed_boxes, moved.2), moved_mark(after.fixed_boxes, moved.2)),
-            )
+            state.subgrid_depth += if is_subgrid_r { 1u32 } else { 0u32 }
+            b = layout_grid_item_again(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h, item_marks.view_of(), i, mut moved)
+            state.subgrid_depth -= if is_subgrid_r { 1u32 } else { 0u32 }
             if is_subgrid_c || is_subgrid_r {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }
