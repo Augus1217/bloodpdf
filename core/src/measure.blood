@@ -44,6 +44,17 @@ pub struct MeasuredBoxes {
     index: Map<u32, u32> = Map.new<u32, u32>()
 }
 
+// Share the floating-point min and max operations across the bounds calculations.
+@inline(never)
+priv fn extent_min(a: f64, b: f64) -> f64 {
+    std.f64.min(a, b)
+}
+
+@inline(never)
+priv fn extent_max(a: f64, b: f64) -> f64 {
+    std.f64.max(a, b)
+}
+
 // Bounds in layout coordinates.
 @derive(Copy)
 priv struct Extent {
@@ -59,10 +70,10 @@ priv fn Extent.of(r: Rect) -> Extent {
 
 priv fn Extent.join(a: Extent, b: Extent) -> Extent {
     Extent {
-        left: std.f64.min(a.left, b.left)
-        top: std.f64.min(a.top, b.top)
-        right: std.f64.max(a.right, b.right)
-        bottom: std.f64.max(a.bottom, b.bottom)
+        left: extent_min(a.left, b.left)
+        top: extent_min(a.top, b.top)
+        right: extent_max(a.right, b.right)
+        bottom: extent_max(a.bottom, b.bottom)
     }
 }
 
@@ -200,8 +211,8 @@ priv fn measure_boxes(mut p: Paginator, b: LayoutBox, fonts: FontRegistry, depth
             let first = p.measured.all[i].m
             if p.measured.all[i].from == b.measure_id {
                 s.rect = Rect { x: first.rect.x, y: first.rect.y, w: first.rect.w, h: first.rect.h + s.rect.h }
-                s.scroll_w = std.f64.max(first.scroll_w, s.scroll_w)
-                s.scroll_h = std.f64.max(first.scroll_h, first.client_h + s.scroll_h)
+                s.scroll_w = extent_max(first.scroll_w, s.scroll_w)
+                s.scroll_h = extent_max(first.scroll_h, first.client_h + s.scroll_h)
                 s.client_h += first.client_h
             }
             p.measured.all[i].fixed = fixed
@@ -253,8 +264,8 @@ priv fn measured_padding_box(b: LayoutBox, edges: EdgePool) -> Rect {
     Rect {
         x: b.rect.x + e.left
         y: b.rect.y + e.top
-        w: std.f64.max(0.0, b.rect.w - e.left - e.right)
-        h: std.f64.max(0.0, b.rect.h - e.top - e.bottom)
+        w: extent_max(0.0, b.rect.w - e.left - e.right)
+        h: extent_max(0.0, b.rect.h - e.top - e.bottom)
     }
 }
 
@@ -328,7 +339,7 @@ priv fn child_area(
     // The room it takes in the flow, before a relative offset.
     let (dx, dy) = compute_relative_offset(cst, content_box.w, content_box.h, st.direction == Direction.Rtl)
     let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
-    if ch.kind == BoxKind.Anonymous && fills_row { own.h = std.f64.min(own.h, std.f64.max(0.0, content_box.y + content_box.h - own.y)) }
+    if ch.kind == BoxKind.Anonymous && fills_row { own.h = extent_min(own.h, extent_max(0.0, content_box.y + content_box.h - own.y)) }
     let room = Extent.of(Rect { x: own.x - dx, y: own.y - dy, w: own.w, h: own.h })
     if !is_line { room = room.grow(edges.edges[ch.edges_id.to_u64()].margin) }
     room = room.grow(edges.edges[b.edges_id.to_u64()].padding)
@@ -396,12 +407,15 @@ priv fn Extent.grow(e: Extent, by: EdgeValues) -> Extent {
 }
 
 priv fn transformed_extent(m: Matrix2D, e: Extent) -> Extent {
-    let out: Option<Extent> = .None
-    for (x, y) in [(e.left, e.top), (e.right, e.top), (e.left, e.bottom), (e.right, e.bottom)] {
-        let p = Extent.of(Rect { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f, w: 0.0, h: 0.0 })
-        out = .Some(if out is .Some(o) { Extent.join(o, p) } else { p })
+    let tl = m.apply(Point { x: e.left, y: e.top })
+    let out = Extent { left: tl.x, top: tl.y, right: tl.x, bottom: tl.y }
+    for i in 1u32..4u32 {
+        let x = if i == 2u32 { e.left } else { e.right }
+        let y = if i == 1u32 { e.top } else { e.bottom }
+        let p = m.apply(Point { x, y })
+        out = Extent.join(out, Extent { left: p.x, top: p.y, right: p.x, bottom: p.y })
     }
-    out ?? e
+    out
 }
 
 priv fn Extent.shift(e: Extent, dx: f64, dy: f64) -> Extent {
@@ -490,8 +504,8 @@ priv fn GrowingBox.end_at(mut g: GrowingBox, y: f64) -> () {
 
 // One more margin that collapses with those since `end_y`.
 priv fn GrowingBox.follow_margin(mut g: GrowingBox, m: f64) -> () {
-    g.margin_pos = std.f64.max(g.margin_pos, m)
-    g.margin_neg = std.f64.min(g.margin_neg, m)
+    g.margin_pos = extent_max(g.margin_pos, m)
+    g.margin_neg = extent_min(g.margin_neg, m)
 }
 
 // Goes on after a child in the flow whose border box starts at `y`.
@@ -513,7 +527,7 @@ priv fn growing_add(mut g: GrowingBox, ch: LayoutBox, p: Paginator, fonts: FontR
         return
     }
     let top = box_margin(ch, p.edge_pool).top
-    let y = g.end_y + std.f64.max(g.margin_pos, top) + std.f64.min(g.margin_neg, top)
+    let y = g.end_y + extent_max(g.margin_pos, top) + extent_min(g.margin_neg, top)
     let e = p.edge_pool.edges[g.shell.edges_id.to_u64()]
     let x = g.shell.rect.x + e.border.left + e.padding.left
     growing_join(mut g, ch, x, y - ch.rect.y + relative_dy(ch, p), p, fonts)
@@ -531,7 +545,7 @@ priv fn growing_finish_block(mut g: GrowingBox, is_body: bool, p: Paginator) -> 
     let above = e.border.top + e.padding.top
     let insets = above + e.border.bottom + e.padding.bottom
     let cw = g.shell.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right
-    let auto_ch = std.f64.max(0.0, g.end_y - g.shell.rect.y - above)
+    let auto_ch = extent_max(0.0, g.end_y - g.shell.rect.y - above)
     g.shell.rect.h = insets + resolve_block_final_ch(false, st, auto_ch, cw, g.avail_h, e.padding, e.border, false)
 }
 
