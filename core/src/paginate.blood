@@ -15205,9 +15205,7 @@ priv fn sess_measure_tail(
     mut sess: StreamingPaginatorSession, extra_footers: [LayoutBox], trailing_levels: [Vec<LayoutBox>], fonts: FontRegistry,
 ) -> () {
     for f in extra_footers { sess.p.measure_box(f, fonts) }
-    let n = sess.growing.len()
-    if n > 0u64 {
-        let g = sess.growing[n - 1u64]
+    if sess_pop_growing(mut sess) is .Some(g) {
         let e = sess.p.edge_pool.edges[g.shell.edges_id.to_u64()]
         let rows_h = std.f64.max(0.0, sess.emitted_table_h - sess.spacing_v)
         let grid: Option<Rect> = if g.shell.extra_id != BOX_EXTRA_NONE { sess.p.extras[g.shell.extra_id.to_u64()].table_grid_rect } else { .None }
@@ -15222,21 +15220,21 @@ priv fn sess_measure_tail(
         let grown = resolve_block_final_ch(true, st, auto_ch, cw, g.avail_h, e.padding, e.border, false) + insets - grid_h
         let body = empty_box_sid(BoxKind.TableBodyGroup, 0u32)
         body.rect = Rect { x: sess.tbody_rect.x, y: sess.tbody_rect.y, w: sess.tbody_rect.w, h: rows_h }
-        growing_join(mut sess.growing[n - 1u64], body, 0.0, 0.0, sess.p, fonts)
+        growing_join(mut g, body, 0.0, 0.0, sess.p, fonts)
         let end_y = sess.tbody_rect.y + rows_h + sess.spacing_v
         for i in 0..sess.footers.len() {
-            growing_join(mut sess.growing[n - 1u64], sess.footers[i], 0.0, moved, sess.p, fonts)
+            growing_join(mut g, sess.footers[i], 0.0, moved, sess.p, fonts)
             end_y = sess.footers[i].rect.y + moved + sess.footers[i].rect.h + sess.spacing_v
         }
         for f in extra_footers {
-            growing_join(mut sess.growing[n - 1u64], f, sess.row_dx, end_y - f.rect.y, sess.p, fonts)
+            growing_join(mut g, f, sess.row_dx, end_y - f.rect.y, sess.p, fonts)
             end_y += f.rect.h + sess.spacing_v
         }
-        for c in sess.bottom_captions { growing_join(mut sess.growing[n - 1u64], c, 0.0, grown, sess.p, fonts) }
-        sess.growing[n - 1u64].shell.rect.h = sess.table.rect.h + grown
-        sess.growing[n - 1u64].margin_pos = std.f64.max(0.0, e.margin.bottom)
-        sess.growing[n - 1u64].margin_neg = std.f64.min(0.0, e.margin.bottom)
-        sess_close_growing(mut sess)
+        for c in sess.bottom_captions { growing_join(mut g, c, 0.0, grown, sess.p, fonts) }
+        g.shell.rect.h = sess.table.rect.h + grown
+        g.margin_pos = std.f64.max(0.0, e.margin.bottom)
+        g.margin_neg = std.f64.min(0.0, e.margin.bottom)
+        sess_close_growing(mut sess, g)
     }
     for lvl in 0..trailing_levels.len() {
         // The boxes that follow in a level are the last in it: they come after what is inside.
@@ -15247,15 +15245,19 @@ priv fn sess_measure_tail(
     while !sess.growing.is_empty() { sess_finish_growing_block(mut sess) }
 }
 
-priv fn sess_finish_growing_block(mut sess: StreamingPaginatorSession) -> () {
-    if sess.growing.is_empty() { return }
-    let i = sess.growing.len() - 1u64
-    growing_finish_block(mut sess.growing[i], i == 0u64, sess.p)
-    sess_close_growing(mut sess)
+priv fn sess_pop_growing(mut sess: StreamingPaginatorSession) -> Option<GrowingBox> {
+    try { .Some(sess.growing.pop()?) } catch { std.NotFound { .. } => .None }
 }
 
-priv fn sess_close_growing(mut sess: StreamingPaginatorSession) -> () {
-    let g = try { sess.growing.pop()? } catch { std.NotFound { .. } => return }
+priv fn sess_finish_growing_block(mut sess: StreamingPaginatorSession) -> () {
+    if sess_pop_growing(mut sess) is .Some(g) {
+        growing_finish_block(mut g, sess.growing.is_empty(), sess.p)
+        sess_close_growing(mut sess, g)
+    }
+}
+
+// Notes the final sizes of the innermost open box, and goes on after it in the one around it.
+priv fn sess_close_growing(mut sess: StreamingPaginatorSession, g: GrowingBox) -> () {
     let i = measured_slot(g.shell, sess.p.edge_pool).to_u64()
     if i < sess.p.measured.all.len() {
         let s = measured_sizes(g.shell, growing_reach(g, sess.p.edge_pool), sess.p.style_pool, sess.p.edge_pool)
