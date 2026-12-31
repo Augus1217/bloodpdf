@@ -14520,6 +14520,12 @@ priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
         && !(s.min_height.is_auto() && s.overflow == Overflow.Visible)
 }
 
+// Whether print gives an item of a column more room for its text: with a `flex-basis`, or at its `max-height`.
+priv fn can_cut_off(it: FlexItemInfo, s: ComputedStyle, avail_h: f64) -> bool {
+    if it.fits { return it.base_main > it.max_main }
+    (!s.flex_basis_is_implied && s.flex_basis.resolve_opt(avail_h).is_some()) || (s.height.is_auto() && it.target_main > it.max_main - 0.001)
+}
+
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
 priv struct ColumnItemHeight {
     sid: u32
@@ -15113,26 +15119,28 @@ priv fn layout_flex_box_impl(
         }
     }
 
+    // What the items of a line share.
+    let shared_main = main_avail
     if has_auto_height && flex_lines.len() > 1 && for item in items { if item.fits { break true } } else { false } {
         // The items wrap at the `max-height`, and then the column is as high as its longest line. Without
-        // items that fit their content this still counts as the whole `max-height`.
+        // items that fit their content this still counts as the whole `max-height`, and so it does with
+        // items that can cut off text, since a column in print has room for that.
         let longest = 0.0
-        // In print a column keeps its room for text that the `max-height` of an item cuts off.
-        let is_cut_off = false
+        let cuts_off = false
         for (ls, le) in flex_lines {
             let used = main_gap * (le - ls - 1u64).to_f64()
             for i in ls..le {
-                let it = items[i]
-                used += it.target_main + it.margin_main_start + it.margin_main_end
-                if it.target_main > it.max_main - 0.001 {
-                    is_cut_off = is_cut_off || if it.fits { it.base_main > it.max_main } else { state.styled.pool.styles[it.style_id.to_u64()].height.is_auto() }
-                }
+                used += items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
+                cuts_off = cuts_off || can_cut_off(items[i], state.styled.pool.styles[items[i].style_id.to_u64()], main_avail)
             }
             longest = std.f64.max(longest, used)
         }
-        main_avail = clamp_content_height(state.styled.pool.styles[sid.to_u64()], longest, avail_h, pad, border)
-        child_avail_h = main_avail
-        if !is_cut_off { definite_ch = .Some(main_avail) }
+        shared_main = clamp_content_height(state.styled.pool.styles[sid.to_u64()], longest, avail_h, pad, border)
+        if !cuts_off {
+            main_avail = shared_main
+            child_avail_h = shared_main
+            definite_ch = .Some(shared_main)
+        }
     }
 
     let is_wrap_rev = s_flex_wrap == FlexWrap.WrapReverse
@@ -15160,6 +15168,7 @@ priv fn layout_flex_box_impl(
     let line_max_baselines: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_final_mains: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_auto_slots: Vec<u64> = Vec.with_capacity<u64>(n_lines)
+    let line_avails: Vec<f64> = Vec.with_capacity<f64>(n_lines)
 
     for line_i in 0..n_lines {
         let (ls, le) = flex_lines[line_i]
@@ -15171,7 +15180,12 @@ priv fn layout_flex_box_impl(
             items[i].frozen = false
             init_sum = init_sum + items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
         }
-        let growing = (main_avail - init_sum) > 0.01
+        let has_cut_off = shared_main < main_avail && for i in ls..le {
+            if can_cut_off(items[i], state.styled.pool.styles[items[i].style_id.to_u64()], main_avail) { break true }
+        } else { false }
+        let line_avail = if has_cut_off { main_avail } else { shared_main }
+        line_avails.push(line_avail)
+        let growing = (line_avail - init_sum) > 0.01
 
         for i in ls..le {
             if (growing && (items[i].flex_grow <= 0.0 || items[i].base_main > items[i].target_main))
@@ -15192,7 +15206,7 @@ priv fn layout_flex_box_impl(
                     init_unfrozen_base = init_unfrozen_base + items[i].base_main + m_sum
                 }
             }
-            let initial_free = main_avail - init_used_frozen - init_unfrozen_base
+            let initial_free = line_avail - init_used_frozen - init_unfrozen_base
 
             for _iter in 0..16u32 {
                 let unfrozen_cnt: u64 = 0
@@ -15217,7 +15231,7 @@ priv fn layout_flex_box_impl(
                 if unfrozen_cnt == 0u64 {
                     break
                 }
-                let rem_free = main_avail - used_frozen - sum_unfrozen_base
+                let rem_free = line_avail - used_frozen - sum_unfrozen_base
                 let total_violation = 0.0
                 let violations: Vec<f64> = Vec.filled<f64>(count, 0.0)
 
@@ -15561,7 +15575,7 @@ priv fn layout_flex_box_impl(
 
         // FLX-10: preserve signed raw_leftover for unsafe justify-content overflow (center, flex-end, etc.)
         let raw_leftover = if is_row || definite_ch.is_some() {
-            main_avail - sum_final_main
+            line_avails[line_i] - sum_final_main
         } else {
             0.0
         }
