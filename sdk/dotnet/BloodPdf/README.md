@@ -77,6 +77,7 @@ See the full **[ISO PDF Standards & ARIA Guide](https://github.com/ilyasakin/blo
 - `engine.Render(html, options?)` — returns deterministic PDF 1.7 `byte[]`.
 - `engine.RenderDetailed(html, options?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
 - `RenderOptions.Scale` — print scale factor between `0.1` and `2.0` (matching Chrome `printToPDF`).
+- `RenderOptions.MeasureAttr` — name of an attribute, for example `"data-measure"`. `RenderResult.Measurements` then has an `ElementMeasurement` for each element with it, in document order: `Value`, `Page` (from 1), `X`, `Y`, `Width`, `Height`, `ClientWidth`, `ClientHeight`, `ScrollWidth` and `ScrollHeight`, in CSS px. Content is too tall for its box when `ScrollHeight` exceeds `ClientHeight`.
 - `RenderOptions.PdfStandard` / `Attachments` / `CreationDate` / `Lang` — ISO compliance (`PdfStandard.PdfA2b`..`PdfA3a`, `PdfStandard.PdfUa1`), associated files (`PdfAttachment` + `AfRelationship`), deterministic ISO-8601 timestamps, and BCP-47 language overrides.
 - `RenderOptions.Tagged` includes PDF structure tags for assistive technology. Tagging is off by default for plain PDF 1.7 and automatically enabled for `PdfA2a`, `PdfA3a`, and `PdfUa1`.
 
