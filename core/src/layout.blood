@@ -17138,7 +17138,7 @@ priv fn layout_with_limit(
     let s = state.styled.pool.styles[sid.to_u64()]
     let is_plain = (s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
         || s.display == Display.Inline || s.display == Display.InlineBlock)
-        && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
+        && (s.column_count <= 1u32 && s.column_width.is_auto() || children_read_height(state, node_id, s)) && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
     let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
     let is_grid = s.display == Display.Grid || s.display == Display.InlineGrid
     let is_column = is_container && !is_grid && (s.flex_direction == FlexDirection.Column || s.flex_direction == FlexDirection.ColumnReverse)
@@ -17191,17 +17191,18 @@ priv fn has_percentage_rows(s: ComputedStyle) -> bool {
 // is a percentage of its row.
 priv fn grid_reads_rows(state: LayoutState, node_id: u32, display: Display) -> bool {
     if display != Display.Grid && display != Display.InlineGrid { return false }
-    if has_percentage_rows(state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]) { return true }
-    children_read_height(state, node_id)
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    has_percentage_rows(s) || children_read_height(state, node_id, s)
 }
 
 // Whether an element has a child with a height, a limit or an offset that is a percentage of the height around it.
-priv fn children_read_height(state: LayoutState, node_id: u32) -> bool {
+priv fn children_read_height(state: LayoutState, node_id: u32, parent: ComputedStyle) -> bool {
+    let is_column = parent.display == Display.Flex && (parent.flex_direction == FlexDirection.Column || parent.flex_direction == FlexDirection.ColumnReverse)
     for cid in collect_flattened_children(state, node_id) {
         if state.dom.nodes[cid.to_u64()].kind != NodeKind.Element { continue }
         let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
         if s.position == Position.Absolute || s.position == Position.Fixed || s.display == Display.None { continue }
-        if length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height) || s.calc_height.is_some() { return true }
+        if length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height) || s.calc_height.is_some() || is_column && length_has_pct(s.flex_basis) { return true }
         if s.position == Position.Relative && (length_has_pct(s.top) || length_has_pct(s.bottom)) { return true }
     }
     false
@@ -18080,7 +18081,6 @@ priv fn layout_flex_box_impl(
             // In print, Chrome keeps the place of an item that is cut off but gives it the height of its content, unless
             // the column is inline or a child counts from that height. Do so before the item aligns its content.
             let is_cut = false
-            let flexed_main = items[i].target_main
             if can_fit && !is_reverse && state.styled.pool.styles[sid.to_u64()].display == Display.Flex {
                 let its = state.styled.pool.styles[items[i].style_id.to_u64()]
                 let is_grid = its.display == Display.Grid || its.display == Display.InlineGrid
@@ -18089,13 +18089,9 @@ priv fn layout_flex_box_impl(
                 } else if has_fitted && its.overflow != Overflow.Visible && its.height.is_auto() && its.flex_basis.is_auto() && its.aspect_ratio <= 0.001 {
                     items[i].base_main
                 } else { 0.0 }
-                if full > items[i].target_main + 0.001 && !is_replaced_elem(state.dom.node_tag(items[i].node_id), state.dom.nodes[items[i].node_id.to_u64()].is_svg)
-                    && (is_grid || !children_read_height(state, items[i].node_id))
-                {
-                    items[i].margin_main_end -= full - items[i].target_main
-                    items[i].target_main = full
-                    is_cut = true
-                }
+                is_cut = full > items[i].target_main + 0.001 && its.display != Display.Table
+                    && !is_replaced_elem(state.dom.node_tag(items[i].node_id), state.dom.nodes[items[i].node_id.to_u64()].is_svg)
+                    && (is_grid || !children_read_height(state, items[i].node_id, its))
             }
             let it = items[i]
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
@@ -18189,9 +18185,9 @@ priv fn layout_flex_box_impl(
                         .None
                     } else if its.aspect_ratio > 0.001 {
                         let raw_h = if its.box_sizing == BoxSizing.BorderBox {
-                            flexed_main
+                            it.target_main
                         } else {
-                            std.f64.max(0.0, flexed_main - ipad.top - ipad.bottom - ibdr.top - ibdr.bottom)
+                            std.f64.max(0.0, it.target_main - ipad.top - ipad.bottom - ibdr.top - ibdr.bottom)
                         }
                         let ar_cw = aspect_ratio_content_w(its, raw_h, ipad, ibdr)
                         .Some(clamp_content_width_node(state, fonts, it.node_id, its, ar_cw, cw, ipad, ibdr, cm) + ihc)
@@ -18231,7 +18227,7 @@ priv fn layout_flex_box_impl(
                     let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
-                    if has_limit_height {
+                    if has_limit_height && its.aspect_ratio <= 0.001 {
                         layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < content - 0.001)
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
@@ -18261,7 +18257,9 @@ priv fn layout_flex_box_impl(
                 }
             }
             let item_main_sz = if is_row { b.rect.w } else { b.rect.h }
-            sum_final_main = sum_final_main + item_main_sz + it.margin_main_start + it.margin_main_end
+            let beyond = if is_cut { item_main_sz - it.target_main } else { 0.0 }
+            sum_final_main = sum_final_main + item_main_sz + it.margin_main_start + it.margin_main_end - beyond
+            items[i].margin_main_end -= beyond
             line_boxes.push(.Some(move b))
         }
 
@@ -21232,6 +21230,14 @@ priv fn layout_grid_box_impl(
         }
     } else {
         // CSS Grid §11.7.1: Indefinite free space `fr` row expansion:
+        if state.in_fitted_item {
+            for i in 0..placed.len() {
+                if placed[i].row_span == 1u64 && row_is_fr[placed[i].row] && item_boxes[i] is .Some(ib) {
+                    let im = box_margin(ib, state.edges)
+                    row_h[placed[i].row] = std.f64.max(row_h[placed[i].row], ib.rect.h + im.top + im.bottom)
+                }
+            }
+        }
         grid_expand_indefinite_fr(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of())
     }
 
@@ -21375,7 +21381,7 @@ priv fn layout_grid_box_impl(
                 }
             } else if target_h > b.rect.h + 0.01 {
                 stretch_box_height(mut state, mut fonts, mut b, target_h)
-            } else if target_h < b.rect.h - 0.01 {
+            } else if target_h < b.rect.h - 0.01 && !(has_known_rows && ps.overflow != Overflow.Visible && state.cut_off_item != node_id && grid_breadth_is_intrinsic(row_min_kinds[p.row], true)) {
                 let cur_cr = box_content_rect(b, state.edges, state.extras.view_of())
                 let dh = target_h - b.rect.h
                 b.rect.h = target_h
