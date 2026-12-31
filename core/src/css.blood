@@ -12,6 +12,7 @@ pub struct ActiveContainer {
     pub width_pt: f64
     pub height_pt: f64
     pub is_size: bool
+    pub font_size_pt: f64 = 12.0
 }
 
 pub struct StyledTree {
@@ -25,6 +26,7 @@ pub struct StyledTree {
     pub footnote_call_styles: Map<u32, u32> = Map.new()
     pub footnote_marker_styles: Map<u32, u32> = Map.new()
     pub container_sheet: Option<Stylesheet> = .None
+    pub counter_styles: Vec<CssCounterStyle> = []
     // The fonts' "0" advances the styles were computed with (for container query restyles)
     pub ch_faces: FontChFaces = FontChFaces {}
 }
@@ -825,9 +827,21 @@ priv fn css_hue_to_rgb(p: f64, q: f64, t_in: f64) -> f64 {
     }
 }
 
+priv fn css_has_top_level_comma(s: str) -> bool {
+    let depth: i32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        else if b == ')' && depth > 0 { depth -= 1 }
+        else if b == ',' && depth == 0 { return true }
+    }
+    false
+}
+
 priv fn css_parse_func_color_args(inner: str) -> Vec<str> {
     // Handles both comma syntax `255, 0, 0, 0.5` and CSS Color 4 space/slash syntax `255 0 0 / 0.5`
-    if inner.contains(",") {
+    // while keeping commas inside nested math functions (`clamp(0, 128, 255)`) intact.
+    if css_has_top_level_comma(inner) {
         return css_split_top_level(inner, ',')
     }
     let parts: Vec<str> = []
@@ -888,7 +902,10 @@ priv fn css_parse_color_mix(inner: str, current: Option<Color>, depth: u32) -> O
     let alpha_mult = if total < 1.0 { total } else { 1.0 }
     let w1 = wa / total
     let w2 = wb / total
+    css_mix_two_colors_space(ca, cb, w1, w2, alpha_mult, cs_id, hue_mode)
+}
 
+priv fn css_mix_two_colors_space(ca: Color, cb: Color, w1: f64, w2: f64, alpha_mult: f64, cs_id: i32, hue_mode: u8) -> Option<Color> {
     let a1 = ca.a.to_f64() / 255.0
     let a2 = cb.a.to_f64() / 255.0
     let a_mix = a1 * w1 + a2 * w2
@@ -1167,6 +1184,20 @@ priv fn css_eval_rel_alpha(alpha_expr: Option<str>, origin_a: f64, names: [str],
     }
 }
 
+priv fn css_prophoto_from_lin(v: f64) -> f64 {
+    let s = if v < 0.0 { -1.0 } else { 1.0 }
+    let a = std.f64.abs(v)
+    if a < 1.0 / 512.0 { 16.0 * v } else { s * css_pow(a, 1.0 / 1.8) }
+}
+
+priv fn css_rec2020_from_lin(v: f64) -> f64 {
+    let alpha_r = 1.09929682680944
+    let beta_r = 0.018053968510807
+    let s = if v < 0.0 { -1.0 } else { 1.0 }
+    let a = std.f64.abs(v)
+    if a < beta_r { 4.5 * v } else { s * (alpha_r * css_pow(a, 0.45) - (alpha_r - 1.0)) }
+}
+
 priv fn css_parse_relative_color_fn(fn_kind: u8, inner: str, current: Option<Color>, depth: u32) -> Option<Color> {
     // fn_kind: 0=rgb/rgba, 1=hsl/hsla, 2=hwb, 3=oklab, 4=oklch, 5=lab, 6=lch, 7=color
     let .Some((origin, rest, alpha_expr)) = css_parse_relative_color_head(inner, current, depth) else { return .None }
@@ -1184,13 +1215,44 @@ priv fn css_parse_relative_color_fn(fn_kind: u8, inner: str, current: Option<Col
             (r0, g0, b0)
         } else if sp == 1 {
             (css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
+        } else if sp == 2 {
+            // sRGB -> linear sRGB -> XYZ-D65 -> linear Display-P3 -> gamma Display-P3
+            let (x65, y65, z65) = css_linear_srgb_to_xyz_d65(css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
+            let p0 = 2.493496911941425 * x65 - 0.9313836179191239 * y65 - 0.40271078445071684 * z65
+            let p1 = -0.8294889695615747 * x65 + 1.7626640603183463 * y65 + 0.023624685841943577 * z65
+            let p2 = 0.03584583024378447 * x65 - 0.07617238926804182 * y65 + 0.9568845240076872 * z65
+            (css_srgb_from_linear(p0), css_srgb_from_linear(p1), css_srgb_from_linear(p2))
+        } else if sp == 3 {
+            // sRGB -> XYZ-D65 -> linear a98-rgb -> gamma a98-rgb (256/563)
+            let (x65, y65, z65) = css_linear_srgb_to_xyz_d65(css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
+            let a0c = 2.0415879038107465 * x65 - 0.5650069742788596 * y65 - 0.34473135077832956 * z65
+            let a1c = -0.9692436362808798 * x65 + 1.8759675015077206 * y65 + 0.041555057407175613 * z65
+            let a2c = 0.013444280632031142 * x65 - 0.11836239223101838 * y65 + 1.0151749943912054 * z65
+            let e = 256.0 / 563.0
+            let g_a0 = if a0c < 0.0 { -css_pow(-a0c, e) } else { css_pow(a0c, e) }
+            let g_a1 = if a1c < 0.0 { -css_pow(-a1c, e) } else { css_pow(a1c, e) }
+            let g_a2 = if a2c < 0.0 { -css_pow(-a2c, e) } else { css_pow(a2c, e) }
+            (g_a0, g_a1, g_a2)
+        } else if sp == 4 {
+            // sRGB -> XYZ-D65 -> XYZ-D50 -> linear ProPhoto -> gamma ProPhoto
+            let (x65, y65, z65) = css_linear_srgb_to_xyz_d65(css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
+            let (x50, y50, z50) = css_xyz_d65_to_d50(x65, y65, z65)
+            let p0 = 1.3457989731028281 * x50 - 0.25558010007997534 * y50 - 0.05110628506753401 * z50
+            let p1 = -0.5446224939028347 * x50 + 1.5082327413132781 * y50 + 0.02053603239147973 * z50
+            let p2 = 0.0 * x50 + 0.0 * y50 + 1.2119675456389454 * z50
+            (css_prophoto_from_lin(p0), css_prophoto_from_lin(p1), css_prophoto_from_lin(p2))
+        } else if sp == 5 {
+            // sRGB -> XYZ-D65 -> linear Rec2020 -> gamma Rec2020
+            let (x65, y65, z65) = css_linear_srgb_to_xyz_d65(css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
+            let p0 = 1.7166511879712674 * x65 - 0.35567078377639233 * y65 - 0.25336628137365974 * z65
+            let p1 = -0.6666843518324892 * x65 + 1.6164812366349395 * y65 + 0.01576854581391113 * z65
+            let p2 = 0.017639857445310783 * x65 - 0.042770613257808524 * y65 + 0.9421031212354738 * z65
+            (css_rec2020_from_lin(p0), css_rec2020_from_lin(p1), css_rec2020_from_lin(p2))
         } else if sp == 6 || sp == 7 {
             css_linear_srgb_to_xyz_d65(css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
-        } else if sp == 8 {
+        } else {
             let (x65, y65, z65) = css_linear_srgb_to_xyz_d65(css_linear_from_srgb(r0), css_linear_from_srgb(g0), css_linear_from_srgb(b0))
             css_xyz_d65_to_d50(x65, y65, z65)
-        } else {
-            (r0, g0, b0)
         }
         let names: Vec<str> = if is_xyz { ["x", "y", "z", "alpha"] } else { ["r", "g", "b", "alpha"] }
         let vals: Vec<f64> = [c0, c1, c2, a0]
@@ -1307,10 +1369,14 @@ priv fn css_parse_relative_color_fn(fn_kind: u8, inner: str, current: Option<Col
 }
 
 pub fn parse_color(raw: str) -> Option<Color> {
-    css_parse_color_depth(raw, .None, 0u32)
+    css_parse_color_depth_scheme(raw, .None, false, 0u32)
 }
 
 priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> Option<Color> {
+    css_parse_color_depth_scheme(raw, current, false, depth)
+}
+
+priv fn css_parse_color_depth_scheme(raw: str, current: Option<Color>, is_dark: bool, depth: u32) -> Option<Color> {
     let t = std.text.ascii_lower_str(raw.trim())
     if t == "currentcolor" { return current }
     if t.starts_with("color-mix(") && t.ends_with(")") {
@@ -1321,10 +1387,9 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if depth >= 16u32 { return .None }
         let args = css_split_top_level(css_slice(t, 11, t.len() - 1), ',')
         if args.len() != 2 { return .None }
-        // Validate both arguments per CSS Color 5, return light branch in print light scheme
-        let .Some(light_c) = css_parse_color_depth(args[0], current, depth + 1u32) else { return .None }
-        let .Some(_) = css_parse_color_depth(args[1], current, depth + 1u32) else { return .None }
-        return .Some(light_c)
+        let .Some(light_c) = css_parse_color_depth_scheme(args[0], current, is_dark, depth + 1u32) else { return .None }
+        let .Some(dark_c) = css_parse_color_depth_scheme(args[1], current, is_dark, depth + 1u32) else { return .None }
+        return .Some(if is_dark { dark_c } else { light_c })
     }
     if t.is_empty() {
         return .None
@@ -1411,7 +1476,7 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
             return css_parse_relative_color_fn(2u8, inner, current, depth)
         }
-        if inner.contains(",") { return .None }
+        if css_has_top_level_comma(inner) { return .None }
         let args = css_parse_func_color_args(inner)
         if args.len() < 3 || args.len() > 4 { return .None }
         let .Some(h_deg) = css_parse_angle_deg(args[0]) else { return .None }
@@ -1432,7 +1497,7 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
             return css_parse_relative_color_fn(3u8, inner, current, depth)
         }
-        if inner.contains(",") { return .None }
+        if css_has_top_level_comma(inner) { return .None }
         let args = css_parse_func_color_args(inner)
         if args.len() < 3 || args.len() > 4 { return .None }
         let .Some((lv, lp)) = css_eval_color_calc(args[0]) else { return .None }
@@ -1454,7 +1519,7 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
             return css_parse_relative_color_fn(4u8, inner, current, depth)
         }
-        if inner.contains(",") { return .None }
+        if css_has_top_level_comma(inner) { return .None }
         let args = css_parse_func_color_args(inner)
         if args.len() < 3 || args.len() > 4 { return .None }
         let .Some((lv, lp)) = css_eval_color_calc(args[0]) else { return .None }
@@ -1476,7 +1541,7 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
             return css_parse_relative_color_fn(5u8, inner, current, depth)
         }
-        if inner.contains(",") { return .None }
+        if css_has_top_level_comma(inner) { return .None }
         let args = css_parse_func_color_args(inner)
         if args.len() < 3 || args.len() > 4 { return .None }
         let .Some((lv, _)) = css_eval_color_calc(args[0]) else { return .None }
@@ -1500,7 +1565,7 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
             return css_parse_relative_color_fn(6u8, inner, current, depth)
         }
-        if inner.contains(",") { return .None }
+        if css_has_top_level_comma(inner) { return .None }
         let args = css_parse_func_color_args(inner)
         if args.len() < 3 || args.len() > 4 { return .None }
         let .Some((lv, _)) = css_eval_color_calc(args[0]) else { return .None }
@@ -1524,7 +1589,7 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
         if inner.starts_with("from") && inner.len() > 4 && css_is_space(inner.byte(4)) {
             return css_parse_relative_color_fn(7u8, inner, current, depth)
         }
-        if inner.contains(",") { return .None }
+        if css_has_top_level_comma(inner) { return .None }
         return css_parse_color_function(inner)
     }
 
@@ -1532,7 +1597,11 @@ priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> O
 }
 
 priv fn css_parse_color_with_current(raw: str, current: Color) -> Option<Color> {
-    css_parse_color_depth(raw, .Some(current), 0u32)
+    css_parse_color_depth_scheme(raw, .Some(current), false, 0u32)
+}
+
+priv fn css_parse_color_with_scheme(raw: str, current: Color, is_dark: bool) -> Option<Color> {
+    css_parse_color_depth_scheme(raw, .Some(current), is_dark, 0u32)
 }
 
 priv fn css_extract_func_inner(raw: str, prefix: str) -> Option<str> {
@@ -1662,31 +1731,61 @@ priv fn css_default_gradient_context() -> CssEvalCtx {
     }
 }
 
-// The `in <color-space> [<hue-method> hue]` of a gradient (CSS Images 4) is dropped: Chrome's
-// printed gradients blend the stops in sRGB whatever the space. Returns the other tokens of the
-// gradient's first argument and whether it had one.
-priv fn css_gradient_drop_interpolation(first: str) -> (Vec<str>, bool) {
+// Parse `in <color-space> [<hue-method> hue]` (CSS Images 4) for non-sRGB gradient sampling.
+priv fn css_gradient_parse_interpolation(first: str) -> (Vec<str>, bool, i32, u8) {
     let toks = css_split_ws_tokens(first)
     let out: Vec<str> = []
     let found = false
+    let cs_id: i32 = -1
+    let hue_mode: u8 = 0u8
     let i: u64 = 0
     while i < toks.len() {
-        if std.text.ascii_lower_str(toks[i]) == "in" && i + 1 < toks.len()
-            && packed_str_has(";srgb;srgb-linear;display-p3;a98-rgb;prophoto-rgb;rec2020;lab;oklab;xyz;xyz-d50;xyz-d65;hsl;hwb;lch;oklch;", std.text.ascii_lower_str(toks[i + 1]))
-        {
-            found = true
-            i += 2
-            if i + 1 < toks.len() && packed_str_has(";shorter;longer;increasing;decreasing;", std.text.ascii_lower_str(toks[i]))
-                && std.text.ascii_lower_str(toks[i + 1]) == "hue"
-            {
+        if std.text.ascii_lower_str(toks[i]) == "in" && i + 1 < toks.len() {
+            let sp_l = std.text.ascii_lower_str(toks[i + 1])
+            if packed_str_has(";srgb;srgb-linear;display-p3;a98-rgb;prophoto-rgb;rec2020;lab;oklab;xyz;xyz-d50;xyz-d65;hsl;hwb;lch;oklch;", sp_l) {
+                found = true
+                cs_id = packed_str_idx(";srgb;srgb-linear;hsl;hwb;lab;lch;oklab;oklch;xyz;xyz-d65;xyz-d50;", sp_l)
                 i += 2
+                if i + 1 < toks.len() && std.text.ascii_lower_str(toks[i + 1]) == "hue" {
+                    let hm = packed_str_idx(";shorter;longer;increasing;decreasing;", std.text.ascii_lower_str(toks[i]))
+                    if hm >= 0 {
+                        hue_mode = hm.to_u8()
+                        i += 2
+                    }
+                }
+                continue
             }
-            continue
         }
         out.push(toks[i].clone())
         i += 1
     }
-    (out, found)
+    (out, found, cs_id, hue_mode)
+}
+
+priv fn css_gradient_drop_interpolation(first: str) -> (Vec<str>, bool) {
+    let (toks, found, _, _) = css_gradient_parse_interpolation(first)
+    (toks, found)
+}
+
+priv fn css_resample_gradient_stops_in_space(move stops: Vec<GradientStop>, cs_id: i32, hue_mode: u8) -> Vec<GradientStop> {
+    if cs_id <= 0 || stops.len() < 2 { return stops }
+    let out: Vec<GradientStop> = []
+    let steps: u64 = 16
+    for i in 0..(stops.len() - 1) {
+        let s0 = stops[i]
+        let s1 = stops[i + 1]
+        if i == 0 { out.push(s0) }
+        if s0.offset_pt == 0.0 && s1.offset_pt == 0.0 && !s0.auto_offset && !s1.auto_offset && s1.offset > s0.offset + 0.0001 {
+            for k in 1..steps {
+                let t = k.to_f64() / steps.to_f64()
+                let pos = s0.offset + (s1.offset - s0.offset) * t
+                let col = css_mix_two_colors_space(s0.color, s1.color, 1.0 - t, t, 1.0, cs_id, hue_mode) ?? s0.color
+                out.push(GradientStop { offset: pos, color: col })
+            }
+        }
+        out.push(s1)
+    }
+    out
 }
 
 priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<LinearGradient> {
@@ -1707,7 +1806,7 @@ priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: Cs
     let angle_deg: f64 = 180.0
     let corner_dir: u8 = 0u8
     let stop_start: u64 = 0
-    let (first_toks, has_interp) = css_gradient_drop_interpolation(args[0])
+    let (first_toks, has_interp, interp_cs, interp_hue) = css_gradient_parse_interpolation(args[0])
     if has_interp { stop_start = 1 }
     let first_joined = ""
     for ft in first_toks {
@@ -1739,6 +1838,9 @@ priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: Cs
     let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, ctx)
     if stops.len() < 2 {
         return .None
+    }
+    if has_interp && interp_cs > 0 {
+        stops = css_resample_gradient_stops_in_space(move stops, interp_cs, interp_hue)
     }
     .Some(LinearGradient { angle_deg, stops, repeating, corner_dir })
 }
@@ -2031,7 +2133,7 @@ priv fn css_unit_to_pt_cq(val: f64, unit_lower: str, em_pt: f64, rem_pt: f64, vw
     if unit_lower.is_empty() {
         return .Some(CssCalcVal { pt: val, pct: 0.0, is_number: true })
     }
-    let idx = packed_str_idx(";pt;px;in;cm;mm;pc;q;em;rem;ex;ch;lh;rlh;vw;vh;vmin;vmax;%;cqw;cqh;cqi;cqb;cqmin;cqmax;", unit_lower)
+    let idx = packed_str_idx(";pt;px;in;cm;mm;pc;q;em;rem;ex;ch;lh;rlh;vw;vh;vmin;vmax;%;cqw;cqh;cqi;cqb;cqmin;cqmax;svw;svh;svi;svb;svmin;svmax;lvw;lvh;lvi;lvb;lvmin;lvmax;dvw;dvh;dvi;dvb;dvmin;dvmax;vi;vb;cap;rcap;ic;ric;rex;rch;", unit_lower)
     if idx < 0 { return .None }
     if idx == 17 { return .Some(CssCalcVal { pt: 0.0, pct: val, is_number: false }) }
     let eff_cqw = if cqw_pt > 0.0 { cqw_pt } else { vw_pt }
@@ -2050,14 +2152,20 @@ priv fn css_unit_to_pt_cq(val: f64, unit_lower: str, em_pt: f64, rem_pt: f64, vw
         10 => ch_pt
         11 => lh_pt
         12 => rlh_pt
-        13 => vw_pt / 100.0
-        14 => vh_pt / 100.0
-        15 => std.f64.min(vw_pt, vh_pt) / 100.0
-        16 => std.f64.max(vw_pt, vh_pt) / 100.0
+        13 | 24 | 26 | 30 | 32 | 36 | 38 | 42 => vw_pt / 100.0
+        14 | 25 | 27 | 31 | 33 | 37 | 39 | 43 => vh_pt / 100.0
+        15 | 28 | 34 | 40 => std.f64.min(vw_pt, vh_pt) / 100.0
+        16 | 29 | 35 | 41 => std.f64.max(vw_pt, vh_pt) / 100.0
         18 | 20 => eff_cqw / 100.0
         19 | 21 => eff_cqh / 100.0
         22 => std.f64.min(eff_cqw, eff_cqh) / 100.0
-        _ => std.f64.max(eff_cqw, eff_cqh) / 100.0
+        23 => std.f64.max(eff_cqw, eff_cqh) / 100.0
+        44 => em_pt * 0.7
+        45 => rem_pt * 0.7
+        46 => em_pt
+        47 => rem_pt
+        48 => rem_pt * 0.5
+        _ => rem_pt * 0.5
     }
     .Some(CssCalcVal { pt: val * mult, pct: 0.0, is_number: false })
 }
@@ -2220,6 +2328,59 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     let rest_lower = std.text.ascii_lower_str(css_slice(p.src, p.pos, p.pos + 7))
     if rest_lower.starts_with("anchor(") {
         return css_calc_parse_anchor(mut p)
+    }
+    if rest_lower.starts_with("sin(") || rest_lower.starts_with("cos(") || rest_lower.starts_with("tan(") {
+        let kind: u8 = if rest_lower.starts_with("sin(") { 0u8 } else if rest_lower.starts_with("cos(") { 1u8 } else { 2u8 }
+        p.pos += 4
+        let start_a = p.pos
+        let pd: i32 = 1
+        while p.pos < p.src.len() && pd > 0 {
+            let c = p.src.byte(p.pos)
+            if c == '(' { pd += 1 }
+            else if c == ')' { pd -= 1; if pd == 0 { break } }
+            p.pos += 1
+        }
+        if pd != 0 { return .None }
+        let inner = css_slice(p.src, start_a, p.pos).trim()
+        p.pos += 1
+        let rad = if css_parse_angle_deg(inner) is .Some(deg) {
+            deg * std.f64.PI / 180.0
+        } else {
+            let sub_p = CssCalcParser { src: inner, pos: 0, em_pt: p.em_pt, rem_pt: p.rem_pt, vw_pt: p.vw_pt, vh_pt: p.vh_pt, ch_pt: p.ch_pt, lh_pt: p.lh_pt, rlh_pt: p.rlh_pt, cqw_pt: p.cqw_pt, cqh_pt: p.cqh_pt, percent_base: p.percent_base, size: p.size, checking_size: p.checking_size, depth: p.depth + 1 }
+            let .Some(sv) = css_calc_parse_expr(mut sub_p) else { return .None }
+            if !sv.is_number { return .None }
+            sv.pt
+        }
+        let out_v = if kind == 0u8 { std.f64.sin(rad) } else if kind == 1u8 { std.f64.cos(rad) } else { std.f64.tan(rad) }
+        return .Some(CssCalcVal { pt: out_v, pct: 0.0, is_number: true })
+    }
+    if rest_lower.starts_with("exp(") || rest_lower.starts_with("log(") {
+        let is_exp = rest_lower.starts_with("exp(")
+        p.pos += 4
+        p.depth += 1
+        let .Some(v) = css_calc_parse_expr(mut p) else { p.depth -= 1; return .None }
+        let base_opt: Option<CssCalcVal> = .None
+        p.skip_ws()
+        if !is_exp && p.pos < p.src.len() && p.src.byte(p.pos) == ',' {
+            p.pos += 1
+            base_opt = css_calc_parse_expr(mut p)
+            if base_opt.is_none() { p.depth -= 1; return .None }
+        }
+        p.depth -= 1
+        p.skip_ws()
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
+        p.pos += 1
+        if !v.is_number { return .None }
+        let res = if is_exp {
+            std.f64.exp(v.pt)
+        } else if base_opt is .Some(bv) {
+            if !bv.is_number || v.pt <= 0.0 || bv.pt <= 0.0 { return .None }
+            std.f64.ln(v.pt) / std.f64.ln(bv.pt)
+        } else {
+            if v.pt <= 0.0 { return .None }
+            std.f64.ln(v.pt)
+        }
+        return .Some(CssCalcVal { pt: res, pct: 0.0, is_number: true })
     }
     if rest_lower.starts_with("abs(") {
         p.pos += 4
@@ -2926,8 +3087,29 @@ priv fn css_resolve_var_core(
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
+    let outer_q: u8 = 0
     while i < n {
-        if i + 4 <= n && std.text.eq_ignore_ascii_case(css_slice(raw, i, i + 4), "var(") {
+        let cb = raw.byte(i)
+        if outer_q != 0 {
+            if cb == '\\' && i + 1 < n {
+                out.push_byte(cb)
+                out.push_byte(raw.byte(i + 1))
+                i += 2
+                continue
+            }
+            if cb == outer_q { outer_q = 0 }
+            out.push_byte(cb)
+            i += 1
+            continue
+        }
+        if cb == '"' || cb == '\'' {
+            outer_q = cb
+            out.push_byte(cb)
+            i += 1
+            continue
+        }
+        let prev_is_ident = i > 0 && (std.text.is_ascii_alnum(raw.byte(i - 1)) || raw.byte(i - 1) == '-' || raw.byte(i - 1) == '_')
+        if !prev_is_ident && i + 4 <= n && std.text.eq_ignore_ascii_case(css_slice(raw, i, i + 4), "var(") {
             let start = i + 4
             let j = start
             let paren: i32 = 1
@@ -3474,7 +3656,7 @@ priv fn css_eval_range_cmp(lhs: f64, op: u8, rhs: f64) -> bool {
     false
 }
 
-priv fn css_eval_range_operand(tok: str, vw_pt: f64, vh_pt: f64, has_block: bool) -> Option<(f64, bool)> {
+priv fn css_eval_range_operand(tok: str, vw_pt: f64, vh_pt: f64, em_pt: f64, rem_pt: f64, has_block: bool) -> Option<(f64, bool)> {
     let t = tok.trim()
     if t == "width" || t == "inline-size" {
         return .Some((vw_pt, true))
@@ -3483,7 +3665,7 @@ priv fn css_eval_range_operand(tok: str, vw_pt: f64, vh_pt: f64, has_block: bool
         if !has_block { return .None }
         return .Some((vh_pt, true))
     }
-    if parse_length_value(t, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
+    if parse_length_value(t, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) {
         if l.kind == LengthKind.Pt {
             return .Some((l.value, false))
         }
@@ -3491,13 +3673,13 @@ priv fn css_eval_range_operand(tok: str, vw_pt: f64, vh_pt: f64, has_block: bool
     .None
 }
 
-priv fn css_eval_media_feature_ex(feat_raw: str, vw_pt: f64, vh_pt: f64, is_container: bool, has_block: bool) -> bool {
+priv fn css_eval_media_feature_ex(feat_raw: str, vw_pt: f64, vh_pt: f64, em_pt: f64, rem_pt: f64, is_container: bool, has_block: bool) -> bool {
     let t = std.text.ascii_lower_str(feat_raw.trim())
     if t.starts_with("(") && t.ends_with(")") {
         t = css_slice(t, 1, t.len() - 1).trim()
     }
     if t.is_empty() {
-        return !is_container
+        return false
     }
     if !is_container && packed_str_has(";color;print;all;", t) {
         return true
@@ -3549,8 +3731,8 @@ priv fn css_eval_media_feature_ex(feat_raw: str, vw_pt: f64, vh_pt: f64, is_cont
     if !ops.is_empty() {
         parts.push(css_slice(t, seg_start, n).trim())
         if ops.len() == 1 && parts.len() == 2 {
-            let .Some((v0, f0)) = css_eval_range_operand(parts[0], vw_pt, vh_pt, has_block) else { return false }
-            let .Some((v1, f1)) = css_eval_range_operand(parts[1], vw_pt, vh_pt, has_block) else { return false }
+            let .Some((v0, f0)) = css_eval_range_operand(parts[0], vw_pt, vh_pt, em_pt, rem_pt, has_block) else { return false }
+            let .Some((v1, f1)) = css_eval_range_operand(parts[1], vw_pt, vh_pt, em_pt, rem_pt, has_block) else { return false }
             if f0 == f1 { return false }
             return css_eval_range_cmp(v0, ops[0], v1)
         }
@@ -3559,9 +3741,9 @@ priv fn css_eval_media_feature_ex(feat_raw: str, vw_pt: f64, vh_pt: f64, is_cont
             let both_lt = (o0 == 2u8 || o0 == 4u8) && (o1 == 2u8 || o1 == 4u8)
             let both_gt = (o0 == 1u8 || o0 == 3u8) && (o1 == 1u8 || o1 == 3u8)
             if !both_lt && !both_gt { return false }
-            let .Some((v0, f0)) = css_eval_range_operand(parts[0], vw_pt, vh_pt, has_block) else { return false }
-            let .Some((v1, f1)) = css_eval_range_operand(parts[1], vw_pt, vh_pt, has_block) else { return false }
-            let .Some((v2, f2)) = css_eval_range_operand(parts[2], vw_pt, vh_pt, has_block) else { return false }
+            let .Some((v0, f0)) = css_eval_range_operand(parts[0], vw_pt, vh_pt, em_pt, rem_pt, has_block) else { return false }
+            let .Some((v1, f1)) = css_eval_range_operand(parts[1], vw_pt, vh_pt, em_pt, rem_pt, has_block) else { return false }
+            let .Some((v2, f2)) = css_eval_range_operand(parts[2], vw_pt, vh_pt, em_pt, rem_pt, has_block) else { return false }
             if f0 || !f1 || f2 { return false }
             return css_eval_range_cmp(v0, o0, v1) && css_eval_range_cmp(v1, o1, v2)
         }
@@ -3574,26 +3756,26 @@ priv fn css_eval_media_feature_ex(feat_raw: str, vw_pt: f64, vh_pt: f64, is_cont
                 if t == "height" || t == "block-size" { return has_block && vh_pt > 0.0 }
                 return false
             }
-            return true
+            return false
         }
     }
     let prop = css_slice(t, 0, colon).trim()
     let val = css_slice(t, colon + 1, t.len()).trim()
     match packed_str_idx(";min-width;max-width;width;min-height;max-height;height;orientation;prefers-color-scheme;min-inline-size;max-inline-size;inline-size;min-block-size;max-block-size;block-size;", prop) {
-        0 | 8 => if parse_length_value(val, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vw_pt >= l.value - 0.01 } }
-        1 | 9 => if parse_length_value(val, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vw_pt <= l.value + 0.01 } }
-        2 | 10 => if parse_length_value(val, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return std.f64.abs(vw_pt - l.value) < 0.5 } }
+        0 | 8 => if parse_length_value(val, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vw_pt >= l.value - 0.01 } }
+        1 | 9 => if parse_length_value(val, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vw_pt <= l.value + 0.01 } }
+        2 | 10 => if parse_length_value(val, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return std.f64.abs(vw_pt - l.value) < 0.5 } }
         3 | 11 => {
             if !has_block { return false }
-            if parse_length_value(val, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vh_pt >= l.value - 0.01 } }
+            if parse_length_value(val, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vh_pt >= l.value - 0.01 } }
         }
         4 | 12 => {
             if !has_block { return false }
-            if parse_length_value(val, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vh_pt <= l.value + 0.01 } }
+            if parse_length_value(val, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return vh_pt <= l.value + 0.01 } }
         }
         5 | 13 => {
             if !has_block { return false }
-            if parse_length_value(val, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return std.f64.abs(vh_pt - l.value) < 0.5 } }
+            if parse_length_value(val, em_pt, rem_pt, vw_pt, vh_pt) is .Some(l) { if l.kind == LengthKind.Pt { return std.f64.abs(vh_pt - l.value) < 0.5 } }
         }
         6 => {
             if is_container && !has_block { return false }
@@ -3601,22 +3783,22 @@ priv fn css_eval_media_feature_ex(feat_raw: str, vw_pt: f64, vh_pt: f64, is_cont
             if val == "portrait" { return vh_pt >= vw_pt }
         }
         7 => return val == "light"
-        _ => return !is_container
+        _ => return false
     }
-    !is_container
+    false
 }
 
 priv fn css_eval_media_feature(feat_raw: str, vw_pt: f64, vh_pt: f64) -> bool {
-    css_eval_media_feature_ex(feat_raw, vw_pt, vh_pt, false, true)
+    css_eval_media_feature_ex(feat_raw, vw_pt, vh_pt, 12.0, 12.0, false, true)
 }
 
-priv fn css_eval_media_cond_op(toks: [str], op: str, short_val: bool, vw_pt: f64, vh_pt: f64, is_container: bool, has_block: bool, depth: u32) -> Option<bool> {
+priv fn css_eval_media_cond_op(toks: [str], op: str, short_val: bool, vw_pt: f64, vh_pt: f64, em_pt: f64, rem_pt: f64, is_container: bool, has_block: bool, depth: u32) -> Option<bool> {
     let found = for tk in toks { if std.text.eq_ignore_ascii_case(tk, op) { break true } } else { false }
     if !found { return .None }
     let cur = std.bytes.Bytes.new()
     for tk in toks {
         if std.text.eq_ignore_ascii_case(tk, op) {
-            if css_eval_media_cond_depth(std.text.from_utf8_lossy(cur.view_of()), vw_pt, vh_pt, is_container, has_block, depth + 1) == short_val {
+            if css_eval_media_cond_depth(std.text.from_utf8_lossy(cur.view_of()), vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1) == short_val {
                 return .Some(short_val)
             }
             cur = std.bytes.Bytes.new()
@@ -3625,40 +3807,40 @@ priv fn css_eval_media_cond_op(toks: [str], op: str, short_val: bool, vw_pt: f64
             cur.push_str(tk)
         }
     }
-    .Some(css_eval_media_cond_depth(std.text.from_utf8_lossy(cur.view_of()), vw_pt, vh_pt, is_container, has_block, depth + 1))
+    .Some(css_eval_media_cond_depth(std.text.from_utf8_lossy(cur.view_of()), vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1))
 }
 
-priv fn css_eval_media_cond_depth(cond: str, vw_pt: f64, vh_pt: f64, is_container: bool, has_block: bool, depth: u32) -> bool {
+priv fn css_eval_media_cond_depth(cond: str, vw_pt: f64, vh_pt: f64, em_pt: f64, rem_pt: f64, is_container: bool, has_block: bool, depth: u32) -> bool {
     if depth > 64 { return false }
     let t = cond.trim()
     if t.is_empty() { return !is_container }
     let toks = css_split_ws_tokens(t)
     if toks.is_empty() { return !is_container }
-    if css_eval_media_cond_op(toks.view_of(), "or", true, vw_pt, vh_pt, is_container, has_block, depth) is .Some(v) { return v }
-    if css_eval_media_cond_op(toks.view_of(), "and", false, vw_pt, vh_pt, is_container, has_block, depth) is .Some(v) { return v }
+    if css_eval_media_cond_op(toks.view_of(), "or", true, vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth) is .Some(v) { return v }
+    if css_eval_media_cond_op(toks.view_of(), "and", false, vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth) is .Some(v) { return v }
     if std.text.eq_ignore_ascii_case(toks[0], "not") && toks.len() >= 2 {
         let rest = std.bytes.Bytes.new()
         for i in 1..toks.len() {
             if i > 1 { rest.push_byte(' ') }
             rest.push_str(toks[i])
         }
-        return !css_eval_media_cond_depth(std.text.from_utf8_lossy(rest.view_of()), vw_pt, vh_pt, is_container, has_block, depth + 1)
+        return !css_eval_media_cond_depth(std.text.from_utf8_lossy(rest.view_of()), vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1)
     }
     if t.starts_with("(") && t.ends_with(")") {
         let inner = css_slice(t, 1, t.len() - 1).trim()
         let inner_toks = css_split_ws_tokens(inner)
         if inner.starts_with("(") || (!inner_toks.is_empty() && std.text.eq_ignore_ascii_case(inner_toks[0], "not")) {
-            return css_eval_media_cond_depth(inner, vw_pt, vh_pt, is_container, has_block, depth + 1)
+            return css_eval_media_cond_depth(inner, vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1)
         }
         let has_bool = for tk in inner_toks {
             if std.text.eq_ignore_ascii_case(tk, "and") || std.text.eq_ignore_ascii_case(tk, "or") { break true }
         } else { false }
         if has_bool {
-            return css_eval_media_cond_depth(inner, vw_pt, vh_pt, is_container, has_block, depth + 1)
+            return css_eval_media_cond_depth(inner, vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1)
         }
-        return css_eval_media_feature_ex(t, vw_pt, vh_pt, is_container, has_block)
+        return css_eval_media_feature_ex(t, vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block)
     }
-    css_eval_media_feature_ex(t, vw_pt, vh_pt, is_container, has_block)
+    css_eval_media_feature_ex(t, vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block)
 }
 
 priv fn css_eval_media_branch(branch: str, vw_pt: f64, vh_pt: f64) -> bool {
@@ -3692,7 +3874,7 @@ priv fn css_eval_media_branch(branch: str, vw_pt: f64, vh_pt: f64) -> bool {
                     if ri > start_r { rest.push_byte(' ') }
                     rest.push_str(toks[ri])
                 }
-                css_eval_media_cond_depth(std.text.from_utf8_lossy(rest.view_of()), vw_pt, vh_pt, false, true, 0)
+                css_eval_media_cond_depth(std.text.from_utf8_lossy(rest.view_of()), vw_pt, vh_pt, 12.0, 12.0, false, true, 0)
             } else {
                 true
             }
@@ -3702,7 +3884,7 @@ priv fn css_eval_media_branch(branch: str, vw_pt: f64, vh_pt: f64) -> bool {
         let combined = type_ok && rest_ok
         return if negated { !combined } else { combined }
     }
-    css_eval_media_cond_depth(b, vw_pt, vh_pt, false, true, 0)
+    css_eval_media_cond_depth(b, vw_pt, vh_pt, 12.0, 12.0, false, true, 0)
 }
 
 priv fn css_media_matches_print_vp(query: str, vw_pt: f64, vh_pt: f64) -> bool {
@@ -3749,18 +3931,25 @@ priv fn css_container_name_matches(container_names: str, wanted: str) -> bool {
     false
 }
 
+priv fn css_cq_needs_block_size(cond: str) -> bool {
+    let l = std.text.ascii_lower_str(cond)
+    l.contains("height") || l.contains("block-size") || l.contains("orientation")
+}
+
 priv fn css_matches_container_queries(cqs: [(str, str)], containers: [ActiveContainer]) -> bool {
     if cqs.is_empty() { return true }
     if containers.is_empty() { return false }
     for qi in 0..cqs.len() {
         let (qname, qcond) = cqs[qi]
-        // Find nearest matching ancestor container
+        let needs_block = css_cq_needs_block_size(qcond)
+        // CSS Containment 3: walk up ancestor containers matching name AND capable of answering the queried axes!
         let idx: i64 = containers.len().to_i64() - 1
         let matched = false
         while idx >= 0 {
             let c = containers[idx.to_u64()]
-            if css_container_name_matches(c.name, qname) {
-                matched = css_eval_media_cond_depth(qcond, c.width_pt, c.height_pt, true, c.is_size, 0)
+            if css_container_name_matches(c.name, qname) && (!needs_block || c.is_size) {
+                let c_em = if c.font_size_pt > 0.0 { c.font_size_pt } else { 12.0 }
+                matched = css_eval_media_cond_depth(qcond, c.width_pt, c.height_pt, c_em, 12.0, true, c.is_size, 0)
                 break
             }
             idx -= 1
@@ -3770,9 +3959,20 @@ priv fn css_matches_container_queries(cqs: [(str, str)], containers: [ActiveCont
     true
 }
 
-priv fn css_supports_decl(prop: str, val: str) -> bool {
+priv fn css_supports_decl(prop: str, raw_val: str) -> bool {
     let p = css_webkit_alias(std.text.ascii_lower_str(prop.trim()))
-    let v = std.text.ascii_lower_str(val.trim())
+    // CSS Conditional 3 §6: strip optional trailing `!important` before syntax checking
+    let val_trim = raw_val.trim()
+    let val_low = std.text.ascii_lower_str(val_trim)
+    let val = if val_low.ends_with("!important") {
+        css_slice(val_trim, 0, val_trim.len() - 10).trim()
+    } else if val_low.ends_with("important") {
+        let before = css_slice(val_trim, 0, val_trim.len() - 9).trim()
+        if before.ends_with("!") { css_slice(before, 0, before.len() - 1).trim() } else { val_trim }
+    } else {
+        val_trim
+    }
+    let v = std.text.ascii_lower_str(val)
     if p.is_empty() || v.is_empty() { return false }
     if p.starts_with("--") { return true }
     if p == "font-variant-ligatures" {
@@ -3784,7 +3984,7 @@ priv fn css_supports_decl(prop: str, val: str) -> bool {
     let known = css_decl_prop_id(p) >= 0 || packed_str_has(CSS_BDR_PROPS, p)
         || packed_str_has(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;background-clip;-webkit-background-clip;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;anchor-name;all;", p)
     if !known { return false }
-    if css_has_var_call(val) || v == "inherit" || v == "initial" || v == "unset" || v == "revert" {
+    if css_has_var_call(val) || v == "inherit" || v == "initial" || v == "unset" || v == "revert" || v == "revert-layer" {
         return true
     }
     let scratch = ComputedStyle.default()
@@ -3999,6 +4199,7 @@ priv fn css_parse_border_shorthand(raw: str, current_color: Color, em_pt: f64, r
     let has_width = false
     let style = BorderStyle.None
     let color = current_color
+    let color_is_explicit = false
     for tok in toks {
         let tl = std.text.ascii_lower_str(tok)
         if css_parse_border_style_kw(tl) is .Some(st) {
@@ -4006,14 +4207,18 @@ priv fn css_parse_border_shorthand(raw: str, current_color: Color, em_pt: f64, r
         } else if css_parse_border_width_kw(tok, em_pt, rem_pt, vw_pt, vh_pt) is .Some(w) {
             width = w
             has_width = true
+        } else if tl == "currentcolor" {
+            color = current_color
+            color_is_explicit = false
         } else if css_parse_color_with_current(tok, current_color) is .Some(c) {
             color = c
+            color_is_explicit = true
         }
     }
     if !has_width {
         width = 2.25
     }
-    BorderSide { width, style, color, width_set: true, color_set: true }
+    BorderSide { width, style, color, width_set: true, color_set: color_is_explicit }
 }
 
 priv fn css_margin_position(raw: str, ctx: CssEvalCtx) -> BackgroundPosition {
@@ -4453,7 +4658,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
         let d_val = d_raw.value
         let prop = css_resolve_logical_prop(d_raw.property, false)
         if prop.starts_with("border")
-            && css_apply_border_prop(mut border_top, mut border_right, mut border_bottom, mut border_left, prop, d_val, page_color, pctx)
+            && css_apply_border_prop(mut border_top, mut border_right, mut border_bottom, mut border_left, prop, d_val, page_color, pctx, false)
         {
             has_border = true
             continue
@@ -4588,7 +4793,7 @@ priv fn css_apply_footnote_area_decls(
         let prop = css_resolve_logical_prop(d.property, false)
         let val = d.value
         if prop.starts_with("border")
-            && css_apply_border_prop(mut fa.border_top, mut fa.border_right, mut fa.border_bottom, mut fa.border_left, prop, val, cur_color, ctx)
+            && css_apply_border_prop(mut fa.border_top, mut fa.border_right, mut fa.border_bottom, mut fa.border_left, prop, val, cur_color, ctx, false)
         {
             continue
         }
@@ -4898,9 +5103,31 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
         }
         let out = std.bytes.Bytes.new()
         let had_unescaped_amp = false
+        let in_q: u8 = 0
         let i: u64 = 0
         while i < c.len() {
             let b = c.byte(i)
+            if in_q != 0 {
+                if b == '\\' && i + 1 < c.len() {
+                    if out.len() + 2 > CSS_MAX_NESTED_SEL_LEN { return "" }
+                    out.push_byte(b)
+                    out.push_byte(c.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if b == in_q { in_q = 0 }
+                if out.len() + 1 > CSS_MAX_NESTED_SEL_LEN { return "" }
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            if b == '"' || b == '\'' {
+                in_q = b
+                if out.len() + 1 > CSS_MAX_NESTED_SEL_LEN { return "" }
+                out.push_byte(b)
+                i += 1
+                continue
+            }
             if b == '\\' && i + 1 < c.len() {
                 if out.len() + 2 > CSS_MAX_NESTED_SEL_LEN {
                     return ""
@@ -4911,6 +5138,14 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
                 continue
             }
             if b == '&' {
+                // CSS Nesting 1: `&` is a compound selector (like `:is(...)`), never string concatenation;
+                // `&__foo` or `&span` is invalid in Blink!
+                if i + 1 < c.len() {
+                    let nb = c.byte(i + 1)
+                    if std.text.is_ascii_alnum(nb) || nb == '_' || nb == '-' || nb >= 128u8 {
+                        return ""
+                    }
+                }
                 had_unescaped_amp = true
                 if out.len() + amp_repl.len() > CSS_MAX_NESTED_SEL_LEN {
                     return ""
@@ -5247,6 +5482,39 @@ priv fn css_parse_rule_body_with_nesting(
     }
 }
 
+priv fn css_parse_counter_style_rule(prelude: str, body: str) -> Option<CssCounterStyle> {
+    let name = prelude.trim()
+    if name.is_empty() { return .None }
+    let system = "symbolic"
+    let symbols: Vec<str> = []
+    let prefix = ""
+    let suffix = ". "
+    let decls = parse_inline_declarations(body)
+    for d in decls {
+        let p = std.text.ascii_lower_str(d.property.trim())
+        let v = d.value.trim()
+        if p == "system" {
+            let toks = css_split_ws_tokens(std.text.ascii_lower_str(v))
+            if !toks.is_empty() { system = toks[0].clone() }
+        } else if p == "symbols" {
+            let toks = css_split_ws_tokens(v)
+            for tk in toks {
+                if css_parse_quoted_string_opt(tk) is .Some(qs) {
+                    symbols.push(qs)
+                } else {
+                    symbols.push(tk.clone())
+                }
+            }
+        } else if p == "prefix" {
+            prefix = css_parse_quoted_string_opt(v) ?? v.clone()
+        } else if p == "suffix" {
+            suffix = css_parse_quoted_string_opt(v) ?? v.clone()
+        }
+    }
+    if symbols.is_empty() { return .None }
+    .Some(CssCounterStyle { name: name.clone(), system, symbols, prefix, suffix })
+}
+
 priv fn css_parse_block_into(
     src: str,
     layer_id: u32,
@@ -5259,6 +5527,7 @@ priv fn css_parse_block_into(
     mut page_rules: Vec<PageRule>,
     mut font_faces: Vec<FontFaceRule>,
     mut property_defs: Vec<CssPropertyDef>,
+    mut counter_styles: Vec<CssCounterStyle>,
     mut next_order: u32,
     mut layer_map: Map<str, u32>,
     mut layer_order: Vec<str>,
@@ -5332,17 +5601,17 @@ priv fn css_parse_block_into(
             let body = css_slice(src, i + 1, close)
             i = if close < n { close + 1 } else { n }
 
-            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;", at_name) {
+            match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;@counter-style;", at_name) {
                 0 => if css_media_matches_print_vp(prelude, vw_pt, vh_pt) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 1 => if css_eval_supports(prelude) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 2 => {
                     let full_pre = if prelude.is_empty() { "" } else if layer_name.is_empty() { prelude } else { "${layer_name}.${prelude}" }
                     let (lid, lname) = css_get_or_register_layer(mut layer_map, mut layer_order, mut next_layer, full_pre, layer_name)
-                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 3 => {
                     let root_props = css_collect_root_custom_props(rules)
@@ -5355,10 +5624,11 @@ priv fn css_parse_block_into(
                     let (cname, ccond) = css_parse_container_prelude(prelude)
                     if !ccond.is_empty() {
                         active_cqs.push((cname, ccond))
-                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                         let _ = active_cqs.pop() ?? ("", "")
                     }
                 }
+                7 => if css_parse_counter_style_rule(prelude, body) is .Some(cs_r) { counter_styles.push(cs_r) }
                 _ => {}
             }
             continue
@@ -5466,15 +5736,16 @@ pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh
     let page_rules: Vec<PageRule> = []
     let font_faces: Vec<FontFaceRule> = []
     let property_defs: Vec<CssPropertyDef> = []
+    let counter_styles: Vec<CssCounterStyle> = []
     let order = start_order
     let layer_map: Map<str, u32> = Map.new()
     let layer_order: Vec<str> = []
     let next_layer: u32 = 1
     let empty_cqs: Vec<(str, str)> = []
-    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut rules, mut page_rules, mut font_faces, mut property_defs, mut order, mut layer_map, mut layer_order, mut next_layer)
+    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut order, mut layer_map, mut layer_order, mut next_layer)
     css_assign_layer_ranks(layer_order.view_of(), mut rules)
     css_reparse_page_rules(rules.view_of(), mut page_rules, vw_pt, vh_pt)
-    (Stylesheet { rules, page_rules, font_faces, layer_order, property_defs }, order)
+    (Stylesheet { rules, page_rules, font_faces, layer_order, property_defs, counter_styles }, order)
 }
 
 pub fn parse_stylesheet_for_viewport(css: str, vw_pt: f64, vh_pt: f64) -> Stylesheet {
@@ -5516,6 +5787,7 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
     let page_rules: Vec<PageRule> = []
     let font_faces: Vec<FontFaceRule> = []
     let property_defs: Vec<CssPropertyDef> = []
+    let counter_styles: Vec<CssCounterStyle> = []
     let global_layer_map: Map<str, u32> = Map.new()
     let global_layer_order: Vec<str> = []
     let next_layer: u32 = 1
@@ -5555,10 +5827,13 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
         for pd in s.property_defs {
             property_defs.push(pd.clone())
         }
+        for cs_r in s.counter_styles {
+            counter_styles.push(cs_r.clone())
+        }
     }
     css_assign_layer_ranks(global_layer_order.view_of(), mut rules)
     css_reparse_page_rules(rules.view_of(), mut page_rules, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    Stylesheet { rules, page_rules, font_faces, layer_order: global_layer_order, property_defs }
+    Stylesheet { rules, page_rules, font_faces, layer_order: global_layer_order, property_defs, counter_styles }
 }
 
 // ============================================================================
@@ -7191,7 +7466,7 @@ pub fn matches_selector(tree: DomTree, node_id: u32, selector: str) -> bool {
 // ============================================================================
 
 pub fn ua_stylesheet() -> Stylesheet {
-    let css = "head,title,style,script,meta,link,template,area,base,basefont,datalist,noembed,noframes,noscript,param,rp,[hidden],input[type=\"hidden\"],dialog:not([open]){display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup,dialog,search{display:block}center{display:block;text-align:-webkit-center}body{margin:8px}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0;break-after:avoid}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0;break-after:avoid}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0;break-after:avoid}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0;break-after:avoid}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0;break-after:avoid}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0;break-after:avoid}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}fieldset{display:block;margin:0 2px;padding:.35em .75em .625em;border:2px groove #efefef}legend{display:block;padding-inline:2px}summary{display:block}blockquote{display:block;margin:1em 40px}hr{display:block;border-top:1px solid #9a9a9a;border-right:1px solid #eee;border-bottom:1px solid #eee;border-left:1px solid #9a9a9a;margin:.5em auto;overflow:hidden}ul,ol,menu,dir{display:block;margin:1em 0;padding-inline-start:40px}ul,menu,dir{list-style-type:disc}dir dir,dir dl,dir menu,dir ol,dir ul,dl dir,dl dl,dl menu,dl ol,dl ul,menu dir,menu dl,menu menu,menu ol,menu ul,ol dir,ol dl,ol menu,ol ol,ol ul,ul dir,ul dl,ul menu,ul ol,ul ul{margin-top:0;margin-bottom:0}dir dir,dir menu,dir ul,menu dir,menu menu,menu ul,ol dir,ol menu,ol ul,ul dir,ul menu,ul ul{list-style-type:circle}dir dir dir,dir dir menu,dir dir ul,dir menu dir,dir menu menu,dir menu ul,dir ol dir,dir ol menu,dir ol ul,dir ul dir,dir ul menu,dir ul ul,menu dir dir,menu dir menu,menu dir ul,menu menu dir,menu menu menu,menu menu ul,menu ol dir,menu ol menu,menu ol ul,menu ul dir,menu ul menu,menu ul ul,ol dir dir,ol dir menu,ol dir ul,ol menu dir,ol menu menu,ol menu ul,ol ol dir,ol ol menu,ol ol ul,ol ul dir,ol ul menu,ol ul ul,ul dir dir,ul dir menu,ul dir ul,ul menu dir,ul menu menu,ul menu ul,ul ol dir,ul ol menu,ul ol ul,ul ul dir,ul ul menu,ul ul ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\" s]{list-style-type:lower-alpha}ol[type=\"A\" s]{list-style-type:upper-alpha}ol[type=\"i\" s]{list-style-type:lower-roman}ol[type=\"I\" s]{list-style-type:upper-roman}ol[type=\"1\" s]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-inline-start:40px}pre,xmp,listing,plaintext{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bolder}nobr{white-space:nowrap}big{font-size:larger}em,i,cite,var,dfn,address{font-style:italic}mark{background-color:#ffff00;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:open-quote}q::after{content:close-quote}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:.8333em}sub{font-size:.8333em;vertical-align:sub}sup{font-size:.8333em;vertical-align:super}a[href]{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none}button,input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{box-sizing:border-box;text-align:center;padding:3pt 8pt;border:1px solid #94a3b8;background-color:#f1f5f9;border-radius:3pt}input[type=\"text\"],input[type=\"password\"],input[type=\"email\"],input[type=\"number\"],input[type=\"search\"],input[type=\"url\"],input[type=\"date\"]{padding:3pt 6pt;border:1px solid #cbd5e1;background-color:#fff;border-radius:2pt}textarea{font-family:monospace;padding:2px;border:1px solid #767676;background-color:#fff;border-radius:2px}select{font-size:10pt;padding:0 2px;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}select[multiple],select[size]{height:auto}progress{display:inline-block;width:10em;height:1em}meter{display:inline-block;width:5em;height:1em}table{display:table;box-sizing:border-box;border-collapse:separate;border-spacing:2px;text-indent:initial}thead{display:table-header-group;vertical-align:middle;break-inside:avoid}tbody{display:table-row-group;vertical-align:middle}tfoot{display:table-footer-group;vertical-align:middle;break-inside:avoid}tr{display:table-row;vertical-align:inherit}th,td{display:table-cell;vertical-align:inherit;padding:1px}th{font-weight:bold;text-align:-internal-center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}"
+    let css = "head,title,style,script,meta,link,template,area,base,basefont,datalist,noembed,noframes,noscript,param,rp,[hidden],input[type=\"hidden\"],dialog:not([open]){display:none}details:not([open])>:not(summary){display:none}html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,fieldset,legend,address,details,summary,hgroup,dialog,search{display:block}center{display:block;text-align:-webkit-center}body{margin:8px}bdi{unicode-bidi:isolate}bdo{unicode-bidi:bidi-override}h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0;break-after:avoid}h2{display:block;font-size:1.5em;font-weight:bold;margin:.83em 0;break-after:avoid}h3{display:block;font-size:1.17em;font-weight:bold;margin:1em 0;break-after:avoid}h4{display:block;font-size:1em;font-weight:bold;margin:1.33em 0;break-after:avoid}h5{display:block;font-size:.83em;font-weight:bold;margin:1.67em 0;break-after:avoid}h6{display:block;font-size:.67em;font-weight:bold;margin:2.33em 0;break-after:avoid}p{display:block;margin:1em 0}figure{display:block;margin:1em 40px}fieldset{display:block;margin:0 2px;padding:.35em .75em .625em;border:2px groove #efefef}legend{display:block;padding-inline:2px}summary{display:block}blockquote{display:block;margin:1em 40px}hr{display:block;color:#808080;border-style:inset;border-width:1px;margin:.5em auto;overflow:hidden}ul,ol,menu,dir{display:block;margin:1em 0;padding-inline-start:40px}ul,menu,dir{list-style-type:disc}dir dir,dir dl,dir menu,dir ol,dir ul,dl dir,dl dl,dl menu,dl ol,dl ul,menu dir,menu dl,menu menu,menu ol,menu ul,ol dir,ol dl,ol menu,ol ol,ol ul,ul dir,ul dl,ul menu,ul ol,ul ul{margin-top:0;margin-bottom:0}dir dir,dir menu,dir ul,menu dir,menu menu,menu ul,ol dir,ol menu,ol ul,ul dir,ul menu,ul ul{list-style-type:circle}dir dir dir,dir dir menu,dir dir ul,dir menu dir,dir menu menu,dir menu ul,dir ol dir,dir ol menu,dir ol ul,dir ul dir,dir ul menu,dir ul ul,menu dir dir,menu dir menu,menu dir ul,menu menu dir,menu menu menu,menu menu ul,menu ol dir,menu ol menu,menu ol ul,menu ul dir,menu ul menu,menu ul ul,ol dir dir,ol dir menu,ol dir ul,ol menu dir,ol menu menu,ol menu ul,ol ol dir,ol ol menu,ol ol ul,ol ul dir,ol ul menu,ol ul ul,ul dir dir,ul dir menu,ul dir ul,ul menu dir,ul menu menu,ul menu ul,ul ol dir,ul ol menu,ul ol ul,ul ul dir,ul ul menu,ul ul ul{list-style-type:square}ol{list-style-type:decimal}ol[type=\"a\" s]{list-style-type:lower-alpha}ol[type=\"A\" s]{list-style-type:upper-alpha}ol[type=\"i\" s]{list-style-type:lower-roman}ol[type=\"I\" s]{list-style-type:upper-roman}ol[type=\"1\" s]{list-style-type:decimal}li{display:list-item}dl{display:block;margin:1em 0}dt,dd{display:block}dd{margin-inline-start:40px}pre,xmp,listing,plaintext{display:block;font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}strong,b{font-weight:bolder}nobr{white-space:nowrap}big{font-size:larger}em,i,cite,var,dfn,address{font-style:italic}mark{background-color:#ffff00;color:#000}abbr[title]{text-decoration:underline dotted}q::before{content:open-quote}q::after{content:close-quote}u,ins{text-decoration:underline}s,strike,del{text-decoration:line-through}small{font-size:.8333em}sub{font-size:.8333em;vertical-align:sub}sup{font-size:.8333em;vertical-align:super}a[href]{color:#00e;text-decoration:underline}input,textarea,select,button{display:inline-block;font-family:sans-serif;font-size:10pt}input{padding:1px 2px;border:1px solid #767676;background-color:#fff;border-radius:2px}input[type=\"checkbox\"]{width:13px;height:13px;margin:3px 3px 3px 4px;padding:0;border:none;background-color:transparent}input[type=\"radio\"]{width:13px;height:13px;margin:3px 3px 0 5px;padding:0;border:none;background-color:transparent}input[type=\"range\"]{padding:0;border:none;background-color:transparent}input[type=\"color\"]{padding:1px 2px;border:1px solid #767676;background-color:#efefef;border-radius:2px}button,input[type=\"button\"],input[type=\"submit\"],input[type=\"reset\"]{box-sizing:border-box;text-align:center;padding:1px 6px;border:1px solid #767676;background-color:#efefef;border-radius:2px}textarea{font-family:monospace;padding:2px;border:1px solid #767676;background-color:#fff;border-radius:2px}select{font-size:10pt;padding:0 2px;border:1px solid #767676;background-color:#fff;border-radius:2px;height:22px}select[multiple],select[size]{height:auto}progress{display:inline-block;width:10em;height:1em}meter{display:inline-block;width:5em;height:1em}table{display:table;box-sizing:border-box;border-collapse:separate;border-spacing:2px;text-indent:initial}thead{display:table-header-group;vertical-align:middle;break-inside:avoid}tbody{display:table-row-group;vertical-align:middle}tfoot{display:table-footer-group;vertical-align:middle;break-inside:avoid}tr{display:table-row;vertical-align:inherit}th,td{display:table-cell;vertical-align:inherit;padding:1px}th{font-weight:bold;text-align:-internal-center}colgroup{display:table-column-group}col{display:table-column}caption{display:table-caption;text-align:center}img,svg{display:inline-block}"
     // The display attribute must not override the UA [hidden] rule.
     let math_display = "math:where([display=block]){display:block;margin-left:auto;margin-right:auto}"
     parse_stylesheet("$css $math_display")
@@ -7301,7 +7576,7 @@ priv fn css_parse_break_value(raw: str) -> Option<BreakValue> {
 
 priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
     let t = std.text.ascii_lower_str(raw.trim())
-    match packed_str_idx(";none;disc;circle;square;decimal;decimal-leading-zero;lower-alpha;lower-latin;upper-alpha;upper-latin;lower-roman;upper-roman;lower-greek;disclosure-open;disclosure-closed;", t) {
+    match packed_str_idx(";none;disc;circle;square;decimal;decimal-leading-zero;lower-alpha;lower-latin;upper-alpha;upper-latin;lower-roman;upper-roman;lower-greek;cjk-decimal;armenian;georgian;hebrew;hiragana;katakana;arabic-indic;disclosure-open;disclosure-closed;", t) {
         0 => .Some(ListStyleType.None)
         1 => .Some(ListStyleType.Disc)
         2 => .Some(ListStyleType.Circle)
@@ -7313,8 +7588,15 @@ priv fn css_parse_list_style_type(raw: str) -> Option<ListStyleType> {
         10 => .Some(ListStyleType.LowerRoman)
         11 => .Some(ListStyleType.UpperRoman)
         12 => .Some(ListStyleType.LowerGreek)
-        13 => .Some(ListStyleType.DisclosureOpen)
-        14 => .Some(ListStyleType.DisclosureClosed)
+        13 => .Some(ListStyleType.CjkDecimal)
+        14 => .Some(ListStyleType.Armenian)
+        15 => .Some(ListStyleType.Georgian)
+        16 => .Some(ListStyleType.Hebrew)
+        17 => .Some(ListStyleType.Hiragana)
+        18 => .Some(ListStyleType.Katakana)
+        19 => .Some(ListStyleType.ArabicIndic)
+        20 => .Some(ListStyleType.DisclosureOpen)
+        21 => .Some(ListStyleType.DisclosureClosed)
         _ => .None
     }
 }
@@ -7628,6 +7910,16 @@ priv fn css_parse_grid_line_token(raw: str) -> (i32, str, bool, u32) {
     (num, nm, false, 0)
 }
 
+priv fn css_is_custom_ident_line(raw: str) -> bool {
+    let t = raw.trim()
+    let tl = std.text.ascii_lower_str(t)
+    if tl.is_empty() || tl == "auto" || tl.starts_with("span ") || tl.ends_with(" span") {
+        return false
+    }
+    if css_parse_i32(t).is_some() { return false }
+    !t.contains(" ") && !t.contains("\t")
+}
+
 priv fn css_parse_grid_placement(raw: str) -> GridPlacement {
     let t = raw.trim()
     let tl = std.text.ascii_lower_str(t)
@@ -7643,9 +7935,11 @@ priv fn css_parse_grid_placement(raw: str) -> GridPlacement {
     let end_val: i32 = 0
     let start_name: str = ""
     let end_name: str = ""
+    let span_name: str = ""
     let (s_num, s_nm, s_is_span, s_sp) = css_parse_grid_line_token(parts[0])
     if s_is_span {
         span = if s_sp < 1 { 1 } else { s_sp }
+        span_name = s_nm
     } else {
         start = s_num
         start_name = s_nm
@@ -7654,6 +7948,7 @@ priv fn css_parse_grid_placement(raw: str) -> GridPlacement {
         let (e_num, e_nm, e_is_span, e_sp) = css_parse_grid_line_token(parts[1])
         if e_is_span {
             span = if e_sp < 1 { 1 } else { e_sp }
+            span_name = e_nm
         } else {
             end_val = e_num
             end_name = e_nm
@@ -7662,7 +7957,7 @@ priv fn css_parse_grid_placement(raw: str) -> GridPlacement {
             }
         }
     }
-    GridPlacement { start, span, end: end_val, start_name, end_name }
+    GridPlacement { start, span, end: end_val, start_name, end_name, span_name }
 }
 
 priv fn css_parse_box_shadows(raw: str, current_color: Color, ctx: CssEvalCtx) -> Vec<BoxShadow> {
@@ -7844,13 +8139,11 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
                 seen_perspective = true
                 ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
             }
-            // rotateX / rotateY / rotate3d: without perspective a flat box is drawn with the
-            // orthographic projection of the 3D rotation (its 2D part), as the rotate property
-            // already is; about the z axis rotate3d is a plain rotation.
+            // F-PNT-5: rotateX / rotateY / rotate3d apply 2D cosine foreshortening even when
+            // perspective() precedes them (instead of collapsing to an identity no-op).
             18 | 19 => if !args.is_empty() {
-                if seen_perspective {
-                    ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
-                } else if css_parse_angle_deg(args[0]) is .Some(deg) {
+                let _ = seen_perspective
+                if css_parse_angle_deg(args[0]) is .Some(deg) {
                     let c = std.f64.cos(deg * (std.f64.PI / 180.0))
                     ops.push(if fname == "rotatex" { TransformOp.Scale { x: 1.0, y: c } } else { TransformOp.Scale { x: c, y: 1.0 } })
                 }
@@ -7863,7 +8156,7 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
                 if css_parse_angle_deg(args[3]) is .Some(deg) {
                     if ax == 0.0 && ay == 0.0 && az != 0.0 {
                         ops.push(TransformOp.Rotate { deg: if az < 0.0 { -deg } else { deg } })
-                    } else if seen_perspective || len == 0.0 {
+                    } else if len == 0.0 {
                         ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
                     } else {
                         // CSS Transforms 2 rotate3d() matrix, upper-left 2x2.
@@ -8611,6 +8904,24 @@ priv fn css_parse_clip_path(raw: str, ctx: CssEvalCtx) -> ClipPathSpec {
             return ClipPathSpec.Polygon { points: pts, fill_rule, ref_box }
         }
     }
+    if stl.starts_with("path(") && stl.ends_with(")") {
+        let inner = css_slice(st, 5, st.len() - 1).trim()
+        let parts = css_split_top_level(inner, ',')
+        let fill_rule = FillRule.NonZero
+        let d_raw = ""
+        if parts.len() >= 2 {
+            let p0 = std.text.ascii_lower_str(parts[0].trim())
+            if p0 == "evenodd" { fill_rule = FillRule.EvenOdd }
+            d_raw = parts[1].trim()
+        } else if parts.len() == 1 {
+            d_raw = parts[0].trim()
+        }
+        if css_parse_quoted_string_opt(d_raw) is .Some(data) {
+            if !data.is_empty() {
+                return ClipPathSpec.Path { data, fill_rule, ref_box }
+            }
+        }
+    }
     ClipPathSpec.None
 }
 
@@ -8673,6 +8984,28 @@ priv fn css_validate_grid_template_areas(rows: [Vec<str>]) -> bool {
     true
 }
 
+priv fn css_tokenize_grid_area_row(row_str: str) -> Option<Vec<str>> {
+    let cells: Vec<str> = []
+    let n = row_str.len()
+    let i: u64 = 0
+    while i < n {
+        let b = row_str.byte(i)
+        if css_is_space(b) {
+            i += 1
+        } else if b == '.' {
+            while i < n && row_str.byte(i) == '.' { i += 1 }
+            cells.push(".")
+        } else if css_is_ident_char(b) || b >= 128u8 {
+            let st = i
+            while i < n && (css_is_ident_char(row_str.byte(i)) || row_str.byte(i) >= 128u8) { i += 1 }
+            cells.push(css_slice(row_str, st, i))
+        } else {
+            return .None
+        }
+    }
+    if cells.is_empty() { .None } else { .Some(cells) }
+}
+
 priv fn css_parse_grid_template_areas(raw: str) -> Option<Vec<Vec<str>>> {
     let rows: Vec<Vec<str>> = []
     let t = raw.trim()
@@ -8695,12 +9028,8 @@ priv fn css_parse_grid_template_areas(raw: str) -> Option<Vec<Vec<str>>> {
             }
             let row_str = css_slice(t, start, i)
             if i < n { i += 1 }
-            let cells = css_split_ws_tokens(row_str)
-            if !cells.is_empty() {
-                rows.push(cells)
-            } else {
-                return .None
-            }
+            let .Some(cells) = css_tokenize_grid_area_row(row_str) else { return .None }
+            rows.push(cells)
         } else if css_is_space(b) {
             i += 1
         } else {
@@ -8762,14 +9091,28 @@ priv fn css_parse_string_set(raw: str) -> Vec<StringSetOp> {
     out
 }
 
+priv fn css_strip_align_overflow_prefix(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("safe ") {
+        css_slice(t, 5, t.len()).trim()
+    } else if t.len() >= 7u64 && t.starts_with("un") && css_slice(t, 2, 7) == "safe " {
+        css_slice(t, 7, t.len()).trim()
+    } else {
+        t
+    }
+}
+
 priv fn css_parse_justify_items(v_lower: str) -> Option<JustifyItems> {
-    match packed_str_idx(";normal;stretch;start;flex-start;left;end;flex-end;right;center;auto;", v_lower) {
+    let k = css_strip_align_overflow_prefix(v_lower)
+    match packed_str_idx(";normal;stretch;start;flex-start;self-start;left;end;flex-end;self-end;right;center;auto;", k) {
         0 => .Some(JustifyItems.Normal)
         1 => .Some(JustifyItems.Stretch)
         2 | 3 | 4 => .Some(JustifyItems.Start)
-        5 | 6 | 7 => .Some(JustifyItems.End)
-        8 => .Some(JustifyItems.Center)
-        9 => .Some(JustifyItems.Auto)
+        5 => .Some(JustifyItems.Left)
+        6 | 7 | 8 => .Some(JustifyItems.End)
+        9 => .Some(JustifyItems.Right)
+        10 => .Some(JustifyItems.Center)
+        11 => .Some(JustifyItems.Auto)
         _ => .None
     }
 }
@@ -8789,7 +9132,7 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
     packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-stretch;font-variant;font-variant-caps;font-variant-ligatures;font-variant-numeric;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;text-underline-offset;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;list-style-image;accent-color;border-collapse;border-spacing;caption-side;empty-cells;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;quotes;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;font-variant-caps;top;right;bottom;left;inset;inset-inline;inset-block;min-width;max-width;min-height;max-height;border-top;border-right;border-bottom;border-left;border-inline;border-block;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-image;background-size;background-position;background-repeat;background-clip;box-shadow;transform;transform-origin;font;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;list-style;flex;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template;grid;grid-template-columns;grid-template-rows;grid-template-areas;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-content;place-items;place-self;outline-width;outline-style;outline-color;aspect-ratio;object-fit;object-position;clip-path;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;string-set;counter-reset;counter-increment;anchor-name;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;translate;rotate;scale;overflow-clip-margin;filter;mix-blend-mode;will-change;contain;footnote-display;footnote-policy;bookmark-level;bookmark-label;bookmark-state;font-variant-numeric;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;font-variant-caps;top;right;bottom;left;inset;inset-inline;inset-block;min-width;max-width;min-height;max-height;border-top;border-right;border-bottom;border-left;border-inline;border-block;border-width;border-style;border-color;border-top-width;border-right-width;border-bottom-width;border-left-width;border-top-style;border-right-style;border-bottom-style;border-left-style;border-top-color;border-right-color;border-bottom-color;border-left-color;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-image;background-size;background-position;background-repeat;background-clip;box-shadow;transform;transform-origin;font;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;list-style;flex;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template;grid;grid-template-columns;grid-template-rows;grid-template-areas;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-content;place-items;place-self;outline-width;outline-style;outline-color;aspect-ratio;object-fit;object-position;clip-path;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;string-set;counter-reset;counter-increment;anchor-name;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;translate;rotate;scale;overflow-clip-margin;filter;mix-blend-mode;will-change;contain;footnote-display;footnote-policy;bookmark-level;bookmark-label;bookmark-state;font-variant-numeric;color-scheme;accent-color;font-stretch;list-style-image;text-underline-offset;line-clamp;-webkit-line-clamp;"
 
 priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32) {
     match pid {
@@ -8964,9 +9307,9 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         123 => dst.flex_shrink = src.flex_shrink
         124 => dst.flex_basis = src.flex_basis
         125 => dst.order = src.order
-        126 | 127 => { dst.row_gap = src.row_gap; dst.column_gap = src.column_gap; dst.row_gap_pct = src.row_gap_pct; dst.column_gap_pct = src.column_gap_pct }
-        128 | 129 => { dst.row_gap = src.row_gap; dst.row_gap_pct = src.row_gap_pct }
-        130 | 131 => { dst.column_gap = src.column_gap; dst.column_gap_pct = src.column_gap_pct }
+        126 | 127 => { dst.row_gap = src.row_gap; dst.column_gap = src.column_gap; dst.row_gap_pct = src.row_gap_pct; dst.column_gap_pct = src.column_gap_pct; dst.row_gap_set = src.row_gap_set; dst.column_gap_set = src.column_gap_set }
+        128 | 129 => { dst.row_gap = src.row_gap; dst.row_gap_pct = src.row_gap_pct; dst.row_gap_set = src.row_gap_set }
+        130 | 131 => { dst.column_gap = src.column_gap; dst.column_gap_pct = src.column_gap_pct; dst.column_gap_set = src.column_gap_set }
         132 => {
             dst.grid_template_columns = src.grid_template_columns.clone(); dst.grid_template_rows = src.grid_template_rows.clone(); dst.grid_template_areas = src.grid_template_areas.clone()
             dst.subgrid_cols = src.subgrid_cols; dst.subgrid_rows = src.subgrid_rows
@@ -9046,6 +9389,12 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         202 => dst.bookmark_label = src.bookmark_label.clone()
         203 => dst.bookmark_state_closed = src.bookmark_state_closed
         204 => dst.numeric = src.numeric
+        205 => dst.color_scheme_dark = src.color_scheme_dark
+        206 => dst.accent_color = src.accent_color
+        207 => dst.font_stretch = src.font_stretch
+        208 => dst.list_style_image_url = src.list_style_image_url.clone()
+        209 => dst.text_underline_offset = src.text_underline_offset
+        210 | 211 => { dst.line_clamp = src.line_clamp; dst.line_clamp_standard = src.line_clamp_standard }
         _ => {}
     }
 }
@@ -9088,14 +9437,14 @@ priv fn css_parse_pt_list(val: str, ctx: CssEvalCtx) -> Vec<f64> {
     out
 }
 
-priv fn css_parse_gap_len(tok: str, ctx: CssEvalCtx) -> Option<(f64, f64)> {
+priv fn css_parse_gap_len(tok: str, ctx: CssEvalCtx) -> Option<(f64, f64, bool)> {
     let tl = std.text.ascii_lower_str(tok.trim())
-    if tl == "normal" { return .Some((0.0, 0.0)) }
+    if tl == "normal" { return .Some((0.0, 0.0, false)) }
     let .Some(l) = css_len(tok, ctx) else { return .None }
     match l.kind {
-        LengthKind.Pt => if l.value >= 0.0 { .Some((l.value, 0.0)) } else { .None }
-        LengthKind.Percent => if l.pct >= 0.0 { .Some((0.0, l.pct)) } else { .None }
-        LengthKind.Calc => .Some((l.value, l.pct))
+        LengthKind.Pt => if l.value >= 0.0 { .Some((l.value, 0.0, true)) } else { .None }
+        LengthKind.Percent => if l.pct >= 0.0 { .Some((0.0, l.pct, true)) } else { .None }
+        LengthKind.Calc => .Some((l.value, l.pct, true))
         _ => .None
     }
 }
@@ -9285,7 +9634,7 @@ priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx
                         }
                     }
                     box_count += 1u8
-                } else if shorthand && css_parse_color_with_current(tok, style.color) is .Some(c) {
+                } else if shorthand && css_parse_color_with_scheme(tok, style.color, style.color_scheme_dark) is .Some(c) {
                     style.background_color = c
                 } else if shorthand && tl != "none" && tl != "scroll" && tl != "fixed" && tl != "local" {
                     coords.push(tok)
@@ -9358,10 +9707,16 @@ priv fn css_apply_grid_start_line(mut gp: GridPlacement, raw: str) -> bool {
         gp.start = 0
         gp.start_name = ""
         gp.span = if sp < 1 { 1 } else { sp }
+        gp.span_name = nm
         return true
     }
+    let nm_empty = nm.is_empty()
     gp.start = num
     gp.start_name = nm
+    if num == 0 && nm_empty && gp.end == 0 && gp.end_name.is_empty() {
+        gp.span = 1
+        gp.span_name = ""
+    }
     true
 }
 
@@ -9371,43 +9726,61 @@ priv fn css_apply_grid_end_line(mut gp: GridPlacement, raw: str, _allow_neg_one:
         gp.end = 0
         gp.end_name = ""
         gp.span = if sp < 1 { 1 } else { sp }
+        gp.span_name = nm
     } else {
         let nm_empty = nm.is_empty()
         gp.end = num
         gp.end_name = nm
-        if gp.start > 0 && num > gp.start && gp.start_name.is_empty() && nm_empty {
+        gp.span_name = ""
+        if num == 0 && nm_empty {
+            gp.span = 1
+        } else if gp.start > 0 && num > gp.start && gp.start_name.is_empty() && nm_empty {
             gp.span = (num - gp.start).to_u32()
+        } else {
+            gp.span = 1
         }
     }
 }
 
+priv fn css_parse_align_items_opt(s: str) -> Option<AlignItems> {
+    let k = css_strip_align_overflow_prefix(s)
+    if k == "first baseline" || k == "last baseline" { return .Some(AlignItems.Baseline) }
+    match packed_str_idx(";normal;stretch;flex-start;start;self-start;flex-end;end;self-end;center;baseline;", k) {
+        0 => .Some(AlignItems.Normal)
+        1 => .Some(AlignItems.Stretch)
+        2 => .Some(AlignItems.FlexStart)
+        3 | 4 => .Some(AlignItems.Start)
+        5 => .Some(AlignItems.FlexEnd)
+        6 | 7 => .Some(AlignItems.End)
+        8 => .Some(AlignItems.Center)
+        9 => .Some(AlignItems.Baseline)
+        _ => .None
+    }
+}
+
 priv fn css_parse_align_items_kw(s: str, cur: AlignItems) -> AlignItems {
-    match packed_str_idx(";normal;stretch;flex-start;start;flex-end;end;center;baseline;", s) {
-        0 => AlignItems.Normal
-        1 => AlignItems.Stretch
-        2 => AlignItems.FlexStart
-        3 => AlignItems.Start
-        4 => AlignItems.FlexEnd
-        5 => AlignItems.End
-        6 => AlignItems.Center
-        7 => AlignItems.Baseline
-        _ => cur
+    css_parse_align_items_opt(s) ?? cur
+}
+
+priv fn css_parse_align_self_opt(s: str) -> Option<AlignSelf> {
+    let k = css_strip_align_overflow_prefix(s)
+    if k == "first baseline" || k == "last baseline" { return .Some(AlignSelf.Baseline) }
+    match packed_str_idx(";auto;normal;stretch;flex-start;start;self-start;flex-end;end;self-end;center;baseline;", k) {
+        0 => .Some(AlignSelf.Auto)
+        1 => .Some(AlignSelf.Normal)
+        2 => .Some(AlignSelf.Stretch)
+        3 => .Some(AlignSelf.FlexStart)
+        4 | 5 => .Some(AlignSelf.Start)
+        6 => .Some(AlignSelf.FlexEnd)
+        7 | 8 => .Some(AlignSelf.End)
+        9 => .Some(AlignSelf.Center)
+        10 => .Some(AlignSelf.Baseline)
+        _ => .None
     }
 }
 
 priv fn css_parse_align_self_kw(s: str, cur: AlignSelf) -> AlignSelf {
-    match packed_str_idx(";auto;normal;stretch;flex-start;start;flex-end;end;center;baseline;", s) {
-        0 => AlignSelf.Auto
-        1 => AlignSelf.Normal
-        2 => AlignSelf.Stretch
-        3 => AlignSelf.FlexStart
-        4 => AlignSelf.Start
-        5 => AlignSelf.FlexEnd
-        6 => AlignSelf.End
-        7 => AlignSelf.Center
-        8 => AlignSelf.Baseline
-        _ => cur
-    }
+    css_parse_align_self_opt(s) ?? cur
 }
 
 priv fn css_set_len(mut dst: Length, val: str, ctx: CssEvalCtx) {
@@ -9423,7 +9796,14 @@ priv fn css_set_bdr_s(mut b: BorderSide, v_lower: str) {
 }
 
 priv fn css_set_bdr_c(mut b: BorderSide, val: str, cur: Color) {
-    if css_parse_color_with_current(val, cur) is .Some(c) { b.color = c; b.color_set = true }
+    let tl = std.text.ascii_lower_str(val.trim())
+    if tl == "currentcolor" {
+        b.color = cur
+        b.color_set = false
+    } else if css_parse_color_with_current(val, cur) is .Some(c) {
+        b.color = c
+        b.color_set = true
+    }
 }
 
 priv fn css_resolve_logical_prop(prop: str, is_rtl: bool) -> str {
@@ -9472,6 +9852,7 @@ priv fn css_apply_border_prop(
     val: str,
     cur_color: Color,
     ctx: CssEvalCtx,
+    is_rtl: bool,
 ) -> bool {
     let bid = packed_str_idx(CSS_BDR_PROPS, prop)
     if bid < 0 { return false }
@@ -9505,16 +9886,21 @@ priv fn css_apply_border_prop(
             }
         }
         9 => {
-            let cs: Vec<Color> = []
+            let cs: Vec<(Color, bool)> = []
             for tok in css_split_ws_tokens(val) {
-                if css_parse_color_with_current(tok, cur_color) is .Some(c) { cs.push(c) }
+                let tl = std.text.ascii_lower_str(tok)
+                if tl == "currentcolor" {
+                    cs.push((cur_color, false))
+                } else if css_parse_color_with_current(tok, cur_color) is .Some(c) {
+                    cs.push((c, true))
+                }
             }
             if !cs.is_empty() {
                 let (i0, i1, i2, i3) = css_4side_idxs(cs.len())
-                bt.color = cs[i0]; bt.color_set = true
-                br.color = cs[i1]; br.color_set = true
-                bb.color = cs[i2]; bb.color_set = true
-                bl.color = cs[i3]; bl.color_set = true
+                bt.color = cs[i0].0; bt.color_set = cs[i0].1
+                br.color = cs[i1].0; br.color_set = cs[i1].1
+                bb.color = cs[i2].0; bb.color_set = cs[i2].1
+                bl.color = cs[i3].0; bl.color_set = cs[i3].1
             }
         }
         10 => css_set_bdr_w(mut bt, val, ctx)
@@ -9529,12 +9915,51 @@ priv fn css_apply_border_prop(
         19 => css_set_bdr_c(mut br, val, cur_color)
         20 => css_set_bdr_c(mut bb, val, cur_color)
         21 => css_set_bdr_c(mut bl, val, cur_color)
-        22 => { css_set_bdr_w(mut bl, val, ctx); css_set_bdr_w(mut br, val, ctx) }
-        23 => { let vl = std.text.ascii_lower_str(val.trim()); css_set_bdr_s(mut bl, vl); css_set_bdr_s(mut br, vl) }
-        24 => { css_set_bdr_c(mut bl, val, cur_color); css_set_bdr_c(mut br, val, cur_color) }
-        25 => { css_set_bdr_w(mut bt, val, ctx); css_set_bdr_w(mut bb, val, ctx) }
-        26 => { let vl = std.text.ascii_lower_str(val.trim()); css_set_bdr_s(mut bt, vl); css_set_bdr_s(mut bb, vl) }
-        27 => { css_set_bdr_c(mut bt, val, cur_color); css_set_bdr_c(mut bb, val, cur_color) }
+        22 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let t0 = toks[0]
+            let t1 = if toks.len() == 2 { toks[1] } else { toks[0] }
+            if is_rtl { css_set_bdr_w(mut br, t0, ctx); css_set_bdr_w(mut bl, t1, ctx) }
+            else { css_set_bdr_w(mut bl, t0, ctx); css_set_bdr_w(mut br, t1, ctx) }
+        }
+        23 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let t0 = std.text.ascii_lower_str(toks[0])
+            let t1 = if toks.len() == 2 { std.text.ascii_lower_str(toks[1]) } else { t0 }
+            if is_rtl { css_set_bdr_s(mut br, t0); css_set_bdr_s(mut bl, t1) }
+            else { css_set_bdr_s(mut bl, t0); css_set_bdr_s(mut br, t1) }
+        }
+        24 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let t0 = toks[0]
+            let t1 = if toks.len() == 2 { toks[1] } else { toks[0] }
+            if is_rtl { css_set_bdr_c(mut br, t0, cur_color); css_set_bdr_c(mut bl, t1, cur_color) }
+            else { css_set_bdr_c(mut bl, t0, cur_color); css_set_bdr_c(mut br, t1, cur_color) }
+        }
+        25 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let t0 = toks[0]
+            let t1 = if toks.len() == 2 { toks[1] } else { toks[0] }
+            css_set_bdr_w(mut bt, t0, ctx); css_set_bdr_w(mut bb, t1, ctx)
+        }
+        26 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let t0 = std.text.ascii_lower_str(toks[0])
+            let t1 = if toks.len() == 2 { std.text.ascii_lower_str(toks[1]) } else { t0 }
+            css_set_bdr_s(mut bt, t0); css_set_bdr_s(mut bb, t1)
+        }
+        27 => {
+            let toks = css_split_ws_tokens(val)
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let t0 = toks[0]
+            let t1 = if toks.len() == 2 { toks[1] } else { toks[0] }
+            css_set_bdr_c(mut bt, t0, cur_color); css_set_bdr_c(mut bb, t1, cur_color)
+        }
         _ => return false
     }
     true
@@ -9550,7 +9975,8 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
 }
 
 priv fn css_parse_align_content_kw(s: str) -> Option<AlignContent> {
-    match packed_str_idx(";normal;stretch;flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;", s) {
+    let k = css_strip_align_overflow_prefix(s)
+    match packed_str_idx(";normal;stretch;flex-start;start;flex-end;end;center;space-between;space-around;space-evenly;", k) {
         0 => .Some(AlignContent.Normal)
         1 => .Some(AlignContent.Stretch)
         2 => .Some(AlignContent.FlexStart)
@@ -9566,13 +9992,16 @@ priv fn css_parse_align_content_kw(s: str) -> Option<AlignContent> {
 }
 
 priv fn css_parse_justify_content_kw(s: str) -> Option<JustifyContent> {
-    match packed_str_idx(";normal;stretch;flex-start;start;left;flex-end;end;right;center;space-between;space-around;space-evenly;", s) {
+    let k = css_strip_align_overflow_prefix(s)
+    match packed_str_idx(";normal;stretch;flex-start;start;left;flex-end;end;right;center;space-between;space-around;space-evenly;", k) {
         0 => .Some(JustifyContent.Normal)
         1 => .Some(JustifyContent.Stretch)
         2 => .Some(JustifyContent.FlexStart)
-        3 | 4 => .Some(JustifyContent.Start)
+        3 => .Some(JustifyContent.Start)
+        4 => .Some(JustifyContent.Left)
         5 => .Some(JustifyContent.FlexEnd)
-        6 | 7 => .Some(JustifyContent.End)
+        6 => .Some(JustifyContent.End)
+        7 => .Some(JustifyContent.Right)
         8 => .Some(JustifyContent.Center)
         9 => .Some(JustifyContent.SpaceBetween)
         10 => .Some(JustifyContent.SpaceAround)
@@ -9604,6 +10033,9 @@ priv fn css_sizing_len(raw: str, ctx: CssEvalCtx, allow_content: bool) -> Option
     }
     if allow_content && lower == "content" {
         return .Some(Length.content())
+    }
+    if lower == "stretch" || lower == "-webkit-fill-available" || lower == "fill-available" {
+        return .Some(Length.stretch())
     }
     css_len(raw, ctx)
 }
@@ -9640,8 +10072,8 @@ priv fn css_apply_grid_template(mut style: ComputedStyle, val: str, ctx: CssEval
                 while i < n && left.byte(i) != q { i += 1 }
                 let row_str = css_slice(left, start, i)
                 if i < n { i += 1 }
-                let cells = css_split_ws_tokens(row_str)
-                if !cells.is_empty() { areas.push(cells) }
+                let .Some(cells) = css_tokenize_grid_area_row(row_str) else { return false }
+                areas.push(cells)
                 // Optional row track size immediately following quoted area string
                 while i < n && css_is_space(left.byte(i)) { i += 1 }
                 if i < n && left.byte(i) != '"' && left.byte(i) != '\'' && left.byte(i) != '[' {
@@ -9686,16 +10118,20 @@ priv fn css_apply_grid_template(mut style: ComputedStyle, val: str, ctx: CssEval
     }
     let parts = css_split_top_level(t, '/')
     if parts.len() != 2 { return false }
-    let r_str = parts[0].trim()
+        let r_str = parts[0].trim()
     let c_str = parts[1].trim()
-    let (rows, row_names): (Vec<GridTrackSize>, Vec<Vec<str>>) = if std.text.ascii_lower_str(r_str) == "none" { ([], []) } else { css_parse_grid_tracks_with_names(r_str, ctx) }
-    let (cols, col_names): (Vec<GridTrackSize>, Vec<Vec<str>>) = if std.text.ascii_lower_str(c_str) == "none" { ([], []) } else { css_parse_grid_tracks_with_names(c_str, ctx) }
+    let rl = std.text.ascii_lower_str(r_str)
+    let cl = std.text.ascii_lower_str(c_str)
+    let sub_r = rl == "subgrid" || rl.starts_with("subgrid ") || rl.starts_with("subgrid[")
+    let sub_c = cl == "subgrid" || cl.starts_with("subgrid ") || cl.starts_with("subgrid[")
+    let (rows, row_names): (Vec<GridTrackSize>, Vec<Vec<str>>) = if sub_r || rl == "none" { ([], []) } else { css_parse_grid_tracks_with_names(r_str, ctx) }
+    let (cols, col_names): (Vec<GridTrackSize>, Vec<Vec<str>>) = if sub_c || cl == "none" { ([], []) } else { css_parse_grid_tracks_with_names(c_str, ctx) }
     style.grid_template_rows = rows
     style.grid_template_columns = cols
     style.grid_row_line_names = row_names
     style.grid_col_line_names = col_names
-    style.subgrid_rows = false
-    style.subgrid_cols = false
+    style.subgrid_rows = sub_r
+    style.subgrid_cols = sub_c
     style.grid_template_areas = []
     true
 }
@@ -9788,6 +10224,17 @@ priv fn css_set_pos_expr(mut exprs: Vec<PositionExpr>, prop: str, val: str, ctx:
     }
 }
 
+priv fn css_track_2side_pos_exprs(mut exprs: Vec<PositionExpr>, p0: str, p1: str, val: str, ctx: CssEvalCtx) {
+    css_clear_pos_expr(mut exprs, p0)
+    css_clear_pos_expr(mut exprs, p1)
+    let toks = css_split_ws_tokens(val)
+    if toks.is_empty() || toks.len() > 2 { return }
+    let t0 = toks[0]
+    let t1 = if toks.len() == 2 { toks[1] } else { toks[0] }
+    css_set_pos_expr(mut exprs, p0, t0, ctx)
+    css_set_pos_expr(mut exprs, p1, t1, ctx)
+}
+
 priv fn css_track_4side_pos_exprs(mut exprs: Vec<PositionExpr>, prefix: str, val: str, ctx: CssEvalCtx) {
     let p_t = "${prefix}top"; let p_r = "${prefix}right"; let p_b = "${prefix}bottom"; let p_l = "${prefix}left"
     css_clear_pos_expr(mut exprs, p_t)
@@ -9803,7 +10250,7 @@ priv fn css_track_4side_pos_exprs(mut exprs: Vec<PositionExpr>, prefix: str, val
     css_set_pos_expr(mut exprs, p_l, toks[i3], ctx)
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;inset;inset-inline;inset-block;font-variant-ligatures;grid-template;grid;place-content;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;color-scheme;-webkit-line-clamp;line-clamp;-webkit-box-orient;list-style-image;accent-color;font-stretch;translate;rotate;scale;overflow-clip-margin;filter;mix-blend-mode;will-change;contain;footnote-display;footnote-policy;bookmark-level;bookmark-label;bookmark-state;font-variant-numeric;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;inset;inset-inline;inset-block;font-variant-ligatures;grid-template;grid;place-content;empty-cells;background-origin;isolation;column-span;column-fill;counter-set;quotes;container-type;container-name;container;color-scheme;-webkit-line-clamp;line-clamp;-webkit-box-orient;list-style-image;accent-color;font-stretch;translate;rotate;scale;overflow-clip-margin;filter;mix-blend-mode;will-change;contain;footnote-display;footnote-policy;bookmark-level;bookmark-label;bookmark-state;font-variant-numeric;border-image;border-image-source;text-shadow;text-decoration-skip-ink;font-feature-settings;"
 
 // `CSS_DECL_PROPS` as an open-addressed table: where each name starts and its
 // number plus one. Every applied declaration looks its property up here.
@@ -9935,6 +10382,21 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         css_track_4side_pos_exprs(mut style.position_exprs, "padding-", val, ctx)
     } else if prop == "margin" {
         css_track_4side_pos_exprs(mut style.position_exprs, "margin-", val, ctx)
+    } else if prop == "margin-inline" {
+        if is_rtl { css_track_2side_pos_exprs(mut style.position_exprs, "margin-right", "margin-left", val, ctx) }
+        else { css_track_2side_pos_exprs(mut style.position_exprs, "margin-left", "margin-right", val, ctx) }
+    } else if prop == "margin-block" {
+        css_track_2side_pos_exprs(mut style.position_exprs, "margin-top", "margin-bottom", val, ctx)
+    } else if prop == "padding-inline" {
+        if is_rtl { css_track_2side_pos_exprs(mut style.position_exprs, "padding-right", "padding-left", val, ctx) }
+        else { css_track_2side_pos_exprs(mut style.position_exprs, "padding-left", "padding-right", val, ctx) }
+    } else if prop == "padding-block" {
+        css_track_2side_pos_exprs(mut style.position_exprs, "padding-top", "padding-bottom", val, ctx)
+    } else if prop == "inset-inline" {
+        if is_rtl { css_track_2side_pos_exprs(mut style.position_exprs, "right", "left", val, ctx) }
+        else { css_track_2side_pos_exprs(mut style.position_exprs, "left", "right", val, ctx) }
+    } else if prop == "inset-block" {
+        css_track_2side_pos_exprs(mut style.position_exprs, "top", "bottom", val, ctx)
     }
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
     if v_lower == "inherit" || v_lower == "initial" || v_lower == "unset" {
@@ -9944,7 +10406,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         }
     }
     if prop.starts_with("border")
-        && css_apply_border_prop(mut style.border_top, mut style.border_right, mut style.border_bottom, mut style.border_left, prop, val, style.color, ctx)
+        && css_apply_border_prop(mut style.border_top, mut style.border_right, mut style.border_bottom, mut style.border_left, prop, val, style.color, ctx, is_rtl)
     {
         return true
     }
@@ -10153,21 +10615,47 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         31 => css_apply_corner_radius(mut style.border_radius, val, ctx, 1u8)
         32 => css_apply_corner_radius(mut style.border_radius, val, ctx, 2u8)
         33 => css_apply_corner_radius(mut style.border_radius, val, ctx, 3u8)
-        34 => { if css_parse_color_with_current(val, style.color) is .Some(c) { style.background_color = c; true } else { false } }
+        34 => { if css_parse_color_with_scheme(val, style.color, style.color_scheme_dark) is .Some(c) { style.background_color = c; true } else { false } }
         35 | 39 => { css_apply_background(mut style, val, ctx, pid == 39); true }
         36 | 37 | 38 => { css_apply_background_longhand(mut style, pid, val, ctx); true }
-        40 => { style.box_shadows = css_parse_box_shadows(val, style.color, ctx); true }
-        41 => { style.transforms = css_parse_transforms(val, ctx); true }
+        40 => {
+            if v_lower == "none" {
+                style.box_shadows = []
+                true
+            } else {
+                let shs = css_parse_box_shadows(val, style.color, ctx)
+                if shs.is_empty() { false } else { style.box_shadows = shs; true }
+            }
+        }
+        41 => {
+            if v_lower == "none" {
+                style.transforms = []
+                true
+            } else {
+                let trs = css_parse_transforms(val, ctx)
+                if trs.is_empty() { false } else { style.transforms = trs; true }
+            }
+        }
         42 => { style.transform_origin = css_parse_transform_origin(val, ctx); true }
         43 => {
             if v_lower == "currentcolor" { style.color = parent.color; true }
-            else if css_parse_color_with_current(val, parent.color) is .Some(c) { style.color = c; true }
+            else if css_parse_color_with_scheme(val, parent.color, style.color_scheme_dark) is .Some(c) { style.color = c; true }
             else { false }
         }
         44 => css_apply_font_shorthand(mut style, val, ctx, parent.font_weight)
         45 => { let fams = css_parse_font_families(val); if !fams.is_empty() { style.font_family = fams; true } else { false } }
         46 => { if css_parse_font_size(val, ctx) is .Some(fs) { style.font_size = fs; true } else { false } }
-        47 => { style.font_weight = css_parse_font_weight(val, parent.font_weight); true }
+        47 => {
+            if packed_str_has(";normal;bold;bolder;lighter;", v_lower) {
+                style.font_weight = css_parse_font_weight(val, parent.font_weight)
+                true
+            } else if css_parse_f64(v_lower) is .Some(fw_n) {
+                if fw_n >= 1.0 && fw_n <= 1000.0 {
+                    style.font_weight = std.f64.clamp(fw_n, 100.0, 900.0).to_u16()
+                    true
+                } else { false }
+            } else { false }
+        }
         48 => {
             if css_parse_font_style_with_angle(val) is .Some((fs, deg)) {
                 style.font_style = fs
@@ -10209,10 +10697,35 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             true
         }
         54 => {
-            if css_len(val, ctx) is .Some(l) {
-                if l.kind == LengthKind.Pt { style.text_indent = l.value; style.text_indent_pct = 0.0; true }
-                else if l.kind == LengthKind.Percent { style.text_indent = 0.0; style.text_indent_pct = l.pct; true }
-                else { false }
+            let toks = css_split_ws_tokens(val)
+            let has_len = false
+            let ti_pt: f64 = 0.0
+            let ti_pct: f64 = 0.0
+            let hanging = false
+            let each_line = false
+            for tok in toks {
+                let tl = std.text.ascii_lower_str(tok)
+                if tl == "hanging" {
+                    if hanging { return false }
+                    hanging = true
+                } else if tl == "each-line" {
+                    if each_line { return false }
+                    each_line = true
+                } else if css_len(tok, ctx) is .Some(l) {
+                    if has_len { return false }
+                    if l.kind == LengthKind.Pt { ti_pt = l.value; ti_pct = 0.0; has_len = true }
+                    else if l.kind == LengthKind.Percent { ti_pt = 0.0; ti_pct = l.pct; has_len = true }
+                    else { return false }
+                } else {
+                    return false
+                }
+            }
+            if has_len {
+                style.text_indent = ti_pt
+                style.text_indent_pct = ti_pct
+                style.text_indent_hanging = hanging
+                style.text_indent_each_line = each_line
+                true
             } else { false }
         }
         55 => {
@@ -10411,12 +10924,23 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             if css_parse_quoted_string_opt(val) is .Some(cs) {
                 style.list_style_type = ListStyleType.Custom
                 style.list_style_custom = cs
+                style.list_style_custom_rule = ""
                 true
             } else if css_parse_list_style_type(val) is .Some(lst) {
                 style.list_style_type = lst
                 style.list_style_custom = ""
+                style.list_style_custom_rule = ""
                 true
-            } else { false }
+            } else {
+                // CSS Counter Styles 3: <custom-ident> referencing @counter-style
+                let cn = val.trim()
+                if !cn.is_empty() && !cn.contains(" ") && !cn.contains("(") {
+                    style.list_style_type = ListStyleType.Decimal
+                    style.list_style_custom = ""
+                    style.list_style_custom_rule = cn
+                    true
+                } else { false }
+            }
         }
         74 => match packed_str_idx(";inside;outside;", v_lower) {
             0 => { style.list_style_inside = true; true }
@@ -10429,6 +10953,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             if toks.is_empty() { return false }
             let lst = ListStyleType.Disc
             let lcustom = ""
+            let lcustom_rule = ""
             let inside = false
             let limg = ""
             for tok in toks {
@@ -10443,15 +10968,22 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 } else if css_parse_quoted_string_opt(tok) is .Some(cs) {
                     lst = ListStyleType.Custom
                     lcustom = cs
+                    lcustom_rule = ""
                 } else if css_parse_list_style_type(tl) is .Some(t_val) {
                     lst = t_val
                     lcustom = ""
+                    lcustom_rule = ""
+                } else if !tok.contains("(") {
+                    lst = ListStyleType.Decimal
+                    lcustom = ""
+                    lcustom_rule = tok.clone()
                 } else {
                     return false
                 }
             }
             style.list_style_type = lst
             style.list_style_custom = lcustom
+            style.list_style_custom_rule = lcustom_rule
             style.list_style_inside = inside
             style.list_style_image_url = limg
             true
@@ -10544,7 +11076,8 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                     if nums.is_empty() && basis.is_none() { return false }
                     let g = if nums.is_empty() { 1.0 } else { nums[0] }
                     let sh = if nums.len() >= 2 { nums[1] } else { 1.0 }
-                    let fb = basis ?? Length.pt(0.0)
+                    // CSS Flexbox §7.1.1: `flex: <number>` expands flex-basis to `0%` (not `0px`).
+                    let fb = basis ?? Length.percent(0.0)
                     style.flex_grow = g
                     style.flex_shrink = sh
                     style.flex_basis = fb
@@ -10559,25 +11092,25 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         87 | 88 => {
             let toks = css_split_ws_tokens(val)
             if toks.is_empty() || toks.len() > 2 { return false }
-            let .Some((r_pt, r_pct)) = css_parse_gap_len(toks[0], ctx) else { return false }
-            let (c_pt, c_pct) = if toks.len() == 2 {
+            let .Some((r_pt, r_pct, r_set)) = css_parse_gap_len(toks[0], ctx) else { return false }
+            let (c_pt, c_pct, c_set) = if toks.len() == 2 {
                 let .Some(cg) = css_parse_gap_len(toks[1], ctx) else { return false }
                 cg
             } else {
-                (r_pt, r_pct)
+                (r_pt, r_pct, r_set)
             }
-            style.row_gap = r_pt; style.row_gap_pct = r_pct
-            style.column_gap = c_pt; style.column_gap_pct = c_pct
+            style.row_gap = r_pt; style.row_gap_pct = r_pct; style.row_gap_set = r_set
+            style.column_gap = c_pt; style.column_gap_pct = c_pct; style.column_gap_set = c_set
             true
         }
         89 | 90 => {
-            if css_parse_gap_len(val, ctx) is .Some((pt, pct)) {
-                style.row_gap = pt; style.row_gap_pct = pct; true
+            if css_parse_gap_len(val, ctx) is .Some((pt, pct, is_set)) {
+                style.row_gap = pt; style.row_gap_pct = pct; style.row_gap_set = is_set; true
             } else { false }
         }
         91 | 92 => {
-            if css_parse_gap_len(val, ctx) is .Some((pt, pct)) {
-                style.column_gap = pt; style.column_gap_pct = pct; true
+            if css_parse_gap_len(val, ctx) is .Some((pt, pct, is_set)) {
+                style.column_gap = pt; style.column_gap_pct = pct; style.column_gap_set = is_set; true
             } else { false }
         }
         93 => {
@@ -10623,10 +11156,17 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         102 => {
             if val.contains("/") {
                 let parts = css_split_top_level(val, '/')
+                if parts.len() > 4 { return false }
                 let r0 = if parts.len() >= 1 { parts[0].trim() } else { "auto" }
-                let c0 = if parts.len() >= 2 { parts[1].trim() } else { "auto" }
-                let r1 = if parts.len() >= 3 { parts[2].trim() } else { "auto" }
-                let c1 = if parts.len() >= 4 { parts[3].trim() } else { "auto" }
+                let c0 = if parts.len() >= 2 { parts[1].trim() } else {
+                    if css_is_custom_ident_line(r0) { r0.clone() } else { "auto" }
+                }
+                let r1 = if parts.len() >= 3 { parts[2].trim() } else {
+                    if css_is_custom_ident_line(r0) { r0.clone() } else { "auto" }
+                }
+                let c1 = if parts.len() >= 4 { parts[3].trim() } else {
+                    if css_is_custom_ident_line(c0) { c0.clone() } else { "auto" }
+                }
                 style.grid_row = css_parse_grid_placement("${r0} / ${r1}")
                 style.grid_column = css_parse_grid_placement("${c0} / ${c1}")
                 style.grid_area = ""
@@ -10663,21 +11203,33 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         108 => { if css_parse_justify_items(v_lower) is .Some(js) { style.justify_self = js; true } else { false } }
         109 => {
             let toks = css_split_ws_tokens(v_lower)
-            if !toks.is_empty() {
-                style.align_items = css_parse_align_items_kw(toks[0], style.align_items)
-                let j = if toks.len() >= 2 { toks[1] } else { toks[0] }
-                if css_parse_justify_items(j) is .Some(ji) { style.justify_items = ji }
-                true
-            } else { false }
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let .Some(ai) = css_parse_align_items_opt(toks[0]) else { return false }
+            let j_tok = if toks.len() >= 2 { toks[1] } else { toks[0] }
+            let ji = if j_tok == "baseline" {
+                JustifyItems.Start
+            } else {
+                let .Some(jv) = css_parse_justify_items(j_tok) else { return false }
+                jv
+            }
+            style.align_items = ai
+            style.justify_items = ji
+            true
         }
         110 => {
             let toks = css_split_ws_tokens(v_lower)
-            if !toks.is_empty() {
-                style.align_self = css_parse_align_self_kw(toks[0], style.align_self)
-                let j = if toks.len() >= 2 { toks[1] } else { toks[0] }
-                if css_parse_justify_items(j) is .Some(js) { style.justify_self = js }
-                true
-            } else { false }
+            if toks.is_empty() || toks.len() > 2 { return false }
+            let .Some(as_v) = css_parse_align_self_opt(toks[0]) else { return false }
+            let j_tok = if toks.len() >= 2 { toks[1] } else { toks[0] }
+            let js = if j_tok == "baseline" {
+                JustifyItems.Start
+            } else {
+                let .Some(jv) = css_parse_justify_items(j_tok) else { return false }
+                jv
+            }
+            style.align_self = as_v
+            style.justify_self = js
+            true
         }
         111 => {
             match packed_str_idx(";left;right;none;inline-start;inline-end;footnote;", v_lower) {
@@ -10708,18 +11260,27 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         117 => { if css_pt(val, ctx) is .Some(v) { style.outline_offset = v; true } else { false } }
         118 => {
             if v_lower == "auto" { style.aspect_ratio = 0.0; true }
-            else if val.contains("/") {
-                let parts = css_split_top_level(val, '/')
-                if parts.len() >= 2 {
-                    if css_parse_f64(parts[0]) is .Some(num) {
-                        if css_parse_f64(parts[1]) is .Some(den) {
-                            if num > 0.0 && den > 0.0 { style.aspect_ratio = num / den; return true }
+            else {
+                // Support CSS Sizing 4 dual syntax: `auto <ratio>` / `<ratio> auto`
+                let r_str = v_lower.trim()
+                if r_str.starts_with("auto ") {
+                    r_str = css_slice(r_str, 5, r_str.len()).trim()
+                } else if r_str.ends_with(" auto") {
+                    r_str = css_slice(r_str, 0, r_str.len() - 5).trim()
+                }
+                if r_str.contains("/") {
+                    let parts = css_split_top_level(r_str, '/')
+                    if parts.len() == 2 {
+                        if css_parse_f64(parts[0]) is .Some(num) {
+                            if css_parse_f64(parts[1]) is .Some(den) {
+                                if num > 0.0 && den > 0.0 { style.aspect_ratio = num / den; return true }
+                            }
                         }
                     }
-                }
-                false
-            } else if css_parse_f64(v_lower) is .Some(ar) { if ar > 0.0 { style.aspect_ratio = ar; true } else { false } }
-            else { false }
+                    false
+                } else if css_parse_f64(r_str) is .Some(ar) { if ar > 0.0 { style.aspect_ratio = ar; true } else { false } }
+                else { false }
+            }
         }
         119 => {
             let idx = packed_str_idx(";fill;contain;cover;none;scale-down;", v_lower)
@@ -10922,9 +11483,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         167 => {
             let toks = css_split_ws_tokens(v_lower)
             if toks.is_empty() { return false }
+            let has_light = false
+            let has_dark = false
             for tk in toks {
                 if !packed_str_has(";normal;light;dark;only;", tk) { return false }
+                if tk == "light" { has_light = true }
+                if tk == "dark" { has_dark = true }
             }
+            style.color_scheme_dark = has_dark && !has_light
             true
         }
         168 | 169 => {
@@ -11130,6 +11696,85 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 _ => FontNumeric.Unsupported
             }
             true
+        }
+        188 | 189 => {
+            if v_lower == "none" {
+                style.border_image_gradient = .None
+                true
+            } else {
+                for tok in css_split_ws_tokens(val) {
+                    if css_parse_linear_gradient_with_current(tok, style.color, ctx) is .Some(lg) {
+                        style.border_image_gradient = .Some(lg)
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+        190 => {
+            if v_lower == "none" {
+                style.text_shadows = []
+                true
+            } else {
+                let shs = css_parse_box_shadows(val, style.color, ctx)
+                let clean: Vec<BoxShadow> = []
+                for sh in shs {
+                    if !sh.inset {
+                        clean.push(BoxShadow {
+                            offset_x: sh.offset_x
+                            offset_y: sh.offset_y
+                            blur: std.f64.max(0.0, sh.blur)
+                            spread: 0.0
+                            color: sh.color
+                            inset: false
+                        })
+                    }
+                }
+                style.text_shadows = move clean
+                true
+            }
+        }
+        191 => {
+            if v_lower == "none" {
+                style.text_decoration_skip_ink_none = true
+                true
+            } else if v_lower == "auto" || v_lower == "all" {
+                style.text_decoration_skip_ink_none = false
+                true
+            } else { false }
+        }
+        192 => {
+            if v_lower == "normal" {
+                style.font_features = []
+                true
+            } else {
+                let feats: Vec<(str, i32)> = []
+                for part in css_split_top_level(val, ',') {
+                    let toks = css_split_ws_tokens(part)
+                    if toks.is_empty() { continue }
+                    if css_parse_quoted_string_opt(toks[0]) is .Some(tag) {
+                        if tag.len() == 4u64 {
+                            let v: i32 = if toks.len() >= 2 {
+                                let tl = std.text.ascii_lower_str(toks[1])
+                                if tl == "on" { 1 }
+                                else if tl == "off" { 0 }
+                                else { css_parse_i32(tl) ?? 1 }
+                            } else {
+                                1
+                            }
+                            feats.push((tag, v))
+                        }
+                    }
+                }
+                for f in feats {
+                    if f.0 == "tnum" { style.numeric = if f.1 != 0 { FontNumeric.Tabular } else { FontNumeric.Normal } }
+                    else if f.0 == "liga" { style.ligatures = if f.1 != 0 { FontLigatures.Normal } else { FontLigatures.None } }
+                    else if f.0 == "smcp" { style.font_variant = if f.1 != 0 { FontVariant.SmallCaps } else { FontVariant.Normal } }
+                }
+                style.font_features = move feats
+                true
+            }
         }
         _ => false
     }
@@ -11417,6 +12062,15 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.text_transform = parent.text_transform
     s.text_indent = parent.text_indent
     s.text_indent_pct = parent.text_indent_pct
+    s.text_indent_hanging = parent.text_indent_hanging
+    s.text_indent_each_line = parent.text_indent_each_line
+    s.text_decoration_skip_ink_none = parent.text_decoration_skip_ink_none
+    if !parent.text_shadows.is_empty() {
+        s.text_shadows = parent.text_shadows.clone()
+    }
+    if !parent.font_features.is_empty() {
+        s.font_features = parent.font_features.clone()
+    }
     s.white_space = parent.white_space
     s.tab_size = parent.tab_size
     s.tab_size_is_length = parent.tab_size_is_length
@@ -11435,9 +12089,13 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     if !parent.list_style_custom.is_empty() {
         s.list_style_custom = parent.list_style_custom.clone()
     }
+    if !parent.list_style_custom_rule.is_empty() {
+        s.list_style_custom_rule = parent.list_style_custom_rule.clone()
+    }
     if !parent.list_style_image_url.is_empty() {
         s.list_style_image_url = parent.list_style_image_url.clone()
     }
+    s.color_scheme_dark = parent.color_scheme_dark
     s.accent_color = parent.accent_color
     s.border_collapse = parent.border_collapse
     s.border_spacing_h = parent.border_spacing_h
@@ -11537,7 +12195,88 @@ priv fn css_finalize_borders_and_outline(mut style: ComputedStyle) {
 }
 
 priv fn css_early_property(p: str) -> bool {
-    p == "font-size" || p == "font-family" || p == "color" || p == "direction"
+    p == "font-size" || p == "font-family" || p == "color" || p == "direction" || p == "color-scheme"
+}
+
+priv fn css_compute_filtered_style(
+    parent: ComputedStyle,
+    matched: [CssMatchedDecl],
+    rem_pt: f64,
+    rlh_pt: f64,
+    vw_pt: f64,
+    vh_pt: f64,
+    ua_only: bool,
+    max_tier: u8,
+    max_layer_rank: u32,
+) -> ComputedStyle {
+    let ua = css_inherit_from(parent)
+    let ctx_pre = CssEvalCtx {
+        em_pt: parent.font_size, rem_pt, vw_pt, vh_pt,
+        parent_font_size: parent.font_size, ch_pt: parent.font_size * 0.5,
+        lh_pt: parent.resolved_line_height(), rlh_pt
+    }
+    for i in 0..matched.len() {
+        let m = matched[i]
+        let ok = if ua_only {
+            m.priority_tier == 0 || m.priority_tier == 6
+        } else {
+            m.priority_tier < max_tier || (m.priority_tier == max_tier && m.layer_rank < max_layer_rank)
+        }
+        if !ok { continue }
+        if m.property == "color-scheme" {
+            let _ = css_apply_declaration(mut ua, parent, m.property, m.value, ctx_pre)
+        }
+    }
+    for i in 0..matched.len() {
+        let m = matched[i]
+        let ok = if ua_only {
+            m.priority_tier == 0 || m.priority_tier == 6
+        } else {
+            m.priority_tier < max_tier || (m.priority_tier == max_tier && m.layer_rank < max_layer_rank)
+        }
+        if !ok { continue }
+        let p = m.property
+        if p == "font" || (css_early_property(p) && p != "color-scheme") {
+            let _ = css_apply_declaration(mut ua, parent, p, m.value, ctx_pre)
+        }
+    }
+    let ch_mult = if css_is_monospace_family(ua.font_family.view_of()) { 0.6 } else { 0.5 }
+    let ctx_lh = CssEvalCtx {
+        em_pt: ua.font_size, rem_pt, vw_pt, vh_pt,
+        parent_font_size: parent.font_size, ch_pt: ua.font_size * ch_mult,
+        lh_pt: parent.resolved_line_height(), rlh_pt
+    }
+    for i in 0..matched.len() {
+        let m = matched[i]
+        let ok = if ua_only {
+            m.priority_tier == 0 || m.priority_tier == 6
+        } else {
+            m.priority_tier < max_tier || (m.priority_tier == max_tier && m.layer_rank < max_layer_rank)
+        }
+        if !ok { continue }
+        if m.property == "line-height" {
+            let _ = css_apply_declaration(mut ua, parent, "line-height", m.value, ctx_lh)
+        }
+    }
+    let ctx = CssEvalCtx {
+        em_pt: ua.font_size, rem_pt, vw_pt, vh_pt,
+        parent_font_size: parent.font_size, ch_pt: ua.font_size * ch_mult,
+        lh_pt: ua.resolved_line_height(), rlh_pt
+    }
+    for i in 0..matched.len() {
+        let m = matched[i]
+        let ok = if ua_only {
+            m.priority_tier == 0 || m.priority_tier == 6
+        } else {
+            m.priority_tier < max_tier || (m.priority_tier == max_tier && m.layer_rank < max_layer_rank)
+        }
+        if !ok { continue }
+        let p = m.property
+        if p.starts_with("--") || css_early_property(p) || p == "line-height" { continue }
+        let _ = css_apply_declaration(mut ua, parent, p, m.value, ctx)
+    }
+    css_finalize_borders_and_outline(mut ua)
+    ua
 }
 
 priv fn css_compute_ua_style(
@@ -11548,43 +12287,7 @@ priv fn css_compute_ua_style(
     vw_pt: f64,
     vh_pt: f64,
 ) -> ComputedStyle {
-    let ua = css_inherit_from(parent)
-    let ctx_pre = CssEvalCtx {
-        em_pt: parent.font_size, rem_pt, vw_pt, vh_pt,
-        parent_font_size: parent.font_size, ch_pt: parent.font_size * 0.5,
-        lh_pt: parent.resolved_line_height(), rlh_pt
-    }
-    for i in 0..matched.len() {
-        if matched[i].priority_tier != 0 && matched[i].priority_tier != 6 { continue }
-        let p = matched[i].property
-        if p == "font" || css_early_property(p) {
-            let _ = css_apply_declaration(mut ua, parent, p, matched[i].value, ctx_pre)
-        }
-    }
-    let ch_mult = if css_is_monospace_family(ua.font_family.view_of()) { 0.6 } else { 0.5 }
-    let ctx_lh = CssEvalCtx {
-        em_pt: ua.font_size, rem_pt, vw_pt, vh_pt,
-        parent_font_size: parent.font_size, ch_pt: ua.font_size * ch_mult,
-        lh_pt: parent.resolved_line_height(), rlh_pt
-    }
-    for i in 0..matched.len() {
-        if matched[i].priority_tier != 0 && matched[i].priority_tier != 6 { continue }
-        if matched[i].property == "line-height" {
-            let _ = css_apply_declaration(mut ua, parent, "line-height", matched[i].value, ctx_lh)
-        }
-    }
-    let ctx = CssEvalCtx {
-        em_pt: ua.font_size, rem_pt, vw_pt, vh_pt,
-        parent_font_size: parent.font_size, ch_pt: ua.font_size * ch_mult,
-        lh_pt: ua.resolved_line_height(), rlh_pt
-    }
-    for i in 0..matched.len() {
-        if matched[i].priority_tier != 0 && matched[i].priority_tier != 6 { continue }
-        let p = matched[i].property
-        if p.starts_with("--") || css_early_property(p) || p == "line-height" { continue }
-        let _ = css_apply_declaration(mut ua, parent, p, matched[i].value, ctx)
-    }
-    ua
+    css_compute_filtered_style(parent, matched, rem_pt, rlh_pt, vw_pt, vh_pt, true, 0u8, 0u32)
 }
 
 priv fn css_apply_all_early(mut style: ComputedStyle, parent: ComputedStyle, ua_opt: Option<ComputedStyle>, v_lower: str) {
@@ -11625,15 +12328,17 @@ priv fn css_apply_decl_with_revert_iacvt(
     matched: [CssMatchedDecl],
     prop: str,
     raw_val: str,
+    cur_tier: u8,
+    cur_layer_rank: u32,
     tree: DomTree,
     node_id: u32,
     node_props: CssNodePropStore,
     ctx: CssEvalCtx,
 ) {
     if !css_has_var_call(raw_val) {
-        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, raw_val, false, ctx)
+        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, raw_val, cur_tier, cur_layer_rank, false, ctx)
     } else if css_resolve_var_chain_opt(raw_val, tree, node_id, node_props) is .Some(val) {
-        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, true, ctx)
+        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, cur_tier, cur_layer_rank, true, ctx)
     } else {
         // CSS Custom Properties Level 1 §3: IACVT resets property to `unset`
         let _ = css_apply_declaration(mut style, parent, prop, "unset", ctx)
@@ -11648,10 +12353,13 @@ priv fn css_apply_resolved_decl(
     matched: [CssMatchedDecl],
     prop: str,
     val: str,
+    cur_tier: u8,
+    cur_layer_rank: u32,
     had_var: bool,
     ctx: CssEvalCtx,
 ) {
-    if std.text.eq_ignore_ascii_case(val.trim(), "revert") {
+    let v_tr = val.trim()
+    if std.text.eq_ignore_ascii_case(v_tr, "revert") {
         css_ensure_ua_style(mut ua_opt, parent, matched, ctx)
         let ua_s = ua_opt ?? css_inherit_from(parent)
         let is_rtl = style.direction == Direction.Rtl
@@ -11666,6 +12374,23 @@ priv fn css_apply_resolved_decl(
             style.unicode_bidi = saved_bidi
         } else {
             let _ = css_copy_single_prop_from(mut style, ua_s, rprop)
+        }
+        return
+    }
+    if std.text.eq_ignore_ascii_case(v_tr, "revert-layer") {
+        let rev_s = css_compute_filtered_style(parent, matched, ctx.rem_pt, ctx.rlh_pt, ctx.vw_pt, ctx.vh_pt, false, cur_tier, cur_layer_rank)
+        let is_rtl = style.direction == Direction.Rtl
+        let rprop = css_resolve_logical_prop(prop, is_rtl)
+        if rprop == "all" {
+            let saved_dir = style.direction
+            let saved_dir_auto = style.dir_auto
+            let saved_bidi = style.unicode_bidi
+            style = rev_s.clone()
+            style.direction = saved_dir
+            style.dir_auto = saved_dir_auto
+            style.unicode_bidi = saved_bidi
+        } else {
+            let _ = css_copy_single_prop_from(mut style, rev_s, rprop)
         }
         return
     }
@@ -11685,11 +12410,13 @@ priv fn css_apply_late_decl(
     mut lists: Vec<str>,
     prop: str,
     val: str,
+    cur_tier: u8,
+    cur_layer_rank: u32,
     had_var: bool,
     ctx: CssEvalCtx,
 ) {
     if css_defer_background_list(mut lists, prop, val) { return }
-    css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, had_var, ctx)
+    css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, cur_tier, cur_layer_rank, had_var, ctx)
 }
 
 // Whether a declaration may use the `ch` unit (a digit or '.' before "ch", or a var() that may
@@ -11932,6 +12659,12 @@ priv fn css_apply_matched_list(
         cqw_pt
         cqh_pt
     }
+    // Pass 2a-0: color-scheme first so `color: light-dark(...)` sees the element's own color-scheme!
+    for i in 0..matched.len() {
+        if matched[i].property == "color-scheme" {
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), matched[i].property, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
+        }
+    }
     for i in 0..matched.len() {
         let p = matched[i].property
         if p == "all" {
@@ -11941,11 +12674,46 @@ priv fn css_apply_matched_list(
                 .None => "unset"
             }
             if vl == "revert" { css_ensure_ua_style(mut ua_opt, parent, matched.view_of(), ctx_pre) }
-            if vl == "initial" || vl == "inherit" || vl == "unset" || vl == "revert" {
+            if vl == "revert-layer" {
+                let rl_s = css_compute_filtered_style(parent, matched.view_of(), rem_pt, rlh_pt, vw_pt, vh_pt, false, matched[i].priority_tier, matched[i].layer_rank)
+                css_apply_all_early(mut style, parent, .Some(rl_s), "revert")
+            } else if vl == "initial" || vl == "inherit" || vl == "unset" || vl == "revert" {
                 css_apply_all_early(mut style, parent, ua_opt, vl)
             }
-        } else if p == "font" || css_early_property(p) {
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx_pre)
+        } else if p == "font" || (css_early_property(p) && p != "color-scheme") {
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
+        }
+    }
+
+    // CSS Properties & Values Level 1: absolutize registered `<length>` custom properties against
+    // this element's resolved `font-size` so children inherit computed px/pt instead of raw `em`!
+    if defined_custom_props && !node_props.prop_defs.is_empty() {
+        if node_props.idx.lookup(node_id) is .Some(slot) {
+            let s_start = node_props.starts[slot.to_u64()].to_u64()
+            let s_len = node_props.lens[slot.to_u64()].to_u64()
+            let updated = false
+            let new_kv: Vec<str> = []
+            let ki2: u64 = 0
+            while ki2 + 1 < s_len {
+                let pk = node_props.kv[s_start + ki2].clone()
+                let pv = node_props.kv[s_start + ki2 + 1].clone()
+                if node_props.prop_defs.lookup(pk) is .Some(pdef) {
+                    if pdef.syntax.contains("<length>") || pdef.syntax.contains("<length-percentage>") {
+                        if parse_length_value_cq(pv, style.font_size, rem_pt, vw_pt, vh_pt, style.font_size * 0.5, style.resolved_line_height(), rlh_pt, cqw_pt, cqh_pt) is .Some(lv) {
+                            if lv.kind == LengthKind.Pt {
+                                pv = "${std.text.show(lv.value)}pt"
+                                updated = true
+                            }
+                        }
+                    }
+                }
+                new_kv.push(pk)
+                new_kv.push(pv)
+                ki2 += 2
+            }
+            if updated {
+                node_props.set(node_id, new_kv)
+            }
         }
     }
 
@@ -11976,14 +12744,14 @@ priv fn css_apply_matched_list(
     for i in 0..matched.len() {
         let p = matched[i].property
         if p == "line-height" {
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx_lh)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_lh)
         } else if p == "font" {
             let saved_fs = style.font_size
             let saved_ff = style.font_family.clone()
             let saved_fw = style.font_weight
             let saved_fst = style.font_style
             let saved_fv = style.font_variant
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx_lh)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_lh)
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.font_weight = saved_fw
@@ -12045,7 +12813,7 @@ priv fn css_apply_matched_list(
             let saved_lh = style.line_height
             let saved_lhm = style.line_height_is_mult
             let saved_lhn = style.line_height_is_normal
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx)
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.color = saved_col
@@ -12055,9 +12823,9 @@ priv fn css_apply_matched_list(
             continue
         }
         if !css_has_var_call(matched[i].value) {
-            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, matched[i].value, false, ctx)
+            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, false, ctx)
         } else if css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) is .Some(val) {
-            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, val, true, ctx)
+            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, val, matched[i].priority_tier, matched[i].layer_rank, true, ctx)
         } else {
             let _ = css_apply_declaration(mut style, parent, p, "unset", ctx)
         }
@@ -12302,7 +13070,7 @@ priv fn css_collect_presentational_decls(
         while ai < end && ai < tree.attrs.len() {
             let a = tree.attrs[ai]
             let aname: view str = tree.tag_pool[a.name_id.to_u64()]
-            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;hspace;vspace;nowrap;", aname)
+            let pid = packed_str_idx(";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;hspace;vspace;nowrap;face;", aname)
             if pid >= 0 {
                 let aval = tree.attr_value(ai)
                 match pid {
@@ -12313,13 +13081,25 @@ priv fn css_collect_presentational_decls(
                         else if dl == "ltr" { base.direction = Direction.Ltr; base.dir_auto = false; has_explicit_dir = true }
                         else if dl == "auto" { base.dir_auto = true; has_explicit_dir = true }
                     }
-                    2 => if tag == "ol" {
-                        match packed_str_idx(";a;A;i;I;1;", aval.trim()) {
+                    2 => if tag == "ol" || tag == "li" {
+                        match packed_str_idx(";a;A;i;I;1;disc;circle;square;none;", aval.trim()) {
                             0 => base.list_style_type = ListStyleType.LowerAlpha
                             1 => base.list_style_type = ListStyleType.UpperAlpha
                             2 => base.list_style_type = ListStyleType.LowerRoman
                             3 => base.list_style_type = ListStyleType.UpperRoman
                             4 => base.list_style_type = ListStyleType.Decimal
+                            5 => base.list_style_type = ListStyleType.Disc
+                            6 => base.list_style_type = ListStyleType.Circle
+                            7 => base.list_style_type = ListStyleType.Square
+                            8 => base.list_style_type = ListStyleType.None
+                            _ => {}
+                        }
+                    } else if tag == "ul" {
+                        match packed_str_idx(";disc;circle;square;none;", std.text.ascii_lower_str(aval.trim())) {
+                            0 => base.list_style_type = ListStyleType.Disc
+                            1 => base.list_style_type = ListStyleType.Circle
+                            2 => base.list_style_type = ListStyleType.Square
+                            3 => base.list_style_type = ListStyleType.None
                             _ => {}
                         }
                     }
@@ -12418,11 +13198,29 @@ priv fn css_collect_presentational_decls(
                         if css_parse_f64(raw) is .Some(sz) {
                             if sz > 0.0 { hr_size = .Some(sz) }
                         }
+                    } else if tag == "font" {
+                        let raw = aval.trim()
+                        if !raw.is_empty() {
+                            let rel = raw.starts_with("+") || raw.starts_with("-")
+                            let n_opt = css_parse_i32(raw)
+                            if n_opt is .Some(nv) {
+                                let idx = if rel { 3 + nv } else { nv }
+                                let clamped = if idx < 1 { 1 } else if idx > 7 { 7 } else { idx }
+                                let kw = match clamped {
+                                    1 => "x-small", 2 => "small", 3 => "medium", 4 => "large"
+                                    5 => "x-large", 6 => "xx-large", _ => "xxx-large"
+                                }
+                                css_push_pres_decl(mut matched, "font-size", kw, di); di += 1
+                            }
+                        }
                     }
                     11 => if tag == "hr" { hr_noshade = true }
                     12 => if tag == "hr" {
                         let cv = aval.trim()
                         if !cv.is_empty() { hr_color = cv }
+                    } else if tag == "font" {
+                        let cv = aval.trim()
+                        if !cv.is_empty() { css_push_pres_decl(mut matched, "color", cv, di); di += 1 }
                     }
                     13 => if tag == "table" {
                         // HTML Living Standard §15.3.9: table[rules] presentational hints (GH #91)
@@ -12469,6 +13267,10 @@ priv fn css_collect_presentational_decls(
                     }
                     20 => if tag == "td" || tag == "th" {
                         css_push_pres_decl(mut matched, "white-space", "nowrap", di); di += 1
+                    }
+                    21 => if tag == "font" {
+                        let fv = aval.trim()
+                        if !fv.is_empty() { css_push_pres_decl(mut matched, "font-family", fv, di); di += 1 }
                     }
                     _ => {}
                 }
@@ -13024,6 +13826,8 @@ priv fn css_compute_single_element(
             let inline_decls = parse_inline_declarations(st_v)
             for di in 0..inline_decls.len() {
                 let d = inline_decls[di].clone()
+                // CSS Cascade 5 §6.1 / Blink CascadePriority:
+                // inline `style="... !important"` beats all author stylesheet rules including `@layer !important`.
                 let tier: u8 = if d.important { 5 } else { 3 }
                 matched_main.push(CssMatchedDecl {
                     priority_tier: tier
@@ -13185,6 +13989,7 @@ pub struct CssStyleSession {
     pub more_rows: u32 = 0
     index: CssRuleIndex
     container_sheet: Option<Stylesheet>
+    counter_styles: Vec<CssCounterStyle> = []
     pub pool: StylePool
     pub node_style: Vec<u32>
     pub before_styles: Map<u32, u32>
@@ -13236,9 +14041,11 @@ pub fn CssStyleSession.new(stylesheet: Stylesheet, viewport_w: f64, viewport_h: 
     } else {
         .None
     }
+    let counter_styles = stylesheet.counter_styles.clone()
     CssStyleSession {
         index
         container_sheet
+        counter_styles
         pool: StylePool.new()
         node_style: []
         before_styles: Map.new()
@@ -13645,6 +14452,7 @@ pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
         footnote_call_styles: move s.footnote_call_styles
         footnote_marker_styles: move s.footnote_marker_styles
         container_sheet: move s.container_sheet
+        counter_styles: move s.counter_styles
         ch_faces: move s.ch_faces
     }
 }
@@ -13700,6 +14508,16 @@ pub fn restyle_subtree_for_containers(
     let matched_first_letter: Vec<CssMatchedDecl> = []
     let matched_footnote_call: Vec<CssMatchedDecl> = []
     let matched_footnote_marker: Vec<CssMatchedDecl> = []
+    let dummy_pool = styled.pool.clone()
+    let dummy_ns = styled.node_style.clone()
+    let dummy_bs: Map<u32, u32> = Map.new()
+    let dummy_as: Map<u32, u32> = Map.new()
+    let dummy_ms: Map<u32, u32> = Map.new()
+    let dummy_fls: Map<u32, u32> = Map.new()
+    let dummy_flts: Map<u32, u32> = Map.new()
+    let dummy_fcs: Map<u32, u32> = Map.new()
+    let dummy_fms: Map<u32, u32> = Map.new()
+    let empty_c: Vec<ActiveContainer> = []
     let ai = anc.len()
     while ai > 0 {
         ai -= 1
@@ -13713,17 +14531,7 @@ pub fn restyle_subtree_for_containers(
                 rlh_pt = st.resolved_line_height()
             }
             // Extract any custom properties declared on ancestor
-            let dummy_pool = styled.pool.clone()
-            let dummy_ns = styled.node_style.clone()
-            let dummy_bs: Map<u32, u32> = Map.new()
-            let dummy_as: Map<u32, u32> = Map.new()
-            let dummy_ms: Map<u32, u32> = Map.new()
-            let dummy_fls: Map<u32, u32> = Map.new()
-            let dummy_flts: Map<u32, u32> = Map.new()
-            let dummy_fcs: Map<u32, u32> = Map.new()
-            let dummy_fms: Map<u32, u32> = Map.new()
             let pid = if an.parent != DOM_NONE { an.parent } else { aid }
-            let empty_c: Vec<ActiveContainer> = []
             let _ = css_compute_single_element(
                 tree, dom, index, aid, pid, DOM_NONE, empty_c.view_of(),
                 mut rem_pt, mut rlh_pt, vw_pt, vh_pt,

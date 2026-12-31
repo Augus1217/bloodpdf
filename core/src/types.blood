@@ -533,6 +533,7 @@ pub enum LengthKind {
     FitContent
     FitContentBound
     Content
+    Stretch
 }
 
 // Linear length representation:
@@ -591,6 +592,10 @@ pub fn Length.content() -> Length {
     Length { kind: LengthKind.Content, value: 0.0, pct: 0.0 }
 }
 
+pub fn Length.stretch() -> Length {
+    Length { kind: LengthKind.Stretch, value: 0.0, pct: 0.0 }
+}
+
 pub fn Length.is_auto(l: Length) -> bool {
     l.kind == LengthKind.Auto
 }
@@ -605,6 +610,7 @@ pub fn Length.is_intrinsic(l: Length) -> bool {
         || l.kind == LengthKind.FitContent
         || l.kind == LengthKind.FitContentBound
         || l.kind == LengthKind.Content
+        || l.kind == LengthKind.Stretch
 }
 
 pub fn Length.resolve(l: Length, base: f64) -> f64 {
@@ -623,6 +629,7 @@ pub fn Length.resolve(l: Length, base: f64) -> f64 {
         LengthKind.FitContent => 0.0
         LengthKind.FitContentBound => 0.0
         LengthKind.Content => 0.0
+        LengthKind.Stretch => 0.0
     }
 }
 
@@ -638,6 +645,7 @@ pub fn Length.resolve_signed(l: Length, base: f64) -> f64 {
         LengthKind.FitContent => 0.0
         LengthKind.FitContentBound => 0.0
         LengthKind.Content => 0.0
+        LengthKind.Stretch => 0.0
     }
 }
 
@@ -657,6 +665,7 @@ pub fn Length.resolve_opt(l: Length, base: f64) -> Option<f64> {
         LengthKind.FitContent => .None
         LengthKind.FitContentBound => .None
         LengthKind.Content => .None
+        LengthKind.Stretch => .None
     }
 }
 
@@ -858,6 +867,8 @@ pub enum JustifyItems {
     Stretch
     Start
     End
+    Left
+    Right
     Center
     Auto
 }
@@ -1128,6 +1139,11 @@ pub enum ClipPathSpec {
         fill_rule: FillRule
         ref_box: ClipGeometryBox = ClipGeometryBox.BorderBox
     }
+    Path {
+        data: str
+        fill_rule: FillRule
+        ref_box: ClipGeometryBox = ClipGeometryBox.BorderBox
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -1212,6 +1228,13 @@ pub enum ListStyleType {
     LowerRoman
     UpperRoman
     LowerGreek
+    CjkDecimal
+    Armenian
+    Georgian
+    Hebrew
+    Hiragana
+    Katakana
+    ArabicIndic
     DisclosureOpen
     DisclosureClosed
     Custom
@@ -1240,6 +1263,8 @@ pub enum JustifyContent {
     FlexEnd
     Start
     End
+    Left
+    Right
     Center
     SpaceBetween
     SpaceAround
@@ -1334,6 +1359,7 @@ pub struct GridPlacement {
     pub end: i32 = 0
     pub start_name: str = ""
     pub end_name: str = ""
+    pub span_name: str = ""
 }
 
 pub fn GridPlacement.auto() -> GridPlacement {
@@ -1774,12 +1800,21 @@ pub struct FontFaceRule {
     pub src_bytes: Vec<u8>
 }
 
+pub struct CssCounterStyle {
+    pub name: str
+    pub system: str
+    pub symbols: Vec<str>
+    pub prefix: str
+    pub suffix: str
+}
+
 pub struct Stylesheet {
     pub rules: Vec<CssRule>
     pub page_rules: Vec<PageRule>
     pub font_faces: Vec<FontFaceRule>
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
+    pub counter_styles: Vec<CssCounterStyle> = []
     // Computed style of the root element (<html>), once styles are computed: the page
     // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
     // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)
@@ -1918,6 +1953,8 @@ pub struct ComputedStyle {
     pub column_gap: f64
     pub row_gap_pct: f64 = 0.0
     pub column_gap_pct: f64 = 0.0
+    pub row_gap_set: bool = false
+    pub column_gap_set: bool = false
 
     pub grid_template_columns: Vec<GridTrackSize>
     pub grid_template_rows: Vec<GridTrackSize>
@@ -2019,6 +2056,14 @@ pub struct ComputedStyle {
     pub bookmark_level: i8 = -1i8
     pub bookmark_label: Vec<ContentToken> = []
     pub bookmark_state_closed: bool = false
+    pub color_scheme_dark: bool = false
+    pub list_style_custom_rule: str = ""
+    pub border_image_gradient: Option<LinearGradient> = .None
+    pub text_shadows: Vec<BoxShadow> = []
+    pub text_indent_hanging: bool = false
+    pub text_indent_each_line: bool = false
+    pub text_decoration_skip_ink_none: bool = false
+    pub font_features: Vec<(str, i32)> = []
 }
 
 pub const Z_INDEX_AUTO: i32 = -2_000_000_000i32
@@ -2232,6 +2277,7 @@ priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
         LengthKind.FitContent => 7
         LengthKind.FitContentBound => 8
         LengthKind.Content => 9
+        LengthKind.Stretch => 10
     }
     let h1 = fnv_mix_u64(h, k)
     let h2 = fnv_mix_f64(h1, l.value)
@@ -2551,7 +2597,20 @@ priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
             }
             _ => false
         }
+        ClipPathSpec.Path { data, fill_rule, ref_box } => match b {
+            ClipPathSpec.Path { data: bd, fill_rule: bf, ref_box: brb } =>
+                ref_box == brb && fill_rule == bf && data == bd
+            _ => false
+        }
     }
+}
+
+priv fn font_features_eq(a: [(str, i32)], b: [(str, i32)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+    }
+    true
 }
 
 priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
@@ -2651,6 +2710,7 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || !len_eq(a.flex_basis, b.flex_basis) || a.order != b.order
         || a.row_gap != b.row_gap || a.column_gap != b.column_gap
         || a.row_gap_pct != b.row_gap_pct || a.column_gap_pct != b.column_gap_pct
+        || a.row_gap_set != b.row_gap_set || a.column_gap_set != b.column_gap_set
         || a.grid_column != b.grid_column || a.grid_row != b.grid_row
     {
         return false
@@ -2765,6 +2825,12 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         && a.bookmark_level == b.bookmark_level
         && a.bookmark_state_closed == b.bookmark_state_closed
         && content_vec_eq(a.bookmark_label.view_of(), b.bookmark_label.view_of())
+        && opt_lin_grad_eq(a.border_image_gradient, b.border_image_gradient)
+        && shadows_eq(a.text_shadows.view_of(), b.text_shadows.view_of())
+        && a.text_indent_hanging == b.text_indent_hanging
+        && a.text_indent_each_line == b.text_indent_each_line
+        && a.text_decoration_skip_ink_none == b.text_decoration_skip_ink_none
+        && font_features_eq(a.font_features.view_of(), b.font_features.view_of())
 }
 
 priv fn computed_style_hash(s: ComputedStyle) -> u64 {
@@ -2849,6 +2915,14 @@ priv fn computed_style_hash(s: ComputedStyle) -> u64 {
             | (if s.bookmark_state_closed { 1u64 } else { 0u64 })
             | (s.bookmark_label.len() << 1))
     }
+    if s.border_image_gradient.is_some() { h = fnv_mix_u64(h, 0x515u64) }
+    if !s.text_shadows.is_empty() { h = fnv_mix_u64(h, s.text_shadows.len() * 41u64 + 3u64) }
+    if s.text_indent_hanging || s.text_indent_each_line || s.text_decoration_skip_ink_none {
+        h = fnv_mix_u64(h, (if s.text_indent_hanging { 1u64 } else { 0u64 })
+            | (if s.text_indent_each_line { 2u64 } else { 0u64 })
+            | (if s.text_decoration_skip_ink_none { 4u64 } else { 0u64 }))
+    }
+    if !s.font_features.is_empty() { h = fnv_mix_u64(h, s.font_features.len() * 53u64 + 11u64) }
     h
 }
 

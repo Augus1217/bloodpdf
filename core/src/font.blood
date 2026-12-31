@@ -340,6 +340,7 @@ pub struct ParsedTrueType {
     pub kern_subtables: Vec<KernSubtableRef>
     pub gpos_subtables: Vec<GposSubtableRef>
     pub gsub_ligas: Vec<GsubLigaEntry>
+    pub gsub_ligas3: Vec<(u32, u16, u16)> = []
     /// ASCII glyphs after the font's 'tnum' feature, 0 where it changes nothing. Empty without the feature.
     pub tnum_gid: Vec<u16> = []
     pub gpos_mark_refs: Vec<GposMarkRef>
@@ -1243,6 +1244,72 @@ priv fn font_sort_u64(mut a: Vec<u64>) {
     }
 }
 
+priv fn font_parse_gsub_liga3(
+    b: [u8],
+    rec: TtfTableRecord,
+    num_glyphs: u64,
+) -> Vec<(u32, u16, u16)> {
+    let out: Vec<(u32, u16, u16)> = []
+    let .Some((fl_off, ll_off, total_lookups, end)) = ot_table_header(b, rec) else { return out }
+    let liga_tags: [u32; 1] = [font_tag(108, 105, 103, 97)] // 'liga'
+    let liga_lookups = font_collect_ot_lookups(b, fl_off, end, liga_tags)
+    if liga_lookups.is_empty() { return out }
+    for ki in 0..liga_lookups.len() {
+        let lidx = liga_lookups[ki].0.to_u64()
+        if lidx >= total_lookups { continue }
+        let lo = ll_off + font_u16_be(b, ll_off + 2 + lidx * 2).to_u64()
+        if lo + 6 > end { continue }
+        let ltype = font_u16_be(b, lo)
+        let sub_count = font_u16_be(b, lo + 4).to_u64()
+        if lo + 6 + sub_count * 2 > end { continue }
+        for si in 0..sub_count {
+            let (eff_type, so) = ot_unwrap_ext(b, end, 7u16, ltype, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
+            if eff_type != 4 || so + 6 > end || font_u16_be(b, so) != 1 { continue }
+            let cov_off = so + font_u16_be(b, so + 2).to_u64()
+            let set_count = font_u16_be(b, so + 4).to_u64()
+            if so + 6 + set_count * 2 > end { continue }
+            let cov_glyphs = gpos_coverage_glyph_list(b, cov_off, end)
+            let limit = if set_count < cov_glyphs.len() { set_count } else { cov_glyphs.len() }
+            for ci in 0..limit {
+                let g1 = cov_glyphs[ci]
+                let lso = so + font_u16_be(b, so + 6 + ci * 2).to_u64()
+                if lso + 2 > end { continue }
+                let lig_count = font_u16_be(b, lso).to_u64()
+                if lso + 2 + lig_count * 2 > end { continue }
+                for lj in 0..lig_count {
+                    let ligo = lso + font_u16_be(b, lso + 2 + lj * 2).to_u64()
+                    if ligo + 8 > end { continue }
+                    let lig_gid = font_u16_be(b, ligo)
+                    let comp_count = font_u16_be(b, ligo + 2)
+                    if comp_count == 3 {
+                        let g2 = font_u16_be(b, ligo + 4)
+                        let g3 = font_u16_be(b, ligo + 6)
+                        if g1.to_u64() < num_glyphs && g2.to_u64() < num_glyphs
+                            && g3.to_u64() < num_glyphs && lig_gid.to_u64() < num_glyphs
+                        {
+                            let key12 = (g1.to_u32() << 16) | g2.to_u32()
+                            let exists = for ex in out {
+                                if ex.0 == key12 && ex.1 == g3 { break true }
+                            } else { false }
+                            if !exists { out.push((key12, g3, lig_gid)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn font_lookup_gsub_liga3(entries: [(u32, u16, u16)], key12: u32, g3: u16) -> Option<u16> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key12 && entries[i].1 == g3 {
+            return .Some(entries[i].2)
+        }
+    }
+    .None
+}
+
 priv fn font_lookup_gsub_liga(entries: [GsubLigaEntry], key: u32) -> Option<GsubLigaEntry> {
     let lo: u64 = 0
     let hi: u64 = entries.len()
@@ -1709,9 +1776,9 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         font_parse_gpos_marks(b, gr, ng)
     } else { ([], []) }
     let gsub_opt = font_find_table(tv, font_tag(71, 83, 85, 66))
-    let (gsub_offset, gsub_length, gsub_ligas): (u32, u32, Vec<GsubLigaEntry>) = if gsub_opt is .Some(gr) {
-        (gr.offset, gr.length, font_parse_gsub_liga(b, gr, hm_off, nhm, ng))
-    } else { (0u32, 0u32, []) }
+    let (gsub_offset, gsub_length, gsub_ligas, gsub_ligas3): (u32, u32, Vec<GsubLigaEntry>, Vec<(u32, u16, u16)>) = if gsub_opt is .Some(gr) {
+        (gr.offset, gr.length, font_parse_gsub_liga(b, gr, hm_off, nhm, ng), font_parse_gsub_liga3(b, gr, ng))
+    } else { (0u32, 0u32, [], []) }
     let (gdef_offset, gdef_length): (u32, u32) =
         if font_find_table(tv, font_tag(71, 68, 69, 70)) is .Some(gd) { (gd.offset, gd.length) } else { (0u32, 0u32) }
     let is_variable = font_find_table(tv, font_tag(102, 118, 97, 114)).is_some() // fvar
@@ -1774,6 +1841,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         kern_subtables
         gpos_subtables
         gsub_ligas
+        gsub_ligas3
         gpos_mark_refs
         ascii_gid: []
         ascii_adv: []
@@ -6083,10 +6151,23 @@ pub fn FontRegistry.measure_text(
                 let (cp2, after2) = font_next_utf8_cp(text, next_pos)
                 let g2 = ttf_cmap_lookup(entry.ttf, cp2)
                 let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
-                    cur_gid = ent.lig_gid
-                    cur_ascii = 0u8
-                    advance_pos = after2
+                let matched3 = false
+                if after2 < n && !entry.ttf.gsub_ligas3.is_empty() {
+                    let (cp3, after3) = font_next_utf8_cp(text, after2)
+                    let g3 = ttf_cmap_lookup(entry.ttf, cp3)
+                    if font_lookup_gsub_liga3(entry.ttf.gsub_ligas3.view_of(), lkey, g3) is .Some(lg3) {
+                        cur_gid = lg3
+                        cur_ascii = 0u8
+                        advance_pos = after3
+                        matched3 = true
+                    }
+                }
+                if !matched3 {
+                    if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                        cur_gid = ent.lig_gid
+                        cur_ascii = 0u8
+                        advance_pos = after2
+                    }
                 }
             }
             if tabular && advance_pos == next_pos {
@@ -6737,12 +6818,29 @@ pub fn FontRegistry.shape_run_into(
                     let (cp2, after2) = font_next_utf8_cp(text, next_pos)
                     let g2 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp2)
                     let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                    if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
-                        cur_orig_gid = ent.lig_gid
-                        to_uni_cp = font_liga_to_unicode_cp(cp, cp2)
-                        cur_ascii = 0u8
-                        advance_pos = after2
-                        is_liga = true
+                    let matched3 = false
+                    if after2 < n && !reg.ttfs[idx].ttf.gsub_ligas3.is_empty() {
+                        let (cp3, after3) = font_next_utf8_cp(text, after2)
+                        let g3 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp3)
+                        if font_lookup_gsub_liga3(reg.ttfs[idx].ttf.gsub_ligas3.view_of(), lkey, g3) is .Some(lg3) {
+                            cur_orig_gid = lg3
+                            to_uni_cp = if cp == 102 && cp2 == 102 && cp3 == 105 { 0xFB03u32 }
+                                else if cp == 102 && cp2 == 102 && cp3 == 108 { 0xFB04u32 }
+                                else { cp }
+                            cur_ascii = 0u8
+                            advance_pos = after3
+                            is_liga = true
+                            matched3 = true
+                        }
+                    }
+                    if !matched3 {
+                        if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                            cur_orig_gid = ent.lig_gid
+                            to_uni_cp = font_liga_to_unicode_cp(cp, cp2)
+                            cur_ascii = 0u8
+                            advance_pos = after2
+                            is_liga = true
+                        }
                     }
                 }
                 if tabular && !is_liga {
