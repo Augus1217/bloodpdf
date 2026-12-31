@@ -32,6 +32,8 @@ pub const BOX_FLAG_SPLIT: u8 = 128u8
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
     reported_rows: u64 = 0u64
+    // Rows below this index may have lost their cells, so they can't be laid out again
+    dropped_rows: u64 = 0u64
     col_x: Vec<f64>
     col_w: Vec<f64>
     pre_collapse_col_w: Vec<f64> = []
@@ -50,6 +52,7 @@ pub struct LazyTableSection {
     base_avail_w: f64 = 0.0
     table_is_pct_w: bool = false
     table_min_h: f64 = 0.0
+    table_own_min_h: f64 = 0.0
     table_break_inside_avoid: bool = false
     spacing_h: f64
     spacing_v: f64
@@ -6028,20 +6031,38 @@ priv fn push_text_atoms_impl(
 }
 
 priv fn push_fixed_box_from_pending(mut state: LayoutState, mut fonts: FontRegistry, pa: PendingAbs, cb_is_rtl: bool) -> () {
-    let fb = position_absolute_box(
-        mut state,
-        mut fonts,
-        pa.node_id,
-        state.initial_cb,
-        pa.href,
-        [],
-        cb_is_rtl,
-        pa.has_static,
-        pa.static_x,
-        pa.static_y,
-        pa.align_bias_x,
-        pa.align_bias_y,
-    )
+    let fb = if pa.is_pseudo {
+        position_absolute_pseudo_box(
+            mut state,
+            mut fonts,
+            pa.ps_sid,
+            state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id,
+            pa.ps_text,
+            state.initial_cb,
+            pa.href,
+            cb_is_rtl,
+            pa.has_static,
+            pa.static_x,
+            pa.static_y,
+            pa.align_bias_x,
+            pa.align_bias_y,
+        )
+    } else {
+        position_absolute_box(
+            mut state,
+            mut fonts,
+            pa.node_id,
+            state.initial_cb,
+            pa.href,
+            [],
+            cb_is_rtl,
+            pa.has_static,
+            pa.static_x,
+            pa.static_y,
+            pa.align_bias_x,
+            pa.align_bias_y,
+        )
+    }
     push_box(mut state.fixed_boxes, move fb)
 }
 
@@ -8437,7 +8458,11 @@ priv fn place_oof_in_inline_spans(mut state: LayoutState, mut fonts: FontRegistr
                 }
             }
             if matched_rect is .Some((pr, is_r)) {
-                let fb = position_absolute_box(mut state, mut fonts, pf.node_id, pr, pf.href, line_boxes.view_of(), is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                let fb = if pf.is_pseudo {
+                    position_absolute_pseudo_box(mut state, mut fonts, pf.ps_sid, state.dom.nodes[pf.node_id.to_u64()].pdf_tag_id, pf.ps_text, pr, pf.href, is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                } else {
+                    position_absolute_box(mut state, mut fonts, pf.node_id, pr, pf.href, line_boxes.view_of(), is_r, pf.has_static, pf.static_x, pf.static_y, pf.align_bias_x, pf.align_bias_y)
+                }
                 push_box(mut line_boxes, move fb)
             } else {
                 vpush_pending_abs(mut kept_fix, move pf)
@@ -11602,11 +11627,16 @@ priv fn position_absolute_pseudo_box(
 // positioned ancestor (like an absolute element) and return true.
 priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href: str) -> bool {
     let ps = state.styled.pool.styles[ps_sid.to_u64()].clone()
-    if ps.position != Position.Absolute || !ps.has_content || ps.display == Display.None {
+    if (ps.position != Position.Absolute && ps.position != Position.Fixed) || !ps.has_content || ps.display == Display.None {
         return false
     }
     let txt = eval_pseudo_content_with_state(mut state, ps, ps.content.view_of(), node_id)
-    vpush_pending_abs(mut state.pending_abs, PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt })
+    let pa = PendingAbs { node_id, href: href.clone(), is_pseudo: true, ps_sid, ps_text: move txt }
+    if ps.position == Position.Fixed {
+        vpush_pending_abs(mut state.pending_fixed, move pa)
+    } else {
+        vpush_pending_abs(mut state.pending_abs, move pa)
+    }
     true
 }
 
@@ -13428,11 +13458,12 @@ priv fn compute_block_setup(
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
 
+    let is_cell = is_table_cell_node(state.dom, node_id, s)
     let child_avail_h = if forced_outer_h is .Some(fh) {
         std.f64.max(0.0, fh - v_chrome)
-    } else if s.height.resolve_opt(avail_h) is .Some(hh) {
+    } else if !is_cell && s.height.resolve_opt(avail_h) is .Some(hh) {
         clamp_content_height(s, to_content_h(s, hh, pad, border), avail_h, pad, border)
-    } else if aspect_ratio_raw_h(s, cw, pad, border).is_some() {
+    } else if !is_cell && aspect_ratio_raw_h(s, cw, pad, border).is_some() {
         clamp_content_height(s, aspect_ratio_content_h(s, cw, pad, border), avail_h, pad, border)
     } else {
         -1.0
@@ -13467,7 +13498,6 @@ priv fn compute_block_setup(
 
     let has_before = state.styled.before_style_id(node_id).is_some() || state.active_footnote_marker_node == node_id
     let has_after = state.styled.after_style_id(node_id).is_some()
-    let is_cell = is_table_cell_node(state.dom, node_id, s)
     let is_body_or_cell = tag == "body" || is_cell
     let non_body_bfc = s.display == Display.FlowRoot
         || style_is_scroll_container(s)
@@ -23537,6 +23567,12 @@ priv fn layout_table_box_from_children(
             state.lazy_sections[li].base_avail_w = avail_w
             state.lazy_sections[li].table_is_pct_w = table_is_pct_w
             state.lazy_sections[li].table_min_h = tbl_min_ch
+            // Without the height of the rows, which is only an estimate here
+            let own_min_h = resolve_block_final_ch(true, tbl_st_h, 0.0, final_cw, avail_h, eff_pad, tbl_eff_bdr, false)
+            let sec_st = state.styled.pool.styles[state.lazy_sections[li].sec_sid.to_u64()]
+            let sec_min_h = resolve_block_final_ch(true, sec_st, 0.0, final_cw, -1.0, EdgeValues.zero(), EdgeValues.zero(), false)
+            let rest_h = pre_bot_ch - lazy_section_estimate(state.lazy_sections[li].rows.len())
+            state.lazy_sections[li].table_own_min_h = if sec_min_h > 0.0 { std.f64.max(own_min_h, sec_min_h + rest_h) } else { own_min_h }
             state.lazy_sections[li].table_break_inside_avoid = table_break_inside_avoid
             for ci in 0..col_spans.len() {
                 state.lazy_sections[li].col_spans.push(col_spans[ci])
@@ -25068,6 +25104,56 @@ priv fn layout_table_row_cells(
     (move cells_out, cur_rh)
 }
 
+priv fn stretch_table_cell_pct_children(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    mut cbox: LayoutBox,
+    target_h: f64,
+) -> () {
+    let csid = cbox.style_id.to_u64()
+    if csid >= state.styled.pool.styles.len() || cbox.children.is_empty() {
+        return
+    }
+    let cst = state.styled.pool.styles[csid]
+    if cst.display == Display.Flex || cst.display == Display.InlineFlex
+        || cst.display == Display.Grid || cst.display == Display.InlineGrid
+    {
+        return
+    }
+    if cst.height.is_auto() && cst.min_height.is_auto() {
+        return
+    }
+    let ce = state.edges.edges[cbox.edges_id.to_u64()]
+    let cell_ch = std.f64.max(0.0, target_h - ce.border.top - ce.border.bottom - ce.padding.top - ce.padding.bottom)
+    if cell_ch <= 0.0 {
+        return
+    }
+    let max_grow = 0.0
+    for child in mut cbox.children {
+        let ch_sid = child.style_id.to_u64()
+        if ch_sid >= state.styled.pool.styles.len() { continue }
+        let cs = state.styled.pool.styles[ch_sid]
+        if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.float != FloatKind.None { continue }
+        if !length_has_pct(cs.height) { continue }
+        let ch_e = state.edges.edges[child.edges_id.to_u64()]
+        let ch_v = ch_e.padding.top + ch_e.padding.bottom + ch_e.border.top + ch_e.border.bottom
+        let h_raw = cs.height.resolve(cell_ch)
+        let new_h = clamp_content_height(cs, to_content_h(cs, h_raw, ch_e.padding, ch_e.border), cell_ch, ch_e.padding, ch_e.border) + ch_v
+        if new_h > child.rect.h + 0.01 {
+            let grow = new_h - child.rect.h
+            stretch_box_height(mut state, mut fonts, mut child, new_h)
+            max_grow = std.f64.max(max_grow, grow)
+        }
+    }
+    if max_grow > 0.0 {
+        let grown_h = std.f64.min(target_h, cbox.rect.h + max_grow)
+        if grown_h > cbox.rect.h {
+            cbox.rect.h = grown_h
+            attach_bg_image(mut state, mut fonts, mut cbox)
+        }
+    }
+}
+
 priv fn place_aligned_table_cell(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -25081,6 +25167,9 @@ priv fn place_aligned_table_cell(
 ) -> () {
     let c0 = cell.col.to_u64()
     let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
+    if !cell.is_anon {
+        stretch_table_cell_pct_children(mut state, mut fonts, mut cbox, target_h)
+    }
     expand_cell_box_height(mut state, mut fonts, mut cbox, cell.vertical_align, std.f64.max(0.0, target_h - cbox.rect.h))
     let x_idx = if is_rtl { (if end_c > 0u64 { end_c - 1u64 } else { 0u64 }) } else { c0 }
     let cell_x = if x_idx < col_x.len() { col_x[x_idx] } else { 0.0 }
@@ -25433,8 +25522,18 @@ pub fn lazy_table_row_group_len(lazy: LazyTableContext, sec_idx: u64, ri: u64) -
     lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri) - ri
 }
 
-pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
-    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].table_min_h } else { 0.0 }
+// Whether the row `ri` and the rows after it still have their cells.
+pub fn lazy_table_has_rows_from(lazy: LazyTableContext, sec_idx: u64, ri: u64) -> bool {
+    ri >= lazy.sections[sec_idx].dropped_rows
+}
+
+priv fn lazy_section_estimate(rows: u64) -> f64 {
+    rows.to_f64() * 20.0
+}
+
+pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64, own: bool) -> f64 {
+    if sec_idx >= lazy.sections.len() { return 0.0 }
+    if own { lazy.sections[sec_idx].table_own_min_h } else { lazy.sections[sec_idx].table_min_h }
 }
 
 pub fn lazy_table_break_inside_avoid(lazy: LazyTableContext, sec_idx: u64) -> bool {
@@ -25834,6 +25933,7 @@ pub fn layout_lazy_table_rows_for_page(
             }
             if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
                 lazy.sections[sec_idx].rows[ri - 2u64].cells = []
+                lazy.sections[sec_idx].dropped_rows = ri - 1u64
             }
             let brk_after = state.styled.pool.styles[row_box.style_id.to_u64()].break_after
             let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
@@ -25870,6 +25970,7 @@ pub fn layout_lazy_table_row(
     let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
     if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
         lazy.sections[sec_idx].rows[ri - 2u64].cells = []
+        lazy.sections[sec_idx].dropped_rows = ri - 1u64
     }
     layout_state_back_to_lazy_ctx(
         move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
@@ -26157,6 +26258,7 @@ pub fn lazy_table_load_streaming_batch(
         lazy.sections[sec_idx].anon_pool = move anon_pool
         lazy.sections[sec_idx].batch_collapsed_grid = .None
         lazy.sections[sec_idx].reported_rows = 0u64
+        lazy.sections[sec_idx].dropped_rows = 0u64
     }
     lazy.dom = move dom
     lazy.node_style = move node_style
@@ -26668,7 +26770,7 @@ priv fn layout_table_section(
             row_x
             tbody_bg
         })
-        let est_h = n_rows.to_f64() * 20.0
+        let est_h = lazy_section_estimate(n_rows)
         let placeholder = make_layout_box(
             BoxKind.TableBodyGroup,
             Rect { x: row_x, y: 0.0, w: table_w, h: est_h },

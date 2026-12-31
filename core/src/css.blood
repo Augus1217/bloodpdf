@@ -2637,6 +2637,11 @@ priv struct CssNodePropStore {
     lens: Vec<u32>
     kv: Vec<str>
     prop_defs: Vec<CssPropertyDef>
+    // While a pseudo-element is styled, the store holds its custom properties in place of its
+    // element's: those of the element, that it inherits from
+    element_kv: Option<Vec<str>> = .None
+    // Or, if it sets none, the element's, without the registered ones that don't inherit
+    only_inherited: bool = false
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
@@ -2644,8 +2649,13 @@ priv fn CssNodePropStore.new() -> CssNodePropStore {
 }
 
 priv fn CssNodePropStore.lookup_def(st: CssNodePropStore, name: str) -> Option<CssPropertyDef> {
+    // Registered names often share a long prefix, so most are told apart by their last byte.
+    let n = name.len()
+    if n == 0 { return .None }
+    let last = name.byte(n - 1)
     for i in 0..st.prop_defs.len() {
-        if st.prop_defs[i].name == name { return .Some(st.prop_defs[i].clone()) }
+        let d = st.prop_defs[i]
+        if d.name.len() == n && d.name.byte(n - 1) == last && d.name == name { return .Some(d.clone()) }
     }
     .None
 }
@@ -2794,7 +2804,7 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
     }
     if node_props.lookup_def(name) is .Some(def) {
         if !def.inherits {
-            if node_props.get_own(node_id, name) is .Some(s) {
+            if !node_props.only_inherited && node_props.get_own(node_id, name) is .Some(s) {
                 if s != "__css_invalid_var__" {
                     return .Some(s)
                 }
@@ -2983,7 +2993,14 @@ priv fn css_resolve_var_core(
                 let resolved_opt: Option<str> = if found_opt is .Some(found) {
                     let next_vis = visited.clone()
                     next_vis.push(var_name.clone())
-                    css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    let res = css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    // The value can turn out to be a keyword, from a fallback.
+                    if node_id != DOM_NONE && css_has_var_call(found) && res is .Some(val) {
+                        let v = css_custom_prop_keyword_value(nodes, node_id, node_props, var_name, val)
+                        if v == "__css_invalid_var__" { .None } else { .Some(v) }
+                    } else {
+                        res
+                    }
                 } else {
                     .None
                 }
@@ -3772,7 +3789,7 @@ priv fn css_supports_decl(prop: str, raw_val: str) -> bool {
         return packed_str_has(";normal;tabular-nums;inherit;initial;unset;", v)
     }
     let known = css_decl_prop_id(p) >= 0 || packed_str_has(CSS_BDR_PROPS, p)
-        || packed_str_has(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;background-clip;-webkit-background-clip;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;anchor-name;all;", p)
+        || packed_str_has(";inline-size;block-size;min-inline-size;max-inline-size;min-block-size;max-block-size;background-clip;-webkit-background-clip;box-decoration-break;-webkit-box-decoration-break;text-underline-offset;anchor-name;text-wrap;text-wrap-mode;all;", p)
     if !known { return false }
     if css_has_var_call(val) || v == "inherit" || v == "initial" || v == "unset" || v == "revert" || v == "revert-layer" {
         return true
@@ -4405,7 +4422,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     let page_color = Color.black()
     let pctx0 = CssEvalCtx { em_pt: root_fs, rem_pt: root_fs, parent_font_size: root_fs, vw_pt, vh_pt, ch_pt: root_fs * 0.5 }
     for d_raw in decls {
-        if packed_str_has(";font;font-size;font-weight;font-style;font-family;font-variant;font-variant-ligatures;font-variant-numeric;line-height;color;letter-spacing;word-spacing;white-space;text-transform;direction;", d_raw.property) {
+        if packed_str_has(";font;font-size;font-weight;font-style;font-family;font-variant;font-variant-ligatures;font-variant-numeric;line-height;color;letter-spacing;word-spacing;white-space;text-wrap;text-wrap-mode;text-transform;direction;", d_raw.property) {
             page_inherited.push(d_raw.clone())
         }
         if d_raw.property == "font-size" {
@@ -4703,10 +4720,24 @@ priv fn css_extract_url(src_val: str, data_only: bool) -> str {
     fallback
 }
 
+priv fn css_parse_font_face_weight_tok(tok: str) -> Option<u16> {
+    let t = std.text.ascii_lower_str(tok.trim())
+    if t == "normal" { return .Some(400u16) }
+    if t == "bold" { return .Some(700u16) }
+    if css_parse_f64(t) is .Some(n) {
+        if n >= 1.0 && n <= 1000.0 {
+            let clamped = if n < 100.0 { 100u16 } else if n > 900.0 { 900u16 } else { (n + 0.5).to_u16() }
+            return .Some(clamped)
+        }
+    }
+    .None
+}
+
 priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
     let decls = parse_inline_declarations(body)
     let family: str = ""
     let weight: u16 = 400
+    let weight_max: u16 = 400
     let style = FontStyle.Normal
     let stretch: f64 = 100.0
     let src_data_uri: str = ""
@@ -4715,7 +4746,25 @@ priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
         if d.property == "font-family" {
             family = css_strip_quotes(d.value)
         } else if d.property == "font-weight" {
-            weight = css_parse_font_weight(d.value, 400)
+            let toks = css_split_ws_tokens(d.value)
+            if toks.len() == 1u64 {
+                if std.text.ascii_lower_str(toks[0].trim()) == "auto" {
+                    weight = 400u16
+                    weight_max = 400u16
+                } else if css_parse_font_face_weight_tok(toks[0]) is .Some(w) {
+                    weight = w
+                    weight_max = w
+                }
+            } else if toks.len() == 2u64 {
+                if css_parse_font_face_weight_tok(toks[0]) is .Some(w1) {
+                    if css_parse_font_face_weight_tok(toks[1]) is .Some(w2) {
+                        if w1 <= w2 {
+                            weight = w1
+                            weight_max = w2
+                        }
+                    }
+                }
+            }
         } else if d.property == "font-style" {
             if css_parse_font_style(d.value) is .Some(fs) {
                 style = fs
@@ -4742,6 +4791,7 @@ priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
     .Some(FontFaceRule {
         family
         weight
+        weight_max
         style
         stretch
         src_data_uri
@@ -8871,7 +8921,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 priv const CSS_INHERITED_MASK: [u64; 4] = [0x01fff80000000040u64, 0x0400000000000fefu64, 0x08003808220180c4u64, 0x0000000000000000u64]
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    prop == "text-underline-offset" || css_decl_mask_has(CSS_INHERITED_MASK, css_decl_prop_id(prop))
+    prop == "text-underline-offset"
+        || prop == "text-wrap"
+        || prop == "text-wrap-mode"
+        || css_decl_mask_has(CSS_INHERITED_MASK, css_decl_prop_id(prop))
 }
 
 priv fn css_copy_prop_id(prop: str) -> i32 {
@@ -10404,6 +10457,35 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
                 style.text_underline_offset = l
                 return true
             }
+        }
+        return false
+    }
+    if prop == "text-wrap" || prop == "text-wrap-mode" {
+        let want_wrap: Option<bool> = if prop == "text-wrap" && v_lower == "auto" {
+            .Some(true)
+        } else {
+            match packed_str_idx(";wrap;balance;pretty;stable;initial;nowrap;inherit;unset;", v_lower) {
+                0 | 1 | 2 | 3 | 4 => .Some(true)
+                5 => .Some(false)
+                6 | 7 => .Some(parent.white_space != WhiteSpace.Nowrap && parent.white_space != WhiteSpace.Pre)
+                _ => .None
+            }
+        }
+        if want_wrap is .Some(do_wrap) {
+            style.white_space = if do_wrap {
+                match style.white_space {
+                    WhiteSpace.Nowrap => WhiteSpace.Normal
+                    WhiteSpace.Pre => WhiteSpace.PreWrap
+                    _ => style.white_space
+                }
+            } else {
+                match style.white_space {
+                    WhiteSpace.Normal | WhiteSpace.PreLine => WhiteSpace.Nowrap
+                    WhiteSpace.PreWrap | WhiteSpace.BreakSpaces => WhiteSpace.Pre
+                    _ => style.white_space
+                }
+            }
+            return true
         }
         return false
     }
@@ -12275,8 +12357,9 @@ priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched
 // `revert` act as `inherit` (custom properties inherit unless registered with inherits: false, then
 // they act as `initial`). Tailwind v4 writes `--tw-gradient-via-stops: initial` and reads it as
 // `var(--tw-gradient-via-stops, <fallback>)`.
-priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: CssNodePropStore, name: str, value: str, inherit_from_self: bool = false) -> str {
+priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str) -> str {
     let v = value.trim()
+    if v.len() < 5 || v.len() > 7 { return value.clone() }
     let is_initial = std.text.eq_ignore_ascii_case(v, "initial")
     let is_inherit = std.text.eq_ignore_ascii_case(v, "inherit")
     let is_unset = std.text.eq_ignore_ascii_case(v, "unset") || std.text.eq_ignore_ascii_case(v, "revert")
@@ -12291,10 +12374,13 @@ priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: C
         }
         return "__css_invalid_var__"
     }
-    let par = if inherit_from_self {
-        node_id
-    } else if node_id.to_u64() < tree.nodes.len() {
-        tree.nodes[node_id.to_u64()].parent
+    if node_props.element_kv is .Some(kv) {
+        if css_kv_get(kv.view_of(), name) is .Some(s) { return s }
+    }
+    let par = if node_props.element_kv.is_some() && non_inherited {
+        DOM_NONE
+    } else if node_id.to_u64() < nodes.len() {
+        nodes[node_id.to_u64()].parent
     } else {
         DOM_NONE
     }
@@ -12304,7 +12390,7 @@ priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: C
         }
         return "__css_invalid_var__"
     }
-    css_lookup_var_in_chain(tree.nodes, par, node_props, name) ?? "__css_invalid_var__"
+    css_lookup_var_in_chain(nodes, par, node_props, name) ?? "__css_invalid_var__"
 }
 
 priv fn css_apply_matched_list(
@@ -12323,7 +12409,6 @@ priv fn css_apply_matched_list(
     mut svg_decls: Vec<(str, str)>,
     collect_svg: bool,
     ch_faces: FontChFaces,
-    inherit_from_self: bool = false,
 ) -> bool {
     if matched.is_empty() {
         return false
@@ -12369,7 +12454,7 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree, node_id, node_props, matched[i].property, matched[i].value, inherit_from_self))
+            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree.nodes, node_id, node_props, matched[i].property, matched[i].value))
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -12386,8 +12471,15 @@ priv fn css_apply_matched_list(
             let budget = css_var_budget_new()
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
-                .Some(rv) => {
-                    if node_props.lookup_def(k) is .Some(pdef) {
+                .Some(raw) => {
+                    let rv = if css_has_var_call(raw_kv[ki + 1]) {
+                        css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw)
+                    } else {
+                        raw
+                    }
+                    if rv == "__css_invalid_var__" {
+                        .Some(rv)
+                    } else if node_props.lookup_def(k) is .Some(pdef) {
                         if css_validate_property_syntax(pdef.syntax, rv, vw_pt, vh_pt) {
                             .Some(rv)
                         } else {
@@ -12666,7 +12758,9 @@ priv fn css_apply_pseudo_matched_list(
     let dummy_svg: Vec<(str, str)> = []
     let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
     if !own_cp {
-        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
+        node_props.only_inherited = true
+        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
+        node_props.only_inherited = false
         return
     }
     let saved = node_props.get_all(node_id)
@@ -12688,8 +12782,9 @@ priv fn css_apply_pseudo_matched_list(
         }
         k += 2u64
     }
-    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
-    node_props.set(node_id, saved.view_of())
+    node_props.element_kv = .Some(move saved)
+    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
+    if std.mem.take(mut node_props.element_kv) is .Some(kv) { node_props.set(node_id, kv.view_of()) }
 }
 
 // HTML "rules for parsing dimension values" ("100", "100px", "50%", "100pt"): a length in px
@@ -13672,7 +13767,9 @@ priv fn css_compute_single_element(
         pfc.line_height_is_mult = false
         pfc.line_height_is_normal = false
         if !matched_footnote_call.is_empty() {
-            css_apply_pseudo_matched_list(mut pfc, parent_style, mut matched_footnote_call, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
+            // The call takes the place of the footnote, so it inherits from the footnote's parent.
+            let call_parent = if tree.nodes[node_id.to_u64()].parent == DOM_NONE { node_id } else { tree.nodes[node_id.to_u64()].parent }
+            css_apply_pseudo_matched_list(mut pfc, parent_style, mut matched_footnote_call, tree, call_parent, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
         }
         let fc_sid = pool.intern(move pfc)
         footnote_call_styles.insert(node_id, fc_sid)
