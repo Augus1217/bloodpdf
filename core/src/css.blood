@@ -2649,8 +2649,13 @@ priv fn CssNodePropStore.new() -> CssNodePropStore {
 }
 
 priv fn CssNodePropStore.lookup_def(st: CssNodePropStore, name: str) -> Option<CssPropertyDef> {
+    // Registered names often share a long prefix, so most are told apart by their last byte.
+    let n = name.len()
+    if n == 0 { return .None }
+    let last = name.byte(n - 1)
     for i in 0..st.prop_defs.len() {
-        if st.prop_defs[i].name == name { return .Some(st.prop_defs[i].clone()) }
+        let d = st.prop_defs[i]
+        if d.name.len() == n && d.name.byte(n - 1) == last && d.name == name { return .Some(d.clone()) }
     }
     .None
 }
@@ -2988,17 +2993,19 @@ priv fn css_resolve_var_core(
                 let resolved_opt: Option<str> = if found_opt is .Some(found) {
                     let next_vis = visited.clone()
                     next_vis.push(var_name.clone())
-                    css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    let res = css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    // The value can turn out to be a keyword, from a fallback.
+                    if node_id != DOM_NONE && css_has_var_call(found) && res is .Some(val) {
+                        let v = css_custom_prop_keyword_value(nodes, node_id, node_props, var_name, val)
+                        if v == "__css_invalid_var__" { .None } else { .Some(v) }
+                    } else {
+                        res
+                    }
                 } else {
                     .None
                 }
                 if budget.exhausted {
                     return .None
-                }
-                // The value can turn out to be a keyword, from a fallback.
-                if node_id != DOM_NONE && resolved_opt is .Some(val) {
-                    let v = css_custom_prop_keyword_value(nodes, node_id, node_props, var_name, val)
-                    resolved_opt = if v == "__css_invalid_var__" { .None } else { .Some(v) }
                 }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
@@ -12400,7 +12407,11 @@ priv fn css_apply_matched_list(
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
                 .Some(raw) => {
-                    let rv = css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw)
+                    let rv = if css_has_var_call(raw_kv[ki + 1]) {
+                        css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw)
+                    } else {
+                        raw
+                    }
                     if rv == "__css_invalid_var__" {
                         .Some(rv)
                     } else if node_props.lookup_def(k) is .Some(pdef) {
