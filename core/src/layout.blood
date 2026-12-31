@@ -373,13 +373,22 @@ priv fn is_clean_printable_ascii(s: str) -> bool {
     true
 }
 
+priv fn resolve_style_font(fonts: FontRegistry, s: ComputedStyle) -> u32 {
+    let eff_style = if s.font_style == FontStyle.Oblique && s.font_oblique_deg < 0.0 {
+        FontStyle.Normal
+    } else {
+        s.font_style
+    }
+    fonts.resolve(s.font_family, s.font_weight, eff_style, s.font_stretch)
+}
+
 priv fn get_sid_font_metrics(mut state: LayoutState, fonts: FontRegistry, sid: u32) -> SidFontMetrics {
     let idx = sid.to_u64()
     if idx < state.sid_font_cache.len() && state.sid_font_cache[idx].font_id != 0xFFFF_FFFFu32 {
         return state.sid_font_cache[idx]
     }
     let s = state.styled.pool.styles[idx]
-    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style, s.font_stretch)
+    let font_id = resolve_style_font(fonts, s)
     let ascent = fonts.ascent_pt(font_id, s.font_size)
     let descent = -fonts.descent_pt(font_id, s.font_size)
     let line_h = resolve_line_height_for_font(fonts, font_id, s)
@@ -2864,15 +2873,54 @@ priv fn measure_text_intrinsic(
     text_raw: str,
     s: ComputedStyle,
 ) -> IntrinsicWidths {
-    let collapsed = if s.text_transform == TextTransform.None {
-        collapse_whitespace_tab(text_raw, s.white_space, s.tab_size)
+    let preserve_tabs_len = s.tab_size_is_length
+        && (s.white_space == WhiteSpace.Pre || s.white_space == WhiteSpace.PreWrap || s.white_space == WhiteSpace.BreakSpaces)
+    let raw_t = if s.text_transform == TextTransform.None { text_raw } else { transform_text(text_raw, s.text_transform) }
+    let collapsed = if preserve_tabs_len {
+        collapse_whitespace_keep_tabs(raw_t, s.white_space)
     } else {
-        collapse_whitespace_tab(transform_text(text_raw, s.text_transform), s.white_space, s.tab_size)
+        collapse_whitespace_tab(raw_t, s.white_space, s.tab_size)
     }
     if collapsed.is_empty() {
         return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
     }
-    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style, s.font_stretch)
+    let font_id = resolve_style_font(fonts, s)
+    if preserve_tabs_len && collapsed.contains("\t") {
+        let tab_w = s.tab_size
+        let lines = split_ascii_byte(collapsed, '\n')
+        let max_line = 0.0
+        let max_word = 0.0
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let lx = 0.0
+            let seg_s: u64 = 0
+            let ln = line.len()
+            for j in 0..ln {
+                if line.byte(j) == 9u8 {
+                    if j > seg_s {
+                        let seg = line[seg_s..j]
+                        let sw = measure_text_with_fallback(fonts, font_id, s, seg)
+                        lx += sw
+                        max_word = std.f64.max(max_word, sw)
+                    }
+                    if tab_w > 0.001 {
+                        let next_stop = (std.f64.floor((lx + 0.001) / tab_w) + 1.0) * tab_w
+                        lx = next_stop
+                    }
+                    seg_s = j + 1u64
+                }
+            }
+            if seg_s < ln {
+                let seg = line[seg_s..ln]
+                let sw = measure_text_with_fallback(fonts, font_id, s, seg)
+                lx += sw
+                max_word = std.f64.max(max_word, sw)
+            }
+            max_line = std.f64.max(max_line, lx)
+        }
+        let min_r = if s.white_space == WhiteSpace.Pre { max_line } else { max_word }
+        return IntrinsicWidths { min_w: min_r, max_w: max_line }
+    }
     if s.white_space == WhiteSpace.Nowrap {
         let w = measure_text_with_fallback(fonts, font_id, s, collapsed)
         return IntrinsicWidths { min_w: w, max_w: w }
@@ -5379,7 +5427,7 @@ priv fn push_text_atoms_impl(
     if text.is_empty() {
         return
     }
-    let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style, s.font_stretch)
+    let font_id = resolve_style_font(fonts, s)
     let ascent = fonts.ascent_pt(font_id, s.font_size)
     let descent = -fonts.descent_pt(font_id, s.font_size)
     let lh = resolve_line_height_for_font(fonts, font_id, s)
@@ -6855,21 +6903,30 @@ priv fn collect_inline_atoms_inner(
     // Parent metrics for direct text children of this inline element come from `parent_sid` (the inline's own parent for sub/super/text-top/middle!)
     let elem_pctx = inline_font_ctx(mut state, fonts, parent_sid)
     let self_st_va = state.styled.pool.styles[sid.to_u64()]
-    let self_has_va_shift = self_st_va.vertical_align != VerticalAlign.Baseline
-        && self_st_va.vertical_align != VerticalAlign.Top
-        && self_st_va.vertical_align != VerticalAlign.Bottom
+    let self_va_kind = self_st_va.vertical_align
+    let self_is_tb = self_va_kind == VerticalAlign.Top || self_va_kind == VerticalAlign.Bottom
+    let self_tb_top: f64 = 0.0
+    let self_tb_bot: f64 = 0.0
+    let self_has_va_shift = self_va_kind != VerticalAlign.Baseline
+        && !self_is_tb
         || !self_st_va.vertical_align_offset.is_auto()
-    let self_va_dy: f64 = if self_has_va_shift {
+    let self_va_dy: f64 = if self_has_va_shift || self_is_tb {
         let sfid = fonts.resolve(self_st_va.font_family, self_st_va.font_weight, self_st_va.font_style, self_st_va.font_stretch)
         let sasc = fonts.ascent_pt(sfid, self_st_va.font_size)
         let sdesc = -fonts.descent_pt(sfid, self_st_va.font_size)
         let slh = resolve_line_height_for_font(fonts, sfid, self_st_va)
         let (sl_top, sl_bot) = blink_leading_space(fonts.is_truetype(sfid), slh, sasc, sdesc)
-        compute_atom_va_shift(
-            self_st_va.vertical_align, self_st_va.vertical_align_offset,
-            sasc + sl_top, sdesc + sl_bot, slh,
-            elem_pctx.font_size, elem_pctx.ascent, elem_pctx.descent, elem_pctx.x_height,
-        )
+        self_tb_top = sasc + sl_top
+        self_tb_bot = sdesc + sl_bot
+        if self_has_va_shift {
+            compute_atom_va_shift(
+                self_va_kind, self_st_va.vertical_align_offset,
+                self_tb_top, self_tb_bot, slh,
+                elem_pctx.font_size, elem_pctx.ascent, elem_pctx.descent, elem_pctx.x_height,
+            )
+        } else {
+            0.0
+        }
     } else {
         0.0
     }
@@ -6883,7 +6940,31 @@ priv fn collect_inline_atoms_inner(
             let nested_start = atoms.len()
             collect_inline_atoms_from_node(mut state, mut fonts, mut atoms, cid, sid, avail_w, avail_h, rel_cb_h, cb_is_rtl, href, mut cap_word_start)
             // D-01: Accumulate ancestor inline vertical-align shift onto nested inline descendants!
-            if std.f64.abs(self_va_dy) > 0.001 {
+            if self_is_tb {
+                for ni in nested_start..atoms.len() {
+                    let nv = atoms[ni].props.vertical_align
+                    if nv != VerticalAlign.Top && nv != VerticalAlign.Bottom {
+                        let na = atoms[ni]
+                        let (na_l_top, na_l_bot) = blink_leading_space(fonts.is_truetype(na.font_id), na.line_height, na.ascent, na.descent)
+                        let na_top = na.ascent + na_l_top
+                        let na_bot = na.descent + na_l_bot
+                        let eff_clh = if na.css_line_height > 0.0 { na.css_line_height } else { na.line_height }
+                        let child_va = compute_atom_va_shift(
+                            nv, na.props.vertical_align_offset,
+                            na_top, na_bot, eff_clh,
+                            na.parent_font_size, na.parent_ascent, na.parent_descent, na.parent_x_height,
+                        )
+                        let anchor_delta = if self_va_kind == VerticalAlign.Top {
+                            self_tb_top - na_top
+                        } else {
+                            na_bot - self_tb_bot
+                        }
+                        atoms[ni].rel_dy = atoms[ni].rel_dy + anchor_delta + child_va
+                        atoms[ni].props.vertical_align = self_va_kind
+                        atoms[ni].props.vertical_align_offset = Length.auto()
+                    }
+                }
+            } else if std.f64.abs(self_va_dy) > 0.001 {
                 for ni in nested_start..atoms.len() {
                     let nv = atoms[ni].props.vertical_align
                     if nv != VerticalAlign.Top && nv != VerticalAlign.Bottom {
@@ -7279,6 +7360,10 @@ priv fn make_chrome_span_box(
         state.edges,
         mut state.extras,
     )
+    if !rec.clone_dec && (cut_l || cut_r) {
+        let eidx = box_extra_ensure(mut span_box, mut state.extras)
+        state.extras[eidx].slice_span_id = rec.span_id
+    }
     if !rec.href.is_empty() {
         let eidx = box_extra_ensure(mut span_box, mut state.extras)
         state.extras[eidx].link_href = rec.href.clone()
@@ -7799,8 +7884,9 @@ priv fn build_first_line_styled_atoms(
                 fa.font_id = fid2
                 fa.width = fonts.measure_text(fid2, t2, sc_fs, fln_s.letter_spacing, fln_s.ligatures, fln_s.numeric)
                 if !child_has_own_fs {
-                    fa.ascent = fonts.ascent_pt(fid2, sc_fs)
-                    fa.descent = -fonts.descent_pt(fid2, sc_fs)
+                    // CSS Fonts 4: small-caps glyphs retain the full font-size ascent/descent for line-box metrics!
+                    fa.ascent = fonts.ascent_pt(fid2, eff_fs)
+                    fa.descent = -fonts.descent_pt(fid2, eff_fs)
                     fa.line_height = resolve_line_height_for_font(fonts, fid2, fln_s)
                     fa.css_line_height = fa.line_height
                 }
@@ -9106,8 +9192,68 @@ priv fn layout_inline_atoms_with_mut_floats(
     if !state.inline_cb_rects.is_empty() {
         place_oof_in_inline_spans(mut state, mut fonts, mut line_boxes)
     }
+    stitch_inline_slice_boxes(mut state, mut line_boxes)
 
     (move line_boxes, cur_y - start_y)
+}
+
+priv fn collect_inline_slice_widths(b: LayoutBox, extras: [LayoutExtra], mut span_ids: Vec<u32>, mut totals: Vec<f64>) -> () {
+    if b.kind == BoxKind.Inline && b.extra_id != BOX_EXTRA_NONE {
+        let sid_sp = extras[b.extra_id.to_u64()].slice_span_id
+        if sid_sp != 0u32 {
+            let found = for i in 0..span_ids.len() {
+                if span_ids[i] == sid_sp {
+                    totals[i] = totals[i] + b.rect.w
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                span_ids.push(sid_sp)
+                totals.push(b.rect.w)
+            }
+        }
+    }
+    for ci in 0..b.children.len() {
+        collect_inline_slice_widths(b.children[ci], extras, mut span_ids, mut totals)
+    }
+}
+
+priv fn assign_inline_slice_offsets(mut b: LayoutBox, mut extras: Vec<LayoutExtra>, span_ids: [u32], totals: [f64], mut accs: Vec<f64>) -> () {
+    if b.kind == BoxKind.Inline && b.extra_id != BOX_EXTRA_NONE {
+        let eidx = b.extra_id.to_u64()
+        let sid_sp = extras[eidx].slice_span_id
+        if sid_sp != 0u32 {
+            for i in 0..span_ids.len() {
+                if span_ids[i] == sid_sp {
+                    if totals[i] > b.rect.w + 0.5 {
+                        extras[eidx].slice_stitched_x_offset = accs[i]
+                        extras[eidx].slice_stitched_total_w = totals[i]
+                    }
+                    accs[i] = accs[i] + b.rect.w
+                    break
+                }
+            }
+        }
+    }
+    for ch in mut b.children {
+        assign_inline_slice_offsets(mut ch, mut extras, span_ids, totals, mut accs)
+    }
+}
+
+priv fn stitch_inline_slice_boxes(mut state: LayoutState, mut line_boxes: Vec<LayoutBox>) -> () {
+    if line_boxes.len() < 2u64 { return }
+    let span_ids: Vec<u32> = []
+    let totals: Vec<f64> = []
+    for li in 0..line_boxes.len() {
+        collect_inline_slice_widths(line_boxes[li], state.extras.view_of(), mut span_ids, mut totals)
+    }
+    if span_ids.is_empty() { return }
+    let accs: Vec<f64> = Vec.filled<f64>(span_ids.len(), 0.0)
+    for lb in mut line_boxes {
+        assign_inline_slice_offsets(mut lb, mut state.extras, span_ids.view_of(), totals.view_of(), mut accs)
+    }
 }
 
 priv struct LineEmitCtx {
@@ -10012,6 +10158,13 @@ priv fn emit_bidi_line_atoms(
             if a.kind is InlineAtomKind.Word { text: cjk_t } {
                 if word_starts_cjk_expand(a) || word_ends_cjk_expand(a) {
                     let _ = cjk_t
+                    // Insert CJK justify gap after a preceding non-CJK / RTL run (e.g. Arabic -> CJK)
+                    if !vis_items.is_empty() {
+                        let prev_lv = vis_items[vis_items.len() - 1u64].level
+                        if (prev_lv & 1u8) != 0u8 {
+                            vis_items.push(BidiVisItem { level: run_lv, anc_spans: sg_spans.clone(), kind: BidiVisItemKind.Gap { width: extra_cjk_w } })
+                        }
+                    }
                     run_props.letter_spacing = run_props.letter_spacing + extra_cjk_w
                 }
             }
@@ -11722,7 +11875,8 @@ priv fn mc_split_block_at(
         let head_box = mc_clone_slice_shell(mut state, item, head_rect, head_rect, true, false, move head_kids)
 
         let tail_kids: Vec<LayoutBox> = []
-        let ty = item.rect.y
+        let keep_tail_top = !tail_theads.is_empty() || state.styled.pool.styles[item.style_id.to_u64()].border_collapse == BorderCollapse.Collapse
+        let ty = item.rect.y + (if keep_tail_top { top_inset } else { 0.0 })
         for th in move tail_theads {
             shift_box_tree(mut state, mut th, 0.0, ty - th.rect.y)
             ty += th.rect.h
@@ -11742,7 +11896,7 @@ priv fn mc_split_block_at(
         }
         let bot_inset = e.border.bottom + e.padding.bottom
         let tail_rect = Rect { x: item.rect.x, y: item.rect.y, w: item.rect.w, h: (ty - item.rect.y) + bot_inset }
-        let tail_box = mc_clone_slice_shell(mut state, item, tail_rect, tail_rect, false, true, move tail_kids)
+        let tail_box = mc_clone_slice_shell(mut state, item, tail_rect, tail_rect, keep_tail_top, true, move tail_kids)
         return (.Some(move head_box), .Some(move tail_box))
     }
     let n = item.children.len()
@@ -12580,6 +12734,7 @@ priv fn compute_block_setup(
         && state.line_clamp_remaining < 0i32
         && state.styled.first_line_style_id(node_id).is_none()
         && state.styled.first_letter_style_id(node_id).is_none()
+        && state.styled.marker_style_id(node_id).is_none()
         && tag != "summary"
         && tag != "details"
         && tag != "fieldset"
@@ -13239,23 +13394,60 @@ priv fn layout_block_apply_list_marker(
     }
     if !marker_str.is_empty() {
         let m_y = first_bl_y
-        let draw_str = if is_rtl && marker_str.ends_with(". ") && marker_str.len() >= 2u64 {
-            let bare = marker_str[0..(marker_str.len() - 2u64)]
-            ".$bare"
+        let rtl_has_trail_sp = is_rtl && marker_str.ends_with(" ")
+        let draw_str = if is_rtl {
+            if !has_custom_content && marker_str.ends_with(". ") && marker_str.len() >= 2u64 {
+                let bare = marker_str[0..(marker_str.len() - 2u64)]
+                ".$bare"
+            } else {
+                reorder_rtl_visual(marker_str)
+            }
         } else {
             marker_str
         }
-        let eff_m_font = if fonts.text_all_in_font(m_font, draw_str) {
-            m_font
-        } else {
-            let (cp0, _) = font_next_utf8_cp(draw_str, 0u64)
-            fonts.resolve_for_codepoint_with_primary(m_font, ms.font_family, ms.font_weight, ms.font_style, cp0)
-        }
         let ms_ls = ms.letter_spacing
-        let mw = fonts.measure_text(eff_m_font, draw_str, cs_fs, ms_ls, ligatures, numeric)
+        // Split marker into contiguous per-font runs so scripts like Armenian ("Ա. ") use
+        // fallback font for "Ա" and primary font for ". " instead of rendering tofu!
+        let seg_fonts: Vec<u32> = []
+        let seg_texts: Vec<str> = []
+        if fonts.text_all_in_font(m_font, draw_str) {
+            seg_fonts.push(m_font)
+            seg_texts.push(draw_str)
+        } else {
+            let di: u64 = 0u64
+            let dn = draw_str.len()
+            let cur_fid: u32 = 0xFFFF_FFFFu32
+            let cur_start: u64 = 0u64
+            while di < dn {
+                let (cp, step) = font_next_utf8_cp(draw_str, di)
+                let rfid = fonts.resolve_for_codepoint_with_primary(m_font, ms.font_family, ms.font_weight, ms.font_style, cp)
+                if cur_fid == 0xFFFF_FFFFu32 {
+                    cur_fid = rfid
+                    cur_start = di
+                } else if rfid != cur_fid {
+                    seg_fonts.push(cur_fid)
+                    seg_texts.push(draw_str[cur_start..di].clone())
+                    cur_fid = rfid
+                    cur_start = di
+                }
+                di += step
+            }
+            if cur_fid != 0xFFFF_FFFFu32 && cur_start < dn {
+                seg_fonts.push(cur_fid)
+                seg_texts.push(draw_str[cur_start..dn].clone())
+            }
+        }
+        let mw = 0.0
+        for si in 0..seg_texts.len() {
+            mw += fonts.measure_text(seg_fonts[si], seg_texts[si], cs_fs, ms_ls, ligatures, numeric)
+        }
         let m_x = if is_rtl {
-            let sp_w = fonts.measure_text(m_font, " ", cs_fs, ms_ls)
-            cr.x + cr.w + sp_w
+            if rtl_has_trail_sp && has_custom_content {
+                cr.x + cr.w
+            } else {
+                let sp_w = fonts.measure_text(m_font, " ", cs_fs, ms_ls)
+                cr.x + cr.w + sp_w
+            }
         } else {
             cr.x - mw
         }
@@ -13264,10 +13456,14 @@ priv fn layout_block_apply_list_marker(
         for ri in 0..child_box.run_len.to_u64() {
             let _ = state.runs.clone_run(old_s + ri)
         }
-        let r_idx = fonts.shape_run_into(mut state.runs, eff_m_font, draw_str, cs_fs, cs_col, m_x, m_y, ms_ls, 0.0, true, ligatures, numeric)
-        state.runs.tag_run(r_idx, state.dom.nodes[cid.to_u64()].pdf_tag_id)
+        let pen_mx = m_x
+        for si in 0..seg_texts.len() {
+            let r_idx = fonts.shape_run_into(mut state.runs, seg_fonts[si], seg_texts[si], cs_fs, cs_col, pen_mx, m_y, ms_ls, 0.0, true, ligatures, numeric)
+            state.runs.tag_run(r_idx, state.dom.nodes[cid.to_u64()].pdf_tag_id)
+            pen_mx += fonts.measure_text(seg_fonts[si], seg_texts[si], cs_fs, ms_ls, ligatures, numeric)
+        }
         child_box.run_start = new_start
-        child_box.run_len = child_box.run_len + 1u16
+        child_box.run_len = child_box.run_len + seg_texts.len().to_u16()
     }
 }
 
@@ -14338,27 +14534,10 @@ priv fn apply_first_letter_pseudo(
         fl_text = orig_text[0..split_b].clone()
         rem_text = orig_text[split_b..orig_text.len()].clone()
     } else {
-        // D-15: Leading punctuation-only inline (e.g. `<span>“</span>Quoted`) — span across into next Word!
-        let next_w: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-        for ni in (target_idx + 1u64)..flush_atoms.len() {
-            match flush_atoms[ni].kind {
-                InlineAtomKind.Word { text: nt } => {
-                    if !nt.is_empty() && !is_all_format_ignorable(nt) {
-                        next_w = ni
-                        break
-                    }
-                }
-                InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => continue
-                _ => break
-            }
-        }
-        if next_w == 0xFFFF_FFFF_FFFF_FFFFu64 { return }
-        let InlineAtomKind.Word { text: ntxt } = flush_atoms[next_w].kind else { return }
-        let sb2 = first_letter_split_byte_len(ntxt)
-        if sb2 == 0u64 { return }
-        extra_idx = next_w
-        extra_split_b = sb2
-        fl_text = "${orig_text}${ntxt[0..sb2]}"
+        // Blink FirstLetterPseudoElement: a punctuation-only first text node inside an inline
+        // element (e.g. `<span>“</span>Quoted`) styles ONLY that punctuation without crossing
+        // the inline element boundary into sibling text nodes.
+        fl_text = orig_text.clone()
         rem_text = ""
     }
     let fl_href = flush_atoms[target_idx].link_href.clone()
@@ -14528,6 +14707,27 @@ priv fn flush_block_frame_inline(
     let flush_atoms = std.mem.take(mut frame.pending_inline)
     let rel_h_il = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
     let cb_rtl_il = state.styled.pool.styles[f_sid.to_u64()].direction == Direction.Rtl
+    // Blink outside ::marker participates in the first line box strut when styled larger than <li>!
+    if !frame.has_inflow_content {
+        let li_st = state.styled.pool.styles[f_sid.to_u64()]
+        if li_st.display == Display.ListItem && !li_st.list_style_inside {
+            if state.styled.marker_style_id(frame.node_id) is .Some(msid) {
+                let ms = state.styled.pool.styles[msid.to_u64()]
+                let m_fid = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style, ms.font_stretch)
+                let m_asc = fonts.ascent_pt(m_fid, ms.font_size)
+                let m_desc = -fonts.descent_pt(m_fid, ms.font_size)
+                let inherited_lh = ms.line_height == li_st.line_height
+                    && ms.line_height_is_mult == li_st.line_height_is_mult
+                    && ms.line_height_is_normal == li_st.line_height_is_normal
+                let m_lh = if inherited_lh { m_asc + m_desc } else { resolve_line_height_for_font(fonts, m_fid, ms) }
+                let m_props = extract_inline_props_synth(fonts, m_fid, ms)
+                let strut_atoms: Vec<InlineAtom> = Vec.with_capacity<InlineAtom>(flush_atoms.len() + 1u64)
+                push_plain_atom(mut strut_atoms, InlineAtomKind.Word { text: "" }, m_props, m_fid, 0.0, m_asc, m_desc, m_lh, "")
+                for fa in move flush_atoms { strut_atoms.push(move fa) }
+                flush_atoms = move strut_atoms
+            }
+        }
+    }
     if !frame.did_first_letter {
         frame.did_first_letter = true
         let fl_sid_opt: Option<u32> = if state.styled.first_letter_style_id(frame.node_id) is .Some(own_fl) {
@@ -14739,12 +14939,28 @@ priv fn layout_block_handle_oof_or_float(
 ) -> bool {
     if cs_pos == Position.Fixed || cs_pos == Position.Absolute {
         let sy = frame.cursor_y + (if frame.has_prev_block { frame.prev_margin_strut.sum() } else { 0.0 })
-        // CSS 2.1 §10.3.7 static position: the hypothetical block-level box starts on the inline-start
-        // side of its parent, which is the parent's content right edge when the parent is RTL
         let parent_rtl = state.styled.pool.styles[state.styled.node_style_id(frame.node_id).to_u64()].direction == Direction.Rtl
+        let sx = if parent_rtl { frame.setup.content_x + frame.setup.cw } else { frame.setup.content_x }
+        // CSS 2.1 §10.6.4: a block-level abspos/fixed element following inline content in the
+        // same block container has its static vertical position below that preceding inline run!
+        if has_meaningful_inline_atoms(frame.pending_inline.view_of()) {
+            let cs_disp = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].display
+            if !is_inline_level_display(cs_disp) {
+                let probe_atoms = frame.pending_inline.clone()
+                let probe_fl = frame.active_floats.clone()
+                let probe_out: Vec<LayoutBox> = []
+                let rel_h_p = if frame.setup.has_def_h { frame.setup.child_avail_h } else { -1.0 }
+                let (_, probe_lh) = layout_inline_atoms_with_mut_floats(
+                    mut state, mut fonts, move probe_atoms, frame.setup.content_x, sy, frame.setup.flow_w,
+                    frame.setup.child_avail_h, rel_h_p, parent_rtl,
+                    block_sid, .None, mut probe_fl, mut probe_out,
+                )
+                sy = sy + probe_lh
+            }
+        }
         let pa = PendingAbs {
             node_id: cid, href: href.clone(), is_pseudo: false, ps_sid: 0u32, ps_text: "",
-            static_x: if parent_rtl { frame.setup.content_x + frame.setup.cw } else { frame.setup.content_x },
+            static_x: sx,
             static_y: sy, has_static: true, align_bias_x: if parent_rtl { 1.0 } else { 0.0 },
         }
         if cs_pos == Position.Fixed { state.pending_fixed.push(move pa) } else { state.pending_abs.push(move pa) }
