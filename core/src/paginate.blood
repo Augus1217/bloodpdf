@@ -15606,14 +15606,16 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             box_push(mut first_rows, move row)
         }
     }
-    if has_height && first_space != 0.0 { add_first_space(mut p, mut open_wrappers, mut first_space, need + spacing_v + reserve_tfoot_h) }
-    let first_keep_h = if r0_grp_len == 1u64 && !first_rows.is_empty() { first_rows[0].rect.h + spacing_v } else { 0.0 }
+    // The spacing below the last row of a page needs no room, unless a footer follows it.
+    let last_spacing = if p.pages_alike && reserve_tfoot_h == 0.0 { 0.0 } else { spacing_v }
+    if has_height && first_space != 0.0 { add_first_space(mut p, mut open_wrappers, mut first_space, need + last_spacing + reserve_tfoot_h) }
+    let first_keep_h = if r0_grp_len == 1u64 && !first_rows.is_empty() { first_rows[0].rect.h + last_spacing } else { 0.0 }
     let start_h = top_cap_h + table_top_inset + thead_h + first_keep_h
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && start_h <= p.page_content_h() + FIT_SLACK {
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
-        // Laying out a row drops the cells of the rows above it, so more than one row can't be laid out again.
-        if !p.pages_alike && p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64() {
+        let has_rows = if p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sec_idx, 0u64) } else { false }
+        if has_rows && p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64() {
             first_rows = []
             p.run_pool.rewind(table_run_mark)
             p.extras.truncate(table_extras_mark)
@@ -16064,7 +16066,8 @@ priv fn sess_advance_table_page(
     mut sess: StreamingPaginatorSession,
     brk_side: BreakValue,
     emit_tfoot: bool,
-    rewind_pools: bool,
+    // The first row to lay out again if the pools are rewound, `.None` to keep them
+    again_from: Option<u64>,
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> bool {
@@ -16075,7 +16078,11 @@ priv fn sess_advance_table_page(
         sess.fixed_boxes.view_of(), mut fonts, images,
     )
     let did_rewind = false
-    if rewind_pools
+    // The rows after the break have to be laid out again, which needs their cells.
+    let has_rows = if again_from is .Some(from) && sess.p.lazy_ctx is .Some(lazy) {
+        lazy_table_has_rows_from(lazy, sess.sec_idx, from)
+    } else { false }
+    if has_rows
         && sess.p.stream_active
         && sess.p.stream_defer_depth == 0u32
         && sess.p.stream_flushed_up_to == sess.p.cur_page.to_u64()
@@ -16098,6 +16105,40 @@ priv fn sess_advance_table_page(
     did_rewind
 }
 
+// Whether the content of all cells fits in `avail_h`, so that only the height of the row goes over to the next page.
+priv fn row_text_fits(p: Paginator, row: LayoutBox, avail_h: f64, fonts: FontRegistry) -> bool {
+    if row.extra_id != BOX_EXTRA_NONE || p.style_pool.styles[row.style_id.to_u64()].break_inside == BreakValue.Avoid { return false }
+    for c in row.children {
+        if c.extra_id != BOX_EXTRA_NONE || c.rect.h > row.rect.h + 1.0 { return false }
+        let e = p.edge_pool.edges[c.edges_id.to_u64()]
+        let h = if !c.children.is_empty() {
+            cell_natural_h_children(p, c)
+        } else if c.run_len > 0u16 {
+            let r0 = p.run_pool.get(c.run_start.to_u64())
+            let fid = p.run_pool.get_run_style(r0.run_style_idx).font_id.to_u32()
+            e.border.top + e.padding.top + resolve_line_height_for_font(fonts, fid, p.style_pool.styles[c.style_id.to_u64()])
+                + e.padding.bottom + e.border.bottom
+        } else { 0.0 }
+        if h > avail_h + FIT_SLACK { return false }
+    }
+    avail_h > 0.0
+}
+
+// Cut the row off at `h`, with the content of its cells at the top. Returns the empty rest of it.
+priv fn split_row_height(mut p: Paginator, mut row: LayoutBox, h: f64, fonts: FontRegistry) -> Vec<LayoutBox> {
+    let rest_r = Rect { x: row.rect.x, y: row.rect.y, w: row.rect.w, h: row.rect.h - h }
+    let cells: Vec<LayoutBox> = []
+    for c in mut row.children {
+        let cell_r = Rect { x: c.rect.x, y: c.rect.y, w: c.rect.w, h: rest_r.h }
+        box_push(mut cells, make_layout_box(c.kind, cell_r, c.style_id, c.edges_id, 0u32, 0u16, []))
+        un_align_and_tighten_cell(mut p, mut c, fonts)
+        set_box_slice_edges(mut p, mut c, true, false, h)
+    }
+    let rest = make_layout_box(row.kind, rest_r, row.style_id, row.edges_id, 0u32, 0u16, move cells)
+    set_box_slice_edges(mut p, mut row, true, false, h)
+    [move rest]
+}
+
 priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     mut sess: StreamingPaginatorSession,
     // Rows that are laid out already
@@ -16107,9 +16148,8 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
 ) -> () {
     let n_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_count(lazy, sess.sec_idx) } else { 0u64 }
     let ri: u64 = 0u64
+    let group_end: u64 = 0u64
     while ri < n_rows {
-        // The first rows can't be laid out again, and only pages of another size need that.
-        let keep_rows = sess.p.pages_alike && !first_rows.is_empty()
         let batch_rows: Vec<LayoutBox> = if !first_rows.is_empty() {
             std.mem.take(mut first_rows)
         } else {
@@ -16168,18 +16208,28 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             } else {
                 row.rect.h + sess.spacing_v
             }
+            // The spacing below the last row of a page needs no room, unless a footer follows it.
+            // `remaining_h` is 0 below the end of the page too, where no row fits.
+            let trim = if sess.p.pages_alike && sess.reserve_tfoot_h == 0.0 && sess.p.remaining_h() > 0.0 { sess.spacing_v } else { 0.0 }
             let fits_here = is_collapsed_row
-                || (eff_keep_h + sess.reserve_tfoot_h) <= sess.p.remaining_h() + FIT_SLACK
+                || (eff_keep_h - trim + sess.reserve_tfoot_h) <= sess.p.remaining_h() + FIT_SLACK
             let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
 
-            if (need_break_before || !fits_here) && can_break_here {
+            if grp_len > 1u64 { group_end = cur_ri + grp_len }
+            let here_h = sess.p.remaining_h() - sess.reserve_tfoot_h - (sess.spacing_v - trim)
+            let is_split = sess.p.pages_alike && !need_break_before && !fits_here && can_break_here && cur_ri >= group_end
+                && eff_keep_h <= row.rect.h + sess.spacing_v && sess.table_bdr_collapse != BorderCollapse.Collapse
+                && row_text_fits(sess.p, row, here_h, fonts)
+            let rest: Vec<LayoutBox> = if is_split { split_row_height(mut sess.p, mut row, here_h, fonts) } else { [] }
+
+            if (need_break_before || !fits_here) && can_break_here && !is_split {
                 let will_emit_tfoot = sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0)
                 propagate_collapsed_break_border(mut sess.p, row, sess.table_bdr_collapse, sess.rows_on_page, will_emit_tfoot)
                 let did_rewind = sess_advance_table_page(
                     mut sess,
                     if need_break_before { row_brk_before } else { BreakValue.Auto },
                     will_emit_tfoot,
-                    !keep_rows,
+                    .Some(cur_ri),
                     mut fonts,
                     images.view_of(),
                 )
@@ -16239,14 +16289,31 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 sess.rows_on_page = sess.rows_on_page + 1u64
             }
 
-            if is_forced_break(row_brk_after) {
-                let did_rw = sess_advance_table_page(
-                    mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, !keep_rows, mut fonts, images.view_of(),
+            let did_rw = false
+            for r in move rest {
+                did_rw = sess_advance_table_page(
+                    mut sess, BreakValue.Auto, sess.repeat_tfoot, .Some(cur_ri + 1u64), mut fonts, images.view_of(),
                 )
-                if did_rw && bi + 1u64 < batch_n {
-                    next_ri = cur_ri + 1u64
-                    break
-                }
+                for c in mut r.children { set_box_slice_edges(mut sess.p, mut c, false, true, r.rect.h) }
+                set_box_slice_edges(mut sess.p, mut r, false, true, r.rect.h)
+                let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
+                let dy = sess.p.page_origin_y() + sess.p.cursor_y - r.rect.y
+                shift_box_tree_pools(mut r, dx, dy, mut sess.p.run_pool, mut sess.p.extras)
+                sess.p.cursor_y = sess.p.cursor_y + r.rect.h + sess.spacing_v
+                sess.emitted_table_h = sess.emitted_table_h + r.rect.h
+                sess.p.page_is_empty = false
+                sess.rows_on_page = 1u64
+                sess.p.push_page_box(sess.p.cur_page, move r)
+            }
+
+            if is_forced_break(row_brk_after) {
+                did_rw = sess_advance_table_page(
+                    mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, .Some(cur_ri + 1u64), mut fonts, images.view_of(),
+                )
+            }
+            if did_rw && bi + 1u64 < batch_n {
+                next_ri = cur_ri + 1u64
+                break
             }
             bi += 1u64
         }
@@ -16448,7 +16515,7 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     }
     if !sess.footers.is_empty() {
         if sess.tfoot_h > sess.p.remaining_h() + FIT_SLACK && !sess.p.page_is_empty {
-            let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, false, mut fonts, images.view_of())
+            let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, .None, mut fonts, images.view_of())
         }
         emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v, true)
     }
