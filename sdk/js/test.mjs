@@ -1208,6 +1208,17 @@ async function main() {
     }
   });
 
+  await test('70 nested flex rows with an aspect-ratio fit the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const { pdf } = engine.renderDetailed(`<!doctype html><style>section{display:flex;flex-direction:column}article{flex:1;min-height:0}div{display:flex;aspect-ratio:2}</style>
+        <section><article>${'<div>'.repeat(70)}Deep${'</div>'.repeat(70)}</article></section>`);
+      assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Deep')));
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
