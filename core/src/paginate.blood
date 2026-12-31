@@ -6514,7 +6514,7 @@ priv fn place_parallel_band(
         }
         p.cur_page = target_pg
         p.cur_page_name = p.pages[target_pg.to_u64()].page_name.clone()
-        p.cursor_y = std.f64.max(0.0, target_y)
+        p.cursor_y = if target_pg == first { target_y } else { std.f64.max(0.0, target_y) }
         p.page_is_empty = if target_pg == first { empty } else { target_y <= p.continuation_top + 0.5 }
         p.cur_page_committed = if target_pg == first { committed } else { false }
         // Only stretching with height:auto sets the height of an item. Other items end where their content does.
@@ -6593,6 +6593,29 @@ priv fn finish_parallel_fragments(
         box_push(mut p.pages[u].boxes, move shell)
         orig_y = orig_y + page_part
     }
+}
+
+// Whether a grid item is in a row after the other ones, which are then higher than their row. Where such
+// an item goes on on the next page, its row grows with it, so the next row starts after it.
+priv fn starts_row_after(slots: [Option<LayoutBox>], before: [u64], next: u64, align_items: AlignItems, style_pool: StylePool, edge_pool: EdgePool) -> bool {
+    let .Some(b) = slots[next] else { return false }
+    let st = style_pool.styles[b.style_id.to_u64()]
+    let align = resolve_item_align(align_items, st.align_self)
+    if st.position != Position.Static || st.margin_top.is_auto() || (!flex_align_stretches(align) && align != AlignItems.Start && align != AlignItems.FlexStart) { return false }
+    let top = b.rect.y - edge_pool.edges[b.edges_id.to_u64()].margin.top
+    for k in before {
+        let .Some(a) = slots[k] else { continue }
+        let m = edge_pool.edges[a.edges_id.to_u64()].margin
+        if a.rect.y + a.rect.h + m.bottom <= top + 0.5 { continue }
+        let s = style_pool.styles[a.style_id.to_u64()]
+        let r = s.grid_row
+        if a.rect.y - m.top > top - 1.0 || r.span > 1u32 || r.end != 0 || !r.end_name.is_empty() || !s.grid_area.is_empty()
+            || !s.height.is_auto() || s.aspect_ratio > 0.0 || !flex_align_stretches(resolve_item_align(align_items, s.align_self))
+        {
+            return false
+        }
+    }
+    true
 }
 
 // How far down a box reaches with the rows of the grids in it, which can end below their grid.
@@ -6801,7 +6824,10 @@ priv fn Paginator.place_banded_container(
                 ch = cb.rect.h
             }
             // Same visual row if item starts well before current band ends
-            if cy < band_end_y - 1.0 {
+            if cy < band_end_y - 1.0
+                && !(box.kind == BoxKind.Grid && std.f64.max(0.0, band_start_y - prev_band_end_y) + band_end_y - band_start_y > p.remaining_h() + FIT_SLACK
+                    && starts_row_after(child_slots.view_of(), order[pos..end_pos], order[end_pos], align_items, p.style_pool, p.edge_pool))
+            {
                 band_end_y = std.f64.max(band_end_y, cy + ch)
                 end_pos = end_pos + 1u64
             } else {
@@ -6809,7 +6835,8 @@ priv fn Paginator.place_banded_container(
             }
         }
         let band_h = std.f64.max(0.0, band_end_y - band_start_y)
-        let band_gap = std.f64.max(0.0, band_start_y - prev_band_end_y)
+        // An item that is higher than its row can start above the grid.
+        let band_gap = if box.kind == BoxKind.Grid && pos == 0u64 { band_start_y - prev_band_end_y } else { std.f64.max(0.0, band_start_y - prev_band_end_y) }
         // The end padding and border go along with the last line of a wrapped row.
         let end_h = if end_pos == n && bands_on_page > 0u64 && is_flex_row(box, p.style_pool) && p.reserved_bottom == outer_bottom {
             bot_inset
@@ -6882,7 +6909,7 @@ priv fn Paginator.place_banded_container(
                     existing_boxes.push(p.pages[pg].boxes.len())
                 }
             }
-        } else if (bands_on_page > 0u64 || is_first_slice) && band_gap > 0.0 {
+        } else if (bands_on_page > 0u64 || is_first_slice) && band_gap != 0.0 {
             p.cursor_y = p.cursor_y + band_gap
         }
 
