@@ -690,6 +690,10 @@ priv struct SvgState {
     transform_origin: str = ""
     pending_transform: str = ""
     is_in_mask: bool = false
+    // What is in a mask of any kind, also one that doesn't pass on its style.
+    is_mask_content: bool = false
+    // The text of an element with a mask and no shapes, which has no hidden spans.
+    is_masked_text: bool = false
 }
 
 priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
@@ -770,6 +774,8 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         transform_origin: ""
         pending_transform: ""
         is_in_mask: s.is_in_mask
+        is_mask_content: s.is_mask_content
+        is_masked_text: s.is_masked_text
     }
 }
 
@@ -1512,7 +1518,8 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
     defs
 }
 
-// The text in an element with the style `st`, without that of hidden elements in it.
+// The text in an element with the style `st`. Hidden spans in it are left out in a mask and in
+// text that is only printed with its mask.
 priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree, depth: u32, mut out: std.bytes.Bytes) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
@@ -1534,7 +1541,7 @@ priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, style
             if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_description(dom, cid) {
                 let child_st = svg_clone_child_state(st)
                 svg_apply_node_attrs(mut child_st, dom, cid, 0.0, 0.0, styled, false)
-                if !child_st.display_none && child_st.visible && child_st.opacity > 0.0 {
+                if (!st.is_masked_text && !st.is_in_mask) || (!child_st.display_none && child_st.visible && child_st.opacity > 0.0) {
                     svg_collect_text_content(dom, cid, child_st, styled, depth + 1, mut out)
                 }
             } else if dom.nodes[cid.to_u64()].kind == NodeKind.Text {
@@ -1870,18 +1877,21 @@ priv fn svg_can_have_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
 // The box that a mask on an element is relative to. An element with only text has no shapes to size it by, so its
 // text is drawn to find where it ends up. Next to shapes, text doesn't count.
 priv fn svg_masked_bbox(
-    dom: DomTree, node_id: u32, tag: str, parent_st: SvgState, st: SvgState, vb_w: f64, vb_h: f64,
+    dom: DomTree, node_id: u32, tag: str, parent_st: SvgState, mut st: SvgState, vb_w: f64, vb_h: f64,
     mut defs: SvgDefs, styled: StyledTree, depth: u32, mut reg: FontRegistry,
 ) -> Rect {
     let bbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
     if (bbox.w > 0.0 && bbox.h > 0.0) || !svg_can_have_text(dom, node_id, 0) { return bbox }
+    st.is_masked_text = true
     let .Some(to_local) = svg_matrix_inverse(st.ctm) else { return bbox }
     let (visits, uses) = (defs.render_visits, defs.use_expansions)
     defs.render_visits = defs.measure_visits
     defs.use_expansions = defs.measure_uses
     defs.is_measuring = true
     let drawn: Vec<DrawCommand> = []
-    svg_render_element(dom, node_id, parent_st, vb_w, vb_h, mut defs, styled, depth, mut reg, mut drawn)
+    let text_st = parent_st.clone()
+    text_st.is_masked_text = true
+    svg_render_element(dom, node_id, text_st, vb_w, vb_h, mut defs, styled, depth, mut reg, mut drawn)
     defs.is_measuring = false
     defs.measure_visits = defs.render_visits
     defs.measure_uses = defs.use_expansions
@@ -2956,26 +2966,41 @@ priv fn svg_emit_shape(
             })
         }
     } else {
-        cmds.push(DrawCommand.DrawPath {
-            path: VectorPath {
-                ops: tx_ops
-                fill_color
-                fill_gradient
-                fill_rule: st.fill_rule
-                stroke_color
-                stroke_width: scaled_sw
-                line_cap: st.line_cap
-                line_join: st.line_join
-                dash_array: scaled_dash
-                dash_offset: st.dash_offset * stroke_scale
-                fill_opacity: fill_alpha
-                stroke_opacity: stroke_alpha
-                fill_radial_gradient
-                stroke_gradient
-                stroke_radial_gradient
-                paint_order_stroke_first: st.paint_order_stroke_first
+        // Drawing both at once lets a translucent stroke replace the fill, which can empty a mask.
+        let is_translucent = std.f64.min(fill_alpha, stroke_alpha) < 0.999 || for c in [fill_color, stroke_color] { if c is .Some(v) && v.a < 255u8 { break true } } else { false }
+        let is_split = st.is_mask_content && is_translucent && has_fill && has_stroke && !st.paint_order_stroke_first
+        let path = VectorPath {
+            ops: tx_ops
+            fill_color
+            fill_gradient
+            fill_rule: st.fill_rule
+            stroke_color
+            stroke_width: scaled_sw
+            line_cap: st.line_cap
+            line_join: st.line_join
+            dash_array: scaled_dash
+            dash_offset: st.dash_offset * stroke_scale
+            fill_opacity: fill_alpha
+            stroke_opacity: stroke_alpha
+            fill_radial_gradient
+            stroke_gradient
+            stroke_radial_gradient
+            paint_order_stroke_first: st.paint_order_stroke_first
+        }
+        if is_split {
+            let b = svg_ops_bbox(path.ops.view_of())
+            if b.w > 0.001 && b.h > 0.001 {
+                let fill = path.clone()
+                fill.stroke_color = .None
+                fill.stroke_gradient = .None
+                fill.stroke_radial_gradient = .None
+                cmds.push(DrawCommand.DrawPath { path: move fill })
             }
-        })
+            path.fill_color = .None
+            path.fill_gradient = .None
+            path.fill_radial_gradient = .None
+        }
+        cmds.push(DrawCommand.DrawPath { path: move path })
     }
     if use_group {
         cmds.push(DrawCommand.EndOpacityGroup)
@@ -3085,7 +3110,7 @@ priv fn svg_render_element(
             let ubbox = if m_units == "userspaceonuse" && mc_units != "objectboundingbox" {
                 Rect.zero()
             } else {
-                svg_masked_bbox(dom, node_id, tag, parent_st, st, vb_w, vb_h, mut defs, styled, depth, mut reg)
+                svg_masked_bbox(dom, node_id, tag, parent_st, mut st, vb_w, vb_h, mut defs, styled, depth, mut reg)
             }
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
@@ -3123,6 +3148,7 @@ priv fn svg_render_element(
                 mask_st = svg_default_state(mask_ctm, mask_st.color)
             }
             mask_st.ctm = mask_ctm
+            mask_st.is_mask_content = true
             let mc = dom.nodes[mask_nid.to_u64()].first_child
             while mc != DOM_NONE {
                 svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
