@@ -27,6 +27,7 @@ pub struct CompressedPaginationOutput {
     pub pages: Vec<CompressedPage>
     pub outlines: Vec<OutlineEntry>
     pub anchor_pages: Map<str, u32> = Map.new()
+    pub extra_images: Vec<DecodedImage> = []
 }
 
 @derive(Copy)
@@ -278,6 +279,9 @@ priv struct Paginator {
     running_elements: Vec<RunningElementEntry> = []
     // Whether a header or footer template may hold links, which every page then keeps room for
     template_links: bool
+    cropped_images: Vec<DecodedImage> = []
+    cropped_keys: Vec<(u32, u32, u32, u32, u32, u32)> = []
+    next_cropped_img_id: u32 = 0u32
 }
 
 // ============================================================================
@@ -897,6 +901,128 @@ priv fn HRectRun.empty() -> HRectRun {
     HRectRun { active: false, x: 0.0, y: 0.0, x2: 0.0, h: 0.0, col: Color.transparent() }
 }
 
+priv fn rewrite_clipped_png_images(mut p: Paginator, base_images: [DecodedImage]) -> () {
+    if p.stream_cmds.is_empty() || base_images.is_empty() {
+        return
+    }
+    let has_img = for ci in 0..p.stream_cmds.len() {
+        if p.stream_cmds[ci] is DrawCommand.DrawImage { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_img {
+        return
+    }
+    let transform_depth: u32 = 0u32
+    let save_depths: Vec<u32> = []
+    for ci in 0..p.stream_cmds.len() {
+        match p.stream_cmds[ci] {
+            DrawCommand.SaveState => {
+                save_depths.push(transform_depth)
+            }
+            DrawCommand.RestoreState => {
+                if !save_depths.is_empty() {
+                    transform_depth = try { save_depths.pop()? } catch { std.NotFound { .. } => 0u32 }
+                }
+            }
+            DrawCommand.Transform { .. } => {
+                transform_depth += 1u32
+            }
+            DrawCommand.DrawImage { image_id, rect: img_r } => {
+                if transform_depth != 0u32 || img_r.w <= 0.0 || img_r.h <= 0.0 {
+                    continue
+                }
+                let clip_opt: Option<Rect> = if ci >= 1u64 {
+                    if p.stream_cmds[ci - 1u64] is DrawCommand.ClipRect { rect, .. } {
+                        .Some(rect)
+                    } else if ci >= 2u64 && (p.stream_cmds[ci - 1u64] is DrawCommand.BeginFigure { .. }) {
+                        if p.stream_cmds[ci - 2u64] is DrawCommand.ClipRect { rect, .. } {
+                            .Some(rect)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                let .Some(cbox_r) = clip_opt else { continue }
+                if img_r.x >= cbox_r.x - 0.5
+                    && img_r.y >= cbox_r.y - 0.5
+                    && img_r.x + img_r.w <= cbox_r.x + cbox_r.w + 0.5
+                    && img_r.y + img_r.h <= cbox_r.y + cbox_r.h + 0.5
+                {
+                    continue
+                }
+                let src_idx: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+                for ii in 0..base_images.len() {
+                    if base_images[ii].id == image_id {
+                        src_idx = ii
+                        break
+                    }
+                }
+                if src_idx >= base_images.len() {
+                    continue
+                }
+                let src = base_images[src_idx]
+                if src.format != ImageFormat.Png || src.width == 0u32 || src.height == 0u32 {
+                    continue
+                }
+                let sw = src.width.to_f64()
+                let sh = src.height.to_f64()
+                let sx = sw / img_r.w
+                let sy = sh / img_r.h
+                let x0 = std.f64.clamp(std.f64.floor((cbox_r.x - img_r.x) * sx + 1.0e-6), 0.0, sw).to_u32()
+                let y0 = std.f64.clamp(std.f64.floor((cbox_r.y - img_r.y) * sy + 1.0e-6), 0.0, sh).to_u32()
+                let x1 = std.f64.clamp(std.f64.ceil((cbox_r.x + cbox_r.w - img_r.x) * sx - 1.0e-6), 0.0, sw).to_u32()
+                let y1 = std.f64.clamp(std.f64.ceil((cbox_r.y + cbox_r.h - img_r.y) * sy - 1.0e-6), 0.0, sh).to_u32()
+                if x1 <= x0 || y1 <= y0 {
+                    continue
+                }
+                let cw = x1 - x0
+                let ch = y1 - y0
+                if cw == src.width && ch == src.height {
+                    continue
+                }
+                let sub_id: u32 = 0u32
+                for ki in 0..p.cropped_keys.len() {
+                    let k = p.cropped_keys[ki]
+                    if k.0 == image_id && k.1 == x0 && k.2 == y0 && k.3 == cw && k.4 == ch {
+                        sub_id = k.5
+                        break
+                    }
+                }
+                if sub_id == 0u32 {
+                    if p.next_cropped_img_id == 0u32 {
+                        p.next_cropped_img_id = highest_image_id(base_images) + 1u32
+                    }
+                    let cand_id = p.next_cropped_img_id
+                    if crop_decoded_image_subrect(src, cand_id, x0, y0, cw, ch) is .Some(cropped) {
+                        p.next_cropped_img_id = cand_id + 1u32
+                        p.cropped_keys.push((image_id, x0, y0, cw, ch, cand_id))
+                        p.cropped_images.push(move cropped)
+                        sub_id = cand_id
+                    }
+                }
+                if sub_id != 0u32 {
+                    let sub_x = img_r.x + x0.to_f64() * (img_r.w / sw)
+                    let sub_y = img_r.y + y0.to_f64() * (img_r.h / sh)
+                    let sub_w = cw.to_f64() * (img_r.w / sw)
+                    let sub_h = ch.to_f64() * (img_r.h / sh)
+                    p.stream_cmds[ci] = DrawCommand.DrawImage {
+                        image_id: sub_id
+                        rect: Rect { x: sub_x, y: sub_y, w: sub_w, h: sub_h }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
 priv fn enc_append_cmds(mut p: Paginator, pw: f64, ph: f64) -> () {
     if p.stream_cmds.is_empty() {
         return
@@ -1140,6 +1266,7 @@ priv fn flush_paint_one_box(
         p.run_pool, mut p.extras, fonts, images, page_clip,
     )
     if p.stream_cmds.len() >= 64u64 {
+        rewrite_clipped_png_images(mut p, images)
         enc_append_cmds(mut p, pw, ph)
     }
 }
@@ -1291,6 +1418,7 @@ priv fn flush_ready_pages(
                 )
             }
             end_page_content(mut p.stream_cmds, p.pages[pg_u])
+            rewrite_clipped_png_images(mut p, images)
             let fb_cmds = std.mem.take(mut p.stream_cmds)
             p.stream_pages[pg_u] = .Some(CompressedPage {
                 width: pw
@@ -1405,6 +1533,7 @@ priv fn flush_ready_pages(
                 )
             }
             end_page_content(mut p.stream_cmds, p.pages[pg_u])
+            rewrite_clipped_png_images(mut p, images)
             enc_append_cmds(mut p, pw, ph)
             let empty_links: Vec<LinkAnnotation> = []
             if direct_sw {
@@ -8585,6 +8714,17 @@ priv fn push_rounded_rect_path_ops(mut ops: Vec<PathOp>, rect: Rect, radii: Corn
     ops.push(PathOp.Close)
 }
 
+// Abramowitz & Stegun 26.2.23 rational approximation for standard normal inverse CDF (error < 4.5e-4).
+priv fn normal_inv_cdf(p_in: f64) -> f64 {
+    let p = std.f64.clamp(p_in, 0.0001, 0.9999)
+    let sign = if p < 0.5 { -1.0 } else { 1.0 }
+    let q = if p < 0.5 { p } else { 1.0 - p }
+    let t = std.f64.sqrt(-2.0 * std.f64.ln(q))
+    let num = 2.515517 + (0.802853 + 0.010328 * t) * t
+    let den = 1.0 + (1.432788 + (0.189269 + 0.001308 * t) * t) * t
+    sign * (t - num / den)
+}
+
 priv fn paint_box_shadows(
     mut cmds: Vec<DrawCommand>,
     rect: Rect,
@@ -8593,6 +8733,7 @@ priv fn paint_box_shadows(
     cut_edges: u8 = 0u8,
     stitched_y_off: f64 = 0.0,
     stitched_h: f64 = 0.0,
+    clip_inset: EdgeValues = EdgeValues.zero(),
 ) -> () {
     let any_outset = for i in 0..shadows.len() {
         if !shadows[i].inset && !shadows[i].color.is_transparent() {
@@ -8638,7 +8779,18 @@ priv fn paint_box_shadows(
         h: std.f64.max(0.0, clip_y1 - clip_y0)
     }
     push_rounded_rect_path_ops(mut clip_ops, outer, CornerRadii.zero())
-    push_rounded_rect_path_ops(mut clip_ops, rect, radii)
+    let hole_r = Rect {
+        x: rect.x + clip_inset.left
+        y: rect.y + clip_inset.top
+        w: std.f64.max(0.0, rect.w - clip_inset.left - clip_inset.right)
+        h: std.f64.max(0.0, rect.h - clip_inset.top - clip_inset.bottom)
+    }
+    let hole_rad = if clip_inset.top > 0.0 || clip_inset.right > 0.0 || clip_inset.bottom > 0.0 || clip_inset.left > 0.0 {
+        clamp_radii_to_rect(inset_radii(radii, clip_inset), hole_r)
+    } else {
+        radii
+    }
+    push_rounded_rect_path_ops(mut clip_ops, hole_r, hole_rad)
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.ClipPath { ops: move clip_ops, fill_rule: FillRule.EvenOdd })
 
@@ -8658,6 +8810,37 @@ priv fn paint_box_shadows(
             }
             let srad = spread_radii(radii, sh.spread)
             cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: sh.color })
+        } else if sh.color.a > 0u8 && sh.color.a <= 24u8 {
+            // Exact inverse-CDF placement for low-alpha shadows: each 1/255 shell (PDF /ca 0.004)
+            // sits at the Gaussian z where the continuous CDF crosses the shell's midpoint quantile,
+            // capped at SkBlurMask's 3-pass box-blur visible 1/255 tail (~1.86 sigma).
+            let sigma = sh.blur * 0.5
+            let base_rad = spread_radii(radii, sh.spread)
+            let n_shells = sh.color.a.to_u64()
+            let denom = n_shells.to_f64()
+            for step in 0..n_shells {
+                let mid_cdf = (step.to_f64() + 0.5) / denom
+                let z = std.f64.min(1.86, normal_inv_cdf(1.0 - mid_cdf))
+                let blur_d = sigma * z
+                let expand = sh.spread + blur_d
+                let sw = shadow_src.w + expand * 2.0
+                let sh_h = shadow_src.h + expand * 2.0
+                if sw > 0.0 && sh_h > 0.0 {
+                    let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 1u8)
+                    let sr = Rect {
+                        x: shadow_src.x + sh.offset_x - expand
+                        y: shadow_src.y + sh.offset_y - expand
+                        w: sw
+                        h: sh_h
+                    }
+                    let srad = if base_rad.is_zero() {
+                        CornerRadii.uniform(std.f64.max(0.0, blur_d + sigma * 0.85))
+                    } else {
+                        expand_radii(base_rad, blur_d)
+                    }
+                    cmds.push(DrawCommand.FillRect { rect: sr, radii: clamp_radii_to_rect(srad, sr), color: layer_col })
+                }
+            }
         } else {
             // 18-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5)
             let sigma = sh.blur * 0.5
@@ -9869,6 +10052,22 @@ priv fn paint_borders_sides(
             inset_radii(r_out, EdgeValues { top: bt, right: br, bottom: bb, left: bl }),
             inner_r,
         )
+        // Single solid border side on a rounded box with sharp corners on that side:
+        // fill the exact axis-aligned border strip inside the outer rounded clip (matching Skia).
+        if bl > 0.0 && bt <= 0.0 && br <= 0.0 && bb <= 0.0
+            && r_out.tl <= 0.0 && r_out.bl <= 0.0
+            && border_left.style == BorderStyle.Solid && !border_left.color.is_transparent()
+        {
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.ClipRect { rect, radii: r_out })
+            cmds.push(DrawCommand.FillRect {
+                rect: Rect { x: rect.x, y: rect.y, w: bl, h: rect.h }
+                radii: CornerRadii.zero()
+                color: border_left.color
+            })
+            cmds.push(DrawCommand.RestoreState)
+            return
+        }
         let ring_ops: Vec<PathOp> = []
         let outer_ring_clipped = if clip_r is .Some(cr)
             && (rect.x < cr.x - 0.001 || rect.y < cr.y - 0.001
@@ -10636,7 +10835,11 @@ priv fn text_is_covered(
                 return true
             }
         }
-        if b.kind == BoxKind.Image || b.kind == BoxKind.Svg { ink.add(b.rect) }
+        if b.kind == BoxKind.Image {
+            ink.add(Rect { x: b.rect.x, y: b.rect.y, w: b.rect.w, h: b.rect.h + 0.5 })
+        } else if b.kind == BoxKind.Svg {
+            ink.add(b.rect)
+        }
         for ri in b.run_start.to_u64()..b.run_start.to_u64() + b.run_len.to_u64() {
             if ri >= run_pool.len() { break }
             let run = run_pool.get(ri)
@@ -12233,6 +12436,149 @@ priv fn background_area(
     (inset_background_rect(paint_r, ins), inset_radii(radii, ins))
 }
 
+priv fn background_covered_by_opaque_image(
+    b: LayoutBox,
+    bg_r: Rect,
+    styles: StylePool,
+    edge_pool: EdgePool,
+    extras: [LayoutExtra],
+    images: [DecodedImage],
+) -> bool {
+    if b.kind == BoxKind.Image || images.is_empty() || b.children.is_empty() {
+        return false
+    }
+    for ci in 0..b.children.len() {
+        let ch = b.children[ci]
+        if ch.kind != BoxKind.Image || ch.extra_id == BOX_EXTRA_NONE { continue }
+        let eidx = ch.extra_id.to_u64()
+        if eidx >= extras.len() { continue }
+        let .Some(img_id) = extras[eidx].image_id else { continue }
+        let cs = styles.styles[ch.style_id.to_u64()]
+        if cs.visibility != Visibility.Visible
+            || cs.opacity < 0.999
+            || !cs.border_radius.is_zero()
+            || cs.has_any_transform()
+            || !(cs.clip_path is ClipPathSpec.None)
+            || !cs.filters.is_empty()
+            || cs.mix_blend_mode != BlendMode.Normal
+        {
+            continue
+        }
+        let cr = snap_rect_px(box_content_rect(ch, edge_pool, extras))
+        let pr = snap_rect_px(ch.rect)
+        if pr.x > bg_r.x + 0.01 || pr.y > bg_r.y + 0.01
+            || pr.x + pr.w < bg_r.x + bg_r.w - 0.01 || pr.y + pr.h < bg_r.y + bg_r.h - 0.01
+        {
+            continue
+        }
+        if cr.x > bg_r.x + 0.01 || cr.y > bg_r.y + 0.01
+            || cr.x + cr.w < bg_r.x + bg_r.w - 0.01 || cr.y + cr.h < bg_r.y + bg_r.h - 0.01
+        {
+            continue
+        }
+        for ii in 0..images.len() {
+            if images[ii].id == img_id && images[ii].format == ImageFormat.Jpeg && images[ii].alpha.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_underline_skip_ranges(
+    run: TextRun,
+    dec: ComputedStyle,
+    fonts: FontRegistry,
+    dec_fs: f64,
+    metrics: FontMetrics,
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if !dec.text_underline
+        || dec.text_decoration_skip_ink_none
+        || dec.text_decoration_style != TextDecorationStyle.Solid
+        || !fonts.is_truetype(run.font_id)
+        || run.gids.is_empty()
+        || run.font_size <= 0.0
+    {
+        return out
+    }
+    let upem = if metrics.units_per_em > 0 { metrics.units_per_em.to_f64() } else { 1000.0 }
+    let fs_px = dec_fs * (96.0 / 72.0)
+    let h_px = if dec.text_decoration_thickness > 0.0 {
+        std.f64.max(1.0, dec.text_decoration_thickness * (96.0 / 72.0))
+    } else if dec.text_decoration_thickness_pct > 0.0 {
+        std.f64.max(1.0, (dec.text_decoration_thickness_pct / 100.0) * fs_px)
+    } else if dec.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
+        std.f64.max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
+    } else {
+        std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
+    }
+    let thickness = if dec.text_decoration_thickness > 0.0 {
+        std.f64.max(0.75, dec.text_decoration_thickness)
+    } else if dec.text_decoration_thickness_pct > 0.0 {
+        std.f64.max(0.75, (dec.text_decoration_thickness_pct / 100.0) * dec_fs)
+    } else if dec.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
+        std.f64.max(0.75, (metrics.underline_thickness.to_f64() / upem) * dec_fs)
+    } else {
+        h_px * 0.75
+    }
+    let u_top_px = if !dec.text_underline_offset.is_auto() {
+        std.f64.floor(dec.text_underline_offset.resolve(dec_fs) * (96.0 / 72.0) + 0.5)
+    } else {
+        let up_units = if metrics.underline_position < 0 { -metrics.underline_position.to_f64() } else { upem * 0.095 }
+        let base_top = if h_px >= 2.0 {
+            std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) + 0.5))
+        } else {
+            std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+        }
+        if h_px > std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
+            std.f64.max(1.0, std.f64.ceil(h_px * 0.5))
+        } else {
+            base_top
+        }
+    }
+    let u_mid_1000 = -(((u_top_px + h_px * 0.5) * 0.75) / run.font_size) * 1000.0
+    let scale = run.font_size / 1000.0
+    let pad = thickness * 0.9
+    let gx = run.x
+    for gi in 0..run.gids.len() {
+        let gid = run.gids[gi]
+        let .Some(ink) = fonts.subset_glyph_ink(run.font_id, gid) else { continue }
+        let cp = fonts.subset_glyph_unicode(run.font_id, gid)
+        if ink.has_ink && ink.y0 < u_mid_1000 && cp != 47u32 && cp != 92u32 {
+            let x0 = ink.x0
+            let x1 = ink.x1
+            let span = x1 - x0
+            let (ilo, ihi) = if cp == 112u32 {
+                // 'p': descender is left vertical stem
+                (x0, x0 + span * 0.25)
+            } else if cp == 113u32 {
+                // 'q': descender is right vertical stem
+                (x1 - span * 0.25, x1)
+            } else if cp == 121u32 {
+                // 'y': descender tail lies in left-to-center region
+                (x0, x0 + span * 0.55)
+            } else {
+                (x0, x1)
+            }
+            let s0 = gx + ilo * scale - pad
+            let s1 = gx + ihi * scale + pad
+            if !out.is_empty() && s0 <= out[out.len() - 1u64].1 + 0.05 {
+                let last = out.len() - 1u64
+                if s1 > out[last].1 {
+                    out[last] = (out[last].0, s1)
+                }
+            } else {
+                out.push((s0, s1))
+            }
+        }
+        let kern_1000 = if gi < run.kerns.len() { run.kerns[gi] } else { 0.0 }
+        let ws_extra = if cp == 32u32 { run.word_spacing } else { 0.0 }
+        gx = gx + (ink.adv + kern_1000) * scale + run.letter_spacing + ws_extra
+    }
+    out
+}
+
 priv fn paint_background_fill(
     mut cmds: Vec<DrawCommand>,
     b: LayoutBox,
@@ -12245,15 +12591,24 @@ priv fn paint_background_fill(
     bg_r: Rect,
     bg_rad: CornerRadii,
     is_collapsed_table: bool,
+    skip_solid_bg: bool = false,
 ) -> () {
     let st = style_pool.styles[b.style_id.to_u64()]
-    if !st.background_color.is_transparent()
+    if !skip_solid_bg && !st.background_color.is_transparent()
         && !(st.overflow != Overflow.Visible && !radii.is_zero()
             && !is_collapsed_table
             && borders_sides_are_uniform(st.border_top, st.border_right, st.border_bottom, st.border_left)
             && solid_border_inset(st.border_top) > 0.0
             && background_covered(b, origin, style_pool)) {
-        cmds.push(DrawCommand.FillRect { rect: bg_r, radii: bg_rad, color: st.background_color })
+        if b.kind == BoxKind.Image && !bg_rad.is_zero() {
+            // Match Blink/Skia replaced <img> overflow:clip rounded background (`W n` + `re f`).
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.ClipRect { rect: bg_r, radii: bg_rad })
+            cmds.push(DrawCommand.FillRect { rect: bg_r, radii: CornerRadii.zero(), color: st.background_color })
+            cmds.push(DrawCommand.RestoreState)
+        } else {
+            cmds.push(DrawCommand.FillRect { rect: bg_r, radii: bg_rad, color: st.background_color })
+        }
     }
     let extra_id = if b.extra_id != BOX_EXTRA_NONE && b.extra_id.to_u64() < extras.len() { b.extra_id } else { BOX_EXTRA_NONE }
     paint_all_background_layers(mut cmds, st, extra_id, extras, box_paint_raw, edges, radii, bg_r, bg_rad, false)
@@ -12526,13 +12881,28 @@ priv fn run_paint_stack(
                 let is_split = (b.flags & BOX_FLAG_SPLIT) != 0u8
                 let own_decorations = visible && !decorated && !runs_only
                 if own_decorations && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    let edges = edge_pool.edges[b.edges_id.to_u64()]
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         let sh_cut = if has_extra { extras[b.extra_id.to_u64()].slice_cut_edges } else { 0u8 }
                         let sh_yoff = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_y_offset } else { 0.0 }
                         let sh_th = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_total_h } else { 0.0 }
-                        paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of(), sh_cut, sh_yoff, sh_th)
+                        let sh_st = style_pool.styles[sid]
+                        // Blink BoxPainterBase::PaintNormalBoxShadow clips outset shadow to the inner
+                        // padding-box when all 4 borders are opaque solid and the background is opaque,
+                        // preventing an anti-aliasing seam between the outer border stroke and shadow.
+                        let sh_inset = if !sh_st.background_color.is_transparent() && sh_st.background_color.a == 255u8
+                            && sh_st.border_top.style == BorderStyle.Solid && sh_st.border_top.color.a == 255u8
+                            && sh_st.border_right.style == BorderStyle.Solid && sh_st.border_right.color.a == 255u8
+                            && sh_st.border_bottom.style == BorderStyle.Solid && sh_st.border_bottom.color.a == 255u8
+                            && sh_st.border_left.style == BorderStyle.Solid && sh_st.border_left.color.a == 255u8
+                            && (edges.border.top > 0.0 || edges.border.right > 0.0 || edges.border.bottom > 0.0 || edges.border.left > 0.0)
+                        {
+                            edges.border
+                        } else {
+                            EdgeValues.zero()
+                        }
+                        paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of(), sh_cut, sh_yoff, sh_th, sh_inset)
                     }
-                    let edges = edge_pool.edges[b.edges_id.to_u64()]
                     let origin = inset_background_rect(box_paint_raw, edges.border)
                     let clip = style_pool.styles[sid].background_clip
                     let (bg_r, bg_rad) = background_area(
@@ -12666,9 +13036,12 @@ priv fn run_paint_stack(
                             cmds.push(DrawCommand.RestoreState)
                             own_decorations = false
                         } else {
+                            let skip_bg = bg_rad.is_zero()
+                                && style_pool.styles[sid].box_shadows.is_empty()
+                                && background_covered_by_opaque_image(b, bg_r, style_pool, edge_pool, extras.view_of(), images)
                             paint_background_fill(
                                 mut cmds, b, style_pool, extras.view_of(), box_paint_raw, edges, origin,
-                                radii, bg_r, bg_rad, is_collapsed_table,
+                                radii, bg_r, bg_rad, is_collapsed_table, skip_bg,
                             )
                         }
                     }
@@ -12798,6 +13171,22 @@ priv fn run_paint_stack(
                         if extras[eidx].image_id is .Some(img_id) {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let img_r = if pushed_transform { cr } else { snap_rect_px(cr) }
+                            // Match Skia SkPDFDevice float32 image matrix entry: float32(float32(dst_css / src_px) * src_px * 3.125) * 0.24
+                            if !pushed_transform {
+                                for ii in 0..images.len() {
+                                    if images[ii].id == img_id && images[ii].width > 0u32 && images[ii].height > 0u32 {
+                                        let sw = images[ii].width.to_f64()
+                                        let sh = images[ii].height.to_f64()
+                                        let sx_f32 = ((img_r.w / 0.75) / sw).to_f32().to_f64()
+                                        let sy_f32 = ((img_r.h / 0.75) / sh).to_f32().to_f64()
+                                        let w_300 = (sx_f32 * sw * 3.125).to_f32().to_f64()
+                                        let h_300 = (sy_f32 * sh * 3.125).to_f32().to_f64()
+                                        img_r.w = w_300 * 0.24
+                                        img_r.h = h_300 * 0.24
+                                        break
+                                    }
+                                }
+                            }
                             // PNT-08: Clip replaced <img> to its content box only when rounded or overflowing
                             // (a redundant sharp ClipRect identical to img_r triggers Poppler subpixel clip truncation).
                             let cbox_r = inset_background_rect(inset_background_rect(paint_r, img_edges.border), img_edges.padding)
@@ -12988,8 +13377,12 @@ priv fn run_paint_stack(
                                     if dec.text_underline || dec.text_overline {
                                         let under_st = dec
                                         under_st.text_line_through = false
+                                        let skip_r = compute_underline_skip_ranges(
+                                            run, under_st, fonts, dec_fs, fonts.metrics(dec_fid),
+                                        )
                                         let u_cmds = build_text_decoration_commands_geom(
                                             rx, dec_y, rw, dec_fs, dec.color, under_st, fonts.metrics(dec_fid),
+                                            skip_r.view_of(),
                                         )
                                         for dc in move u_cmds {
                                             cmds.push(move dc)
@@ -13805,13 +14198,36 @@ priv fn paint_margin_boxes_with_running(
             _ => free * 0.5
         }
         let y = rect.y + item.inset.top + dy + ascent + lead
-        for line in lines {
-            let x = align_line_x(rect.x + item.inset.left, w, line.width, mb.text_align)
-            let run = fonts.shape_run(font_id, line.text, mb.font_size, mb.color, x,
-                if ttf { blink_snap_px_pt(y) } else { y }, mb.letter_spacing, line.word_spacing, mb.ligatures, mb.numeric)
-            paint_color_glyphs(fonts, mut run)
-            cmds.push(DrawCommand.DrawText { run: move run })
-            y += line_h
+        let y_eff = if ttf { blink_snap_px_pt(y) } else { y }
+        let split_tokens = lines.len() == 1u64 && mb.content.len() > 1u64 && ttf && lines[0].word_spacing == 0.0
+        if split_tokens {
+            let parts: Vec<str> = []
+            let part_ws: Vec<f64> = []
+            let total_lu_w = 0.0
+            for ti in 0..mb.content.len() {
+                let part_s = evaluate_content_tokens(mb.content[ti..(ti + 1u64)], page_num, total_pages, doc_title, str_start, str_first, str_last)
+                if part_s.is_empty() { continue }
+                let pw = blink_layout_unit_ceil_pt(fonts.measure_text(font_id, part_s, mb.font_size, mb.letter_spacing, mb.ligatures, mb.numeric))
+                parts.push(move part_s)
+                part_ws.push(pw)
+                total_lu_w = total_lu_w + pw
+            }
+            let cur_x = align_line_x(rect.x + item.inset.left, w, total_lu_w, mb.text_align)
+            for pi in 0..parts.len() {
+                let run = fonts.shape_run(font_id, parts[pi], mb.font_size, mb.color, cur_x, y_eff, mb.letter_spacing, 0.0, mb.ligatures, mb.numeric)
+                paint_color_glyphs(fonts, mut run)
+                cmds.push(DrawCommand.DrawText { run: move run })
+                cur_x = cur_x + part_ws[pi]
+            }
+        } else {
+            for line in lines {
+                let x = align_line_x(rect.x + item.inset.left, w, line.width, mb.text_align)
+                let run = fonts.shape_run(font_id, line.text, mb.font_size, mb.color, x,
+                    if ttf { blink_snap_px_pt(y) } else { y }, mb.letter_spacing, line.word_spacing, mb.ligatures, mb.numeric)
+                paint_color_glyphs(fonts, mut run)
+                cmds.push(DrawCommand.DrawText { run: move run })
+                y += line_h
+            }
         }
     }
 }
@@ -13865,6 +14281,7 @@ priv struct BuiltPagination {
     late_abs_pages: Vec<Vec<LayoutBox>> = []
     running_elements: Vec<RunningElementEntry> = []
     anchor_pages: Map<str, u32> = Map.new()
+    cropped_images: Vec<DecodedImage> = []
 }
 
 priv fn paginate_into_builders_impl(
@@ -14130,6 +14547,7 @@ priv fn paginate_into_builders_impl(
         late_abs_pages: move p.late_abs_pages
         running_elements: move p.running_elements
         anchor_pages: move anchor_pages
+        cropped_images: move p.cropped_images
     }
 }
 
@@ -14435,7 +14853,9 @@ pub fn paginate_document_compressed(
     }
 
     let total_pages = built.pages.len().to_u32()
-    let image_base = highest_image_id(images)
+    let base_max = highest_image_id(images)
+    let crop_max = highest_image_id(built.cropped_images.view_of())
+    let image_base = if crop_max > base_max { crop_max } else { base_max }
     let out_pages: Vec<CompressedPage> = Vec.with_capacity<CompressedPage>(built.pages.len())
     let running_strings: Vec<(str, str)> = []
     let running_elems_state: Vec<(str, u32)> = []
@@ -14555,6 +14975,7 @@ pub fn paginate_document_compressed(
         pages: move out_pages
         outlines: move built.outlines
         anchor_pages: move built.anchor_pages
+        extra_images: move built.cropped_images
     }
 }
 
@@ -16430,6 +16851,10 @@ pub fn StreamingPaginatorSession.finish_trailer(
         }
         sess.p.deferred_annots = []
         sess.p.raw_links = []
+        let cropped = std.mem.take(mut sess.p.cropped_images)
+        for cimg in move cropped {
+            images.push(move cimg)
+        }
         sw.write_trailer_and_eof_with_named(meta, fonts, mut images, sess.p.outlines.view_of(), named)
         sess.p.sw = .Some(move sw)
     }

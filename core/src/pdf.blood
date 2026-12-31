@@ -243,14 +243,6 @@ priv fn push_color_comp(mut b: std.bytes.Bytes, c: u8) -> () {
     b.push_bytes(buf[0..len])
 }
 
-priv fn push_rgb_triplet(mut b: std.bytes.Bytes, c: Color) -> () {
-    push_color_comp(mut b, c.r)
-    b.push_byte(32u8)
-    push_color_comp(mut b, c.g)
-    b.push_byte(32u8)
-    push_color_comp(mut b, c.b)
-}
-
 priv fn push_color_comp_4(mut b: std.bytes.Bytes, c: u8) -> () {
     if c == 0u8 {
         b.push_byte(48u8)
@@ -276,6 +268,14 @@ priv fn push_rgb_triplet_4(mut b: std.bytes.Bytes, c: Color) -> () {
     push_color_comp_4(mut b, c.g)
     b.push_byte(32u8)
     push_color_comp_4(mut b, c.b)
+}
+
+priv fn push_rgb_triplet(mut b: std.bytes.Bytes, c: Color) -> () {
+    push_color_comp(mut b, c.r)
+    b.push_byte(32u8)
+    push_color_comp(mut b, c.g)
+    b.push_byte(32u8)
+    push_color_comp(mut b, c.b)
 }
 
 priv fn push_u64_padded10(mut b: std.bytes.Bytes, val: u64) -> () {
@@ -775,6 +775,7 @@ priv fn emit_gs_alpha_object(mut w: PdfWriter, key: AlphaPair) -> u32 {
     push_num(mut b, key.ca_milli.to_f64() / 1000.0)
     b.push_str(" /CA ")
     push_num(mut b, key.cap_milli.to_f64() / 1000.0)
+    b.push_str(" /SA true")
     if key.blend_mode != 0u8 {
         b.push_str(" /BM ")
         b.push_str(blend_mode_pdf_name(key.blend_mode))
@@ -1594,50 +1595,51 @@ priv fn push_point(mut s: std.bytes.Bytes, x: f64, y: f64) -> () {
     push_num(mut s, y)
 }
 
-// Subdivide a 90-degree elliptical corner into 4 cubic Bezier arcs (22.5 deg each,
-// matching Skia's exact SkRRect PDF emission so Poppler never flattens small-radius corners
-// into visible octagons). Start point is C + A, end point is C + B.
-priv fn push_quarter_arc_4(mut s: std.bytes.Bytes, cx: f64, cy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> () {
-    let k = 0.1313218561
-    let c1 = 0.9238795325
-    let s1 = 0.3826834324
-    let c2 = 0.7071067812
-    let ks1 = k * s1
-    let kc1 = k * c1
-    let kc2 = k * c2
-
-    // Seg 0: (1, 0) -> (c1, s1)
-    push_point(mut s, cx + ax + k * bx, cy + ay + k * by); s.push_byte(32u8)
-    push_point(mut s, cx + (c1 + ks1) * ax + (s1 - kc1) * bx, cy + (c1 + ks1) * ay + (s1 - kc1) * by); s.push_byte(32u8)
-    push_point(mut s, cx + c1 * ax + s1 * bx, cy + c1 * ay + s1 * by); s.push_str(" c\n")
-
-    // Seg 1: (c1, s1) -> (c2, c2)
-    push_point(mut s, cx + (c1 - ks1) * ax + (s1 + kc1) * bx, cy + (c1 - ks1) * ay + (s1 + kc1) * by); s.push_byte(32u8)
-    push_point(mut s, cx + (c2 + kc2) * ax + (c2 - kc2) * bx, cy + (c2 + kc2) * ay + (c2 - kc2) * by); s.push_byte(32u8)
-    push_point(mut s, cx + c2 * ax + c2 * bx, cy + c2 * ay + c2 * by); s.push_str(" c\n")
-
-    // Seg 2: (c2, c2) -> (s1, c1)
-    push_point(mut s, cx + (c2 - kc2) * ax + (c2 + kc2) * bx, cy + (c2 - kc2) * ay + (c2 + kc2) * by); s.push_byte(32u8)
-    push_point(mut s, cx + (s1 + kc1) * ax + (c1 - ks1) * bx, cy + (s1 + kc1) * ay + (c1 - ks1) * by); s.push_byte(32u8)
-    push_point(mut s, cx + s1 * ax + c1 * bx, cy + s1 * ay + c1 * by); s.push_str(" c\n")
-
-    // Seg 3: (s1, c1) -> (0, 1)
-    push_point(mut s, cx + (s1 - kc1) * ax + (c1 + ks1) * bx, cy + (s1 - kc1) * ay + (c1 + ks1) * by); s.push_byte(32u8)
-    push_point(mut s, cx + k * ax + bx, cy + k * ay + by); s.push_byte(32u8)
-    push_point(mut s, cx + bx, cy + by); s.push_str(" c\n")
+priv fn push_elliptical_arc_cubics(
+    mut s: std.bytes.Bytes,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    a0: f64,
+    a1: f64,
+    max_segs: u64 = 8u64,
+) -> () {
+    let segs: u64 = if max_segs <= 1u64 {
+        1u64
+    } else {
+        let rmax = std.f64.max(rx, ry)
+        let raw_segs: u64 = if rmax <= 4.0 { 4u64 } else { 8u64 }
+        if raw_segs > max_segs { max_segs } else { raw_segs }
+    }
+    let da = (a1 - a0) / segs.to_f64()
+    let q = da * 0.25
+    let k = (4.0 / 3.0) * (std.f64.sin(q) / std.f64.cos(q))
+    for i in 0..segs {
+        let t0 = a0 + da * i.to_f64()
+        let t1 = t0 + da
+        let c0 = std.f64.cos(t0)
+        let s0 = std.f64.sin(t0)
+        let c1 = std.f64.cos(t1)
+        let s1 = std.f64.sin(t1)
+        let x0 = cx + rx * c0
+        let y0 = cy + ry * s0
+        let x3 = cx + rx * c1
+        let y3 = cy + ry * s1
+        let x1 = x0 - k * rx * s0
+        let y1 = y0 + k * ry * c0
+        let x2 = x3 + k * rx * s1
+        let y2 = y3 - k * ry * c1
+        push_point(mut s, x1, y1)
+        s.push_byte(32u8)
+        push_point(mut s, x2, y2)
+        s.push_byte(32u8)
+        push_point(mut s, x3, y3)
+        s.push_str(" c\n")
+    }
 }
 
-priv fn push_quarter_arc_1(mut s: std.bytes.Bytes, cx: f64, cy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> () {
-    let k = 0.5522847498
-    push_point(mut s, cx + ax + bx * k, cy + ay + by * k)
-    s.push_byte(32u8)
-    push_point(mut s, cx + bx + ax * k, cy + by + ay * k)
-    s.push_byte(32u8)
-    push_point(mut s, cx + bx, cy + by)
-    s.push_str(" c\n")
-}
-
-priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: CornerRadii, page_h: f64, subdivide: bool = true) -> () {
+priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: CornerRadii, page_h: f64, max_segs: u64 = 8u64) -> () {
     let x = rect.x
     let y_bot = page_h - rect.y - rect.h
     let w = rect.w
@@ -1696,44 +1698,28 @@ priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: Corner
     s.push_str(" l\n")
     // Top-right corner
     if rtr_x > 0.0 && rtr_y > 0.0 {
-        if subdivide {
-            push_quarter_arc_4(mut s, x1 - rtr_x, y1 - rtr_y, 0.0, rtr_y, rtr_x, 0.0)
-        } else {
-            push_quarter_arc_1(mut s, x1 - rtr_x, y1 - rtr_y, 0.0, rtr_y, rtr_x, 0.0)
-        }
+        push_elliptical_arc_cubics(mut s, x1 - rtr_x, y1 - rtr_y, rtr_x, rtr_y, std.f64.PI * 0.5, 0.0, max_segs)
     }
     // Right edge: down to (x1, y0 + rbr_y)
     push_point(mut s, x1, y0 + rbr_y)
     s.push_str(" l\n")
     // Bottom-right corner
     if rbr_x > 0.0 && rbr_y > 0.0 {
-        if subdivide {
-            push_quarter_arc_4(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, 0.0, 0.0, -rbr_y)
-        } else {
-            push_quarter_arc_1(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, 0.0, 0.0, -rbr_y)
-        }
+        push_elliptical_arc_cubics(mut s, x1 - rbr_x, y0 + rbr_y, rbr_x, rbr_y, 0.0, -std.f64.PI * 0.5, max_segs)
     }
     // Bottom edge: left to (x0 + rbl_x, y0)
     push_point(mut s, x0 + rbl_x, y0)
     s.push_str(" l\n")
     // Bottom-left corner
     if rbl_x > 0.0 && rbl_y > 0.0 {
-        if subdivide {
-            push_quarter_arc_4(mut s, x0 + rbl_x, y0 + rbl_y, 0.0, -rbl_y, -rbl_x, 0.0)
-        } else {
-            push_quarter_arc_1(mut s, x0 + rbl_x, y0 + rbl_y, 0.0, -rbl_y, -rbl_x, 0.0)
-        }
+        push_elliptical_arc_cubics(mut s, x0 + rbl_x, y0 + rbl_y, rbl_x, rbl_y, -std.f64.PI * 0.5, -std.f64.PI, max_segs)
     }
     // Left edge: up to (x0, y1 - rtl_y). At a square corner `h` draws it, since a closing
     // segment without length would leave the corner of a stroke unjoined.
     if rtl_x > 0.0 && rtl_y > 0.0 {
         push_point(mut s, x0, y1 - rtl_y)
         s.push_str(" l\n")
-        if subdivide {
-            push_quarter_arc_4(mut s, x0 + rtl_x, y1 - rtl_y, -rtl_x, 0.0, 0.0, rtl_y)
-        } else {
-            push_quarter_arc_1(mut s, x0 + rtl_x, y1 - rtl_y, -rtl_x, 0.0, 0.0, rtl_y)
-        }
+        push_elliptical_arc_cubics(mut s, x0 + rtl_x, y1 - rtl_y, rtl_x, rtl_y, std.f64.PI, std.f64.PI * 0.5, max_segs)
     }
     s.push_str("h\n")
 }
@@ -2027,7 +2013,7 @@ priv fn emit_fill_rect_solid(
     } else {
         set_fill_rgb_tracked(mut st, mut s, color)
     }
-    push_rounded_rect_path(mut s, rect, radii, page_h, color.a >= 28u8)
+    push_rounded_rect_path(mut s, rect, radii, page_h, if color.a >= 64u8 { 4u64 } else { 1u64 })
     s.push_str("f\n")
     if has_alpha {
         s.push_str("Q\n")
@@ -3986,6 +3972,25 @@ priv fn emit_vector_path(
     }
     let do_solid_stroke = !has_stroke_grad && has_solid_stroke
 
+    if do_fill && !do_solid_stroke {
+        if path.clip_fill_rect is .Some(cfr) {
+            if eff_fill_color is .Some(fc) {
+                s.push_str("q\n")
+                let fill_alpha = fc.alpha_f64() * path.fill_opacity
+                if fill_alpha < 0.999 {
+                    push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill_alpha, fill_alpha))
+                }
+                push_path_ops(mut s, path.ops.view_of(), page_h)
+                s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
+                push_rgb_triplet(mut s, fc)
+                s.push_str(" rg\n")
+                push_rounded_rect_path(mut s, cfr, CornerRadii.zero(), page_h)
+                s.push_str("f\nQ\n")
+                return
+            }
+        }
+    }
+
     if do_fill || do_solid_stroke {
         // Thin axis-aligned butt-capped dashed 2-point line: emit a single multi-subpath filled
         // dash polygon (`m l l l h ... f`) matching SkPDF/Chrome (avoids Poppler's 1px stroke-snap
@@ -4648,7 +4653,7 @@ priv fn emit_draw_commands_range(
             DrawCommand.ClipRect { rect, radii } => {
                 end_text_if_open(mut st, mut s)
                 if rect.w > 0.0 && rect.h > 0.0 {
-                    push_rounded_rect_path(mut s, rect, radii, page_h)
+                    push_rounded_rect_path(mut s, rect, radii, page_h, 4u64)
                 } else {
                     // Without a path, viewers disagree on whether this clips anything.
                     s.push_str("0 0 0 0 re\n")
@@ -4921,7 +4926,7 @@ priv fn emit_draw_commands_range(
                             st = PdfStreamState.unknown()
                         } else {
                             s.push_str("q\n")
-                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            push_rounded_rect_path(mut s, rect, radii, page_h, 4u64)
                             s.push_str("W n\n")
                             push_gs_opt(mut s, res.gs_idx)
                             push_sh_end(mut s, res.sh_idx)
@@ -4989,13 +4994,13 @@ priv fn emit_draw_commands_range(
                     }
                     end_text_if_open(mut st, mut s)
                     s.push_str("q\n")
-                    push_num(mut s, rect.w)
+                    push_num_6(mut s, rect.w)
                     s.push_str(" 0 0 ")
-                    push_num(mut s, rect.h)
+                    push_num_6(mut s, rect.h)
                     s.push_byte(32u8)
-                    push_num(mut s, rect.x)
+                    push_num_6(mut s, rect.x)
                     s.push_byte(32u8)
-                    push_num(mut s, page_h - rect.y - rect.h)
+                    push_num_6(mut s, page_h - rect.y - rect.h)
                     s.push_str(" cm\n/Im")
                     s.push_u64(image_id.to_u64())
                     s.push_str(" Do\nQ\n")

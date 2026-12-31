@@ -5141,10 +5141,12 @@ priv fn layout_form_control(
     let cmds: Vec<DrawCommand> = []
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.ClipRect { rect: bar_r, radii: CornerRadii.uniform(bar_h * 0.5) })
+    cmds.push(DrawCommand.BeginOpacityGroup { alpha: 1.0 })
     push_form_fill_rect(mut cmds, 0.0, bar_y, mw, bar_h, 0.0, Color.rgb(239u8, 239u8, 239u8))
     push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, mw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgba(118u8, 118u8, 118u8, 77u8))
+    cmds.push(DrawCommand.EndOpacityGroup)
     cmds.push(DrawCommand.RestoreState)
-    let fill_w = std.f64.floor(ratio * std.f64.max(0.0, mw * (96.0 / 72.0) - 2.0) + 1.0e-9) * 0.75
+    let fill_w = std.f64.floor(ratio * std.f64.max(0.0, mw * (96.0 / 72.0) - 2.0) + 0.5) * 0.75
     let inner_h = std.f64.max(1.0, bar_h - 1.5)
     push_form_clipped_fill(mut cmds, Rect { x: 0.75, y: bar_y + 0.75, w: std.f64.max(0.0, mw - 1.5), h: inner_h }, inner_h * 0.5, fill_w, fill_col)
     make_form_svg_box(mut state, node_id, sid, margin, mw, mh, move cmds, inherited_href)
@@ -9370,12 +9372,29 @@ priv fn layout_inline_atoms_with_mut_floats(
         } else {
             eff_align
         }
+        let need_bidi = cur_is_rtl || bs_bidi_override
+        if !need_bidi && any_para_bidi {
+            for bk in ls..le {
+                if src_atoms[placed[bk]].kind is InlineAtomKind.Word { text }
+                    && (text_has_rtl_chars(text) || text_has_bidi_controls(text))
+                {
+                    need_bidi = true
+                    break
+                }
+                let cp0 = atom_cp_starts[bk]
+                if cp0 < para_levels.len() && para_levels[cp0] > 0u8 {
+                    need_bidi = true
+                    break
+                }
+            }
+        }
+
         let total_just_opps = space_count + cjk_opps
         let did_justify = want_justify && total_just_opps > 0u64 && line_w < avail_line_w
         if did_justify {
             let eff_line_w = line_w
-            // Account for boundary pair kerning across coalesced Word+Word (e.g. "inter-" + "word")
-            // and Word+Space runs when justifying!
+            // Account for boundary pair kerning across coalesced Word+Word (e.g. "inter-" + "word",
+            // "multi-" + "column") and Word+Space runs when justifying.
             let ka = ls
             while ka + 1u64 < le {
                 let a1 = src_atoms[placed[ka]]
@@ -9465,23 +9484,6 @@ priv fn layout_inline_atoms_with_mut_floats(
             line_has_sub_sup
             // The last line a line-clamp keeps is cut for its ellipsis too, which needs its runs' text
             do_ellipsis: do_ellipsis || is_clamped_last
-        }
-
-        let need_bidi = cur_is_rtl || bs_bidi_override
-        if !need_bidi && any_para_bidi {
-            for bk in ls..le {
-                if src_atoms[placed[bk]].kind is InlineAtomKind.Word { text }
-                    && (text_has_rtl_chars(text) || text_has_bidi_controls(text))
-                {
-                    need_bidi = true
-                    break
-                }
-                let cp0 = atom_cp_starts[bk]
-                if cp0 < para_levels.len() && para_levels[cp0] > 0u8 {
-                    need_bidi = true
-                    break
-                }
-            }
         }
 
         let final_pen_x = if need_bidi {
@@ -9798,6 +9800,11 @@ priv fn emit_ltr_line_atoms(
     let item_fs: f64 = 0.0
     let item_va = VerticalAlign.Baseline
     let do_lu_ceil = extra_space_w == 0.0 && extra_cjk_w == 0.0
+    let prev_kern_ok = false
+    let prev_kern_cp: u32 = 0u32
+    let prev_kern_font: u32 = 0u32
+    let prev_kern_fs: f64 = 0.0
+    let prev_kern_ls: f64 = 0.0
     let chrome_stack: Vec<ActiveChromeFrame> = []
     for soi in 0..start_opens.len() {
         let sp = start_opens[soi]
@@ -9820,6 +9827,7 @@ priv fn emit_ltr_line_atoms(
                     pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                 }
                 item_active = false
+                prev_kern_ok = false
                 let rec = rec_box.view()
                 pen_x = pen_x + rec.mar_l
                 let bx0 = pen_x
@@ -9832,6 +9840,7 @@ priv fn emit_ltr_line_atoms(
                     pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                 }
                 item_active = false
+                prev_kern_ok = false
                 let pop_c: Option<ActiveChromeFrame> = try { .Some(chrome_stack.pop()?) } catch { std.NotFound { .. } => .None }
                 if pop_c is .Some(fr) {
                     pen_x = pen_x + fr.rec.pad_r
@@ -9847,6 +9856,7 @@ priv fn emit_ltr_line_atoms(
                     pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                 }
                 item_active = false
+                prev_kern_ok = false
                 pen_x = pen_x + a.width
                 prev_emit_word_k = 0xFFFF_FFFF_FFFF_FFFFu64
                 k = k + 1u64
@@ -9856,6 +9866,7 @@ priv fn emit_ltr_line_atoms(
                     pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                 }
                 item_active = false
+                prev_kern_ok = false
                 let slot_w = a.width + leader_extra_each
                 let slot_x0 = pen_x
                 let slot_x1 = pen_x + slot_w
@@ -9910,6 +9921,7 @@ priv fn emit_ltr_line_atoms(
                     pen_x = item_start_x + blink_layout_unit_ceil_pt(pen_x - item_start_x)
                 }
                 item_active = false
+                prev_kern_ok = false
                 if !chrome_stack.is_empty() {
                     let top = chrome_stack.len() - 1u64
                     pen_x = emit_atomic_inline_atom(mut state, a, pen_x, ctx, mut chrome_stack[top].children)
@@ -9958,6 +9970,11 @@ priv fn emit_ltr_line_atoms(
                 let run_w = 0.0
                 let justified_chrome_segs: Vec<(f64, str, str)> = []
                 let seg_pen_x = run_start_x + (if run_chrome { run_pad_l } else { 0.0 })
+                let lead_pre_spaces = do_lu_ceil && !run_chrome && k == ls
+                    && (a.kind is InlineAtomKind.Space { .. })
+                    && (run_props.white_space == WhiteSpace.Pre
+                        || run_props.white_space == WhiteSpace.PreWrap
+                        || run_props.white_space == WhiteSpace.BreakSpaces)
 
                 while k < le {
                     let cur = src_atoms[placed[k]]
@@ -9972,6 +9989,9 @@ priv fn emit_ltr_line_atoms(
                         break
                     }
                     if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
+                        break
+                    }
+                    if lead_pre_spaces && !(cur.kind is InlineAtomKind.Space { .. }) {
                         break
                     }
                     match cur.kind {
@@ -10101,8 +10121,22 @@ priv fn emit_ltr_line_atoms(
                         )
                     }
                     pen_x = run_start_x + span_w
+                    prev_kern_ok = false
                 } else if !txt.is_empty() {
                     if do_lu_ceil {
+                        if prev_kern_ok && !run_chrome && !lead_pre_spaces
+                            && run_font == prev_kern_font
+                            && run_props.font_size == prev_kern_fs
+                            && run_props.letter_spacing == prev_kern_ls
+                            && run_props.emoji_gid == 0
+                        {
+                            let (first_cp, _) = layout_utf8_next(txt, 0u64)
+                            let boundary_kern = fonts.measure_kerning(run_font, prev_kern_cp, first_cp, run_props.font_size)
+                            if std.f64.abs(boundary_kern) > 1.0e-6 {
+                                pen_x = pen_x + boundary_kern
+                                run_start_x = pen_x
+                            }
+                        }
                         let run_dom_sid = a.dom_style_id
                         let same_dom_fs_change = run_dom_sid != STYLE_NONE && run_dom_sid == item_dom_sid
                         if item_active && (run_span_sid != item_span_sid || run_dom_sid != item_dom_sid
@@ -10160,11 +10194,33 @@ priv fn emit_ltr_line_atoms(
                             geom_cur, run_start_x, ctx, mut line_children, mut line_run_indices,
                         )
                     }
+                    if lead_pre_spaces {
+                        // Blink shapes preserved leading indentation as its own LayoutUnit-ceiled item.
+                        pen_x = run_start_x + blink_layout_unit_ceil_pt(pen_x - run_start_x)
+                        item_active = false
+                        prev_kern_ok = false
+                    } else if !run_chrome && run_props.emoji_gid == 0 && !txt.is_empty() {
+                        let last_cp: u32 = 0u32
+                        let ti: u64 = 0u64
+                        while ti < txt.len() {
+                            let (cp, step) = layout_utf8_next(txt, ti)
+                            last_cp = cp
+                            ti += step
+                        }
+                        prev_kern_ok = last_cp != 0u32
+                        prev_kern_cp = last_cp
+                        prev_kern_font = run_font
+                        prev_kern_fs = run_props.font_size
+                        prev_kern_ls = run_props.letter_spacing
+                    } else {
+                        prev_kern_ok = false
+                    }
                 } else if k < le {
                     match src_atoms[placed[k]].kind {
                         InlineAtomKind.Space { .. } => {
                             pen_x = pen_x + src_atoms[placed[k]].width + extra_space_w
                             prev_emit_word_k = 0xFFFF_FFFF_FFFF_FFFFu64
+                            prev_kern_ok = false
                             k = k + 1u64
                         }
                         _ => ()
@@ -13375,7 +13431,8 @@ priv fn push_summary_disclosure_atom(
     marker_style.color = s_col
     marker_style.font_size = s_fs
     let m_sid = state.styled.pool.intern(move marker_style)
-    let gap_r = std.f64.max(3.0, s_fs * 0.4)
+    let raw_gap_r = std.f64.max(3.0, s_fs * 0.4)
+    let gap_r = std.f64.max(0.0, blink_snap_px_pt(sz + raw_gap_r) - sz)
     let m_eid = state.edges.intern(BoxEdges {
         margin: EdgeValues { top: 0.0, right: gap_r, bottom: 0.0, left: 0.0 }
         padding: EdgeValues.zero()
@@ -17359,14 +17416,21 @@ priv fn layout_flex_box_impl(
                 // FLX-12: flex-basis: content bypasses width and uses unclamped content size
                 base_main = ar_transferred_outer ?? intrinsic_max_outer
             } else if resolve_sizing_content_w(state, fonts, cid, cs, cs.flex_basis, cw, cp, cb, cm) is .Some(fb_c) {
-                base_main = fb_c + h_ch
+                base_main = blink_layout_unit_trunc_pt(fb_c + h_ch)
             } else if resolve_sizing_content_w(state, fonts, cid, cs, cs.width, cw, cp, cb, cm) is .Some(w_c) {
-                base_main = w_c + h_ch
+                base_main = blink_layout_unit_trunc_pt(w_c + h_ch)
             } else if ar_transferred_outer is .Some(ar_w) {
                 base_main = ar_w
             } else {
-                // FLX-07: do NOT clamp auto flex-basis to cw before flexing
-                base_main = intrinsic_max_outer
+                // FLX-07: do NOT clamp auto flex-basis to cw before flexing.
+                // Blink converts TrueType shrink-to-fit text content width via LayoutUnit::FromFloatCeil.
+                let flex_fid = resolve_style_font(fonts, cs)
+                let content_part = std.f64.max(0.0, intrinsic_max_outer - h_ch)
+                base_main = if fonts.is_truetype(flex_fid) && content_part > 0.0 {
+                    h_ch + blink_layout_unit_ceil_pt(content_part)
+                } else {
+                    intrinsic_max_outer
+                }
             }
 
             if resolve_sizing_content_w(state, fonts, cid, cs, cs.max_width, cw, cp, cb, cm) is .Some(mx_c) {
@@ -18872,7 +18936,7 @@ priv fn grid_expand_fr_tracks(
     } else {
         for i in 0..n {
             if !collapsed[i] && is_fr[i] {
-                let cand = std.f64.max(0.0, fr_vals[i]) * fr_size
+                let cand = blink_layout_unit_trunc_pt(std.f64.max(0.0, fr_vals[i]) * fr_size)
                 if cand > sizes[i] {
                     sizes[i] = cand
                 }

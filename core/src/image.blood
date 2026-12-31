@@ -2406,3 +2406,103 @@ pub fn apply_css_color_filters_to_decoded_image(
         named_ref: 0u32
     })
 }
+
+/// Crop an 8-bit opaque PNG DecodedImage to an integer source sub-rectangle (matching Skia
+/// SkPDFDevice::drawImageRect pre-cropping of clipped images so Poppler bilinear sampling
+/// matches Chrome at every pixel).
+pub fn crop_decoded_image_subrect(
+    src: DecodedImage,
+    new_id: u32,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+) -> Option<DecodedImage> {
+    if src.format != ImageFormat.Png
+        || src.bits_per_component != 8u8
+        || !src.palette.is_empty()
+        || !src.alpha.is_empty()
+        || src.named_ref != 0u32
+        || (src.color_space != ImageColorSpace.DeviceRGB && src.color_space != ImageColorSpace.DeviceGray)
+    {
+        return .None
+    }
+    if src.width == 0u32 || src.height == 0u32 || cw == 0u32 || ch == 0u32 {
+        return .None
+    }
+    if x0 + cw > src.width || y0 + ch > src.height {
+        return .None
+    }
+    if cw == src.width && ch == src.height {
+        return .None
+    }
+    let npix = src.width.to_u64() * src.height.to_u64()
+    if npix == 0u64 || npix > 4194304u64 {
+        return .None
+    }
+    let bpp: u64 = if src.color_space == ImageColorSpace.DeviceRGB { 3u64 } else { 1u64 }
+    let row_bytes = src.width.to_u64() * bpp
+    let raw_opt: Option<Vec<u8>> = if src.data_is_flate {
+        try { .Some(zlib_decompress_bounded(src.data.view_of(), npix * bpp + src.height.to_u64() + 64u64)?) }
+        catch { PdfError { .. } => .None }
+    } else {
+        .Some(src.data.clone())
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let unpacked: Vec<u8> = if src.png_predictor >= 10u8 {
+        if raw.len() < src.height.to_u64() * (row_bytes + 1u64) {
+            return .None
+        }
+        let flat = Vec.with_capacity<u8>(src.height.to_u64() * row_bytes)
+        let prev = Vec.with_capacity<u8>(row_bytes)
+        let cur = Vec.with_capacity<u8>(row_bytes)
+        for _ in 0u64..row_bytes { prev.push(0u8); cur.push(0u8) }
+        for y in 0u64..src.height.to_u64() {
+            let row_start = y * (row_bytes + 1u64)
+            let ftype = raw[row_start]
+            let ok = try {
+                png_unfilter_scanline(ftype, raw.view_of(), row_start + 1u64, prev.view_of(), y > 0u64, row_bytes, bpp, mut cur)?
+                true
+            } catch { PdfError { .. } => false }
+            if !ok { return .None }
+            for bi in 0u64..row_bytes {
+                let v = cur[bi]
+                flat.push(v)
+                prev[bi] = v
+            }
+        }
+        flat
+    } else {
+        raw
+    }
+    if unpacked.len() < npix * bpp {
+        return .None
+    }
+    let out_row_bytes = cw.to_u64() * bpp
+    let out = Vec.with_capacity<u8>(ch.to_u64() * out_row_bytes)
+    let x_off = x0.to_u64() * bpp
+    for ry in 0u64..ch.to_u64() {
+        let src_off = (y0.to_u64() + ry) * row_bytes + x_off
+        for bi in 0u64..out_row_bytes {
+            out.push(unpacked[src_off + bi])
+        }
+    }
+    let compressed = zlib_compress_fast(out.view_of())
+    .Some(DecodedImage {
+        id: new_id
+        format: ImageFormat.Png
+        width: cw
+        height: ch
+        bits_per_component: 8u8
+        color_space: src.color_space
+        data: move compressed
+        alpha: []
+        invert_cmyk: false
+        data_is_flate: true
+        alpha_is_flate: false
+        png_predictor: 0u8
+        png_colors: 0u8
+        palette: []
+        named_ref: 0u32
+    })
+}
