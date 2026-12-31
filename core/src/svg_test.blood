@@ -1608,7 +1608,8 @@ test "the mask-type of a mask follows the cascade" {
         ("<style>svg{--a:initial} mask{mask-type:var(--a,alpha)}</style>", "", true),
         ("<style>mask{mask-type:alpha} svg mask{all:revert}</style>", "", false), ("<style>mask{mask-type:alpha}</style>", "style='all:unset'", false),
         ("<style>@layer a{mask{mask-type:alpha}} @layer b{mask{mask-type:luminance;mask-type:revert-layer}}</style>", "", true),
-        ("", "mask-type='alpha' style='--m:var(--none,initial);mask-type:var(--m,alpha)'", true), ("", "style='all:alpha'", false),
+        ("<style>g{fill:red}</style>", "mask-type='alpha' style='--m:var(--none,initial);mask-type:var(--m,alpha)'", true), ("", "style='all:alpha'", false),
+        ("<style>g{fill:red}</style>", "mask-type='alpha' style='mask-type:var(--none,initial)'", false),
         ("", "mask-type='alpha' style='all:unset'", false), ("", "style='mask-type:alpha;all:initial'", false), ("", "style='all:unset;mask-type:alpha'", true),
     ] {
         let reg = FontRegistry.new()
@@ -1814,6 +1815,38 @@ test "in a mask a translucent stroke of text is drawn after the fill" {
         }
     }
     assert kinds == "f s f s fs fs fs fs "
+}
+
+test "an alpha mask inherits its paint, unless nothing would be drawn" {
+    for (root, mask, shape, kinds) in [
+        ("", "fill='none'", "stroke='red'", "s"), ("fill='none'", "", "stroke='red'", "s"), ("fill='none' stroke='red'", "", "", "s")
+        ("fill='none'", "style='fill:inherit'", "stroke='red'", "s"), ("fill='none'", "style='all:initial'", "stroke='red'", "fs"), ("fill='none'", "", "", "f")
+        ("fill='none'", "fill-opacity='0'", "", "f"), ("", "fill-opacity='0'", "", "")
+    ] {
+        let reg = FontRegistry.new()
+        let found = ""
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9' $root><mask id='m' mask-type='alpha' $mask><path d='M1 1H8V8z' $shape/></mask><path d='M0 0H9V9z' mask='url(#m)' fill='red' stroke='none'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                for c in mask_cmds { if c is DrawCommand.DrawPath { path } { found = "$found${if path.fill_color.is_some() { "f" } else { "" }}${if path.stroke_color.is_some() { "s" } else { "" }}" } }
+            }
+        }
+        assert found == kinds
+    }
+}
+
+test "mask-mode decides over mask-type" {
+    for (sheet, style, alpha) in [
+        ("", "mask:url(#m);mask-mode:luminance", false), ("", "mask-mode:luminance;mask:url(#m)", true), ("", "mask:url(#m);mask-mode:match-source", true)
+        ("#m{mask-type:luminance}", "mask:url(#m);mask-mode:alpha", true), ("#e{mask-mode:luminance}", "mask-image:none", false), ("#e{mask-mode:luminance}", "mask-mode:nope", false)
+    ] {
+        let reg = FontRegistry.new()
+        let markup = "<svg viewBox='0 0 9 9'><style>#m{mask-type:alpha}$sheet</style><mask id='m'><rect width='9' height='9'/></mask><rect id='e' width='9' height='9' mask='url(#m)' style='$style'/></svg>"
+        let found = !alpha
+        for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { is_alpha, .. } { found = is_alpha }
+        }
+        assert found == alpha
+    }
 }
 
 test "a mask can inherit visibility and paint opacity" {

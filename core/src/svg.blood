@@ -967,7 +967,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
     let is_reset = vl == "initial" || vl == "unset"
     match pid {
         0 => st.display_none = !is_reset && vl == "none"
-        1 => if vl == "initial" { st.visible = true } else if !is_reset && vl != "inherit" { st.visible = !packed_str_has(";hidden;collapse;", vl) }
+        1 => if vl == "initial" { st.visible = true } else if !is_reset { st.visible = !packed_str_has(";hidden;collapse;", vl) }
         2 => if vl == "initial" { st.color = Color.black() } else if !is_reset { if svg_parse_color(v, st.color) is .Some(c) { st.color = c } }
         3 => if vl == "initial" {
             st.fill = SvgPaint { has_color: true, is_current_color: false, color: Color.black(), gradient_id: "" }
@@ -1109,18 +1109,32 @@ priv fn svg_apply_pending_transform(mut st: SvgState, vb_w: f64, vb_h: f64) {
     st.pending_transform = ""
 }
 
-// A mask starts out with the initial styles, and the color, visibility and paint opacity `around` it. A reset, or
-// a value that can't be read, goes back to those instead of keeping what was set before.
-priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, around: (bool, f64, f64), vb_diag: f64) {
+// A mask starts out with the initial styles and what it inherits from `around` it. A reset, or a value that can't be
+// read, goes back to those instead of keeping what was set before.
+priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, around: Option<SvgState>, vb_diag: f64) {
     if prop == "all" {
         for p in split_ascii_byte(SVG_PROP_NAMES, ';') { if p != "color" { svg_apply_prop(mut st, p, "initial", vb_diag) } }
     } else {
         svg_apply_prop(mut st, prop, "initial", vb_diag)
     }
     if svg_lower_ascii(val.trim()) == "initial" { return }
-    if prop == "all" || prop == "visibility" { st.visible = around.0 }
-    if prop == "all" || prop == "fill-opacity" { st.fill_opacity = around.1 }
-    if prop == "all" || prop == "stroke-opacity" { st.stroke_opacity = around.2 }
+    if around is .Some(a) {
+        let inherited = svg_clone_child_state(a)
+        if prop == "all" {
+            inherited.color = st.color
+            st = move inherited
+            return
+        }
+        match prop {
+            "visibility" => st.visible = inherited.visible
+            "fill" => st.fill = inherited.fill
+            "stroke" => st.stroke = inherited.stroke
+            "fill-opacity" => st.fill_opacity = inherited.fill_opacity
+            "stroke-opacity" => st.stroke_opacity = inherited.stroke_opacity
+            "stroke-width" => st.stroke_width = inherited.stroke_width
+            _ => {}
+        }
+    }
     if prop != "all" { svg_apply_prop(mut st, prop, val, vb_diag) }
 }
 
@@ -1153,9 +1167,9 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     let vb_diag = std.f64.sqrt((vb_w * vb_w + vb_h * vb_h) * 0.5)
     let idx = node_id.to_u64()
     let color = st.color
-    let around = (st.visible, st.fill_opacity, st.stroke_opacity)
     let is_mask = dom.node_tag_is(node_id, "mask")
     if is_mask { st.is_in_mask = true }
+    let around: Option<SvgState> = if is_mask { .Some(svg_clone_child_state(st)) } else { .None }
     let is_sized_by_css = st.is_in_mask && packed_str_has(";rect;circle;ellipse;path;", svg_lower_ascii(dom.node_tag(node_id)))
     if idx < styled.node_style.len() {
         // Inline SVG participates in the full document CSS cascade: presentation attrs
@@ -1276,8 +1290,9 @@ priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
     }
 }
 
-// Takes over whether the elements around a mask, from `node_id` and out, are hidden or have translucent paint.
-priv fn svg_inherit_visibility(mut st: SvgState, dom: DomTree, node_id: u32, styled: StyledTree) {
+// Takes over whether the elements around a mask, from `node_id` and out, are hidden or have translucent paint. An
+// alpha mask takes over everything else it inherits too.
+priv fn svg_inherit_from_around(mut st: SvgState, dom: DomTree, node_id: u32, styled: StyledTree, is_alpha: bool) {
     let chain: Vec<u32> = []
     let cur = node_id
     while cur != DOM_NONE && cur.to_u64() < dom.nodes.len() && chain.len() < SVG_MAX_DEPTH.to_u64() {
@@ -1291,6 +1306,12 @@ priv fn svg_inherit_visibility(mut st: SvgState, dom: DomTree, node_id: u32, sty
         svg_apply_node_attrs(mut around, dom, chain[i], 0.0, 0.0, styled, false)
     }
     let is_hidden = node_id.to_u64() < styled.node_style.len() && styled.pool.styles[styled.node_style[node_id.to_u64()].to_u64()].visibility != Visibility.Visible
+    if is_alpha {
+        let color = st.color
+        around.ctm = st.ctm
+        st = svg_clone_child_state(around)
+        st.color = color
+    }
     st.visible = around.visible && !is_hidden
     st.fill_opacity = around.fill_opacity
     st.stroke_opacity = around.stroke_opacity
@@ -1957,6 +1978,25 @@ priv fn svg_mask_is_alpha(dom: DomTree, mask_nid: u32, styled: StyledTree) -> bo
     false
 }
 
+// The `mask-mode` of an element with a mask, if it says how to read the mask.
+priv fn svg_mask_mode(dom: DomTree, nid: u32, styled: StyledTree) -> str {
+    let mode = ""
+    let decls: Vec<(str, str)> = if nid.to_u64() < styled.node_style.len() {
+        styled.pool.svg_node_decls.lookup(nid) ?? []
+    } else {
+        svg_mask_inline_style(svg_get_attr_ci(dom, nid, "style") ?? "")
+    }
+    for (name, value) in decls {
+        let v = svg_lower_ascii(value.trim())
+        if name == "mask" || name == "all" {
+            mode = ""
+        } else if name == "mask-mode" && packed_str_has(";alpha;luminance;match-source;initial;inherit;unset;revert;", v) {
+            mode = if v == "alpha" || v == "luminance" { v } else { "" }
+        }
+    }
+    mode
+}
+
 // The last valid `mask-type` of an element, in lower case, or nothing without one.
 priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
     let last = ""
@@ -1986,6 +2026,27 @@ priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
 priv fn svg_parse_mask_type(value: str) -> Option<str> {
     let v = svg_lower_ascii(value.trim())
     if packed_str_has(";alpha;luminance;initial;inherit;unset;revert;", v) { .Some(v) } else { .None }
+}
+
+priv fn svg_render_mask_content(
+    dom: DomTree, mask_nid: u32, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32,
+    mut reg: FontRegistry, mut cmds: Vec<DrawCommand>,
+) {
+    let child = dom.nodes[mask_nid.to_u64()].first_child
+    while child != DOM_NONE {
+        svg_render_element(dom, child, st, vb_w, vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+        child = dom.nodes[child.to_u64()].next_sibling
+    }
+}
+
+priv fn svg_draws_nothing(cmds: [DrawCommand]) -> bool {
+    for c in cmds {
+        match c {
+            DrawCommand.DrawPath { .. } | DrawCommand.DrawText { .. } | DrawCommand.DrawImage { .. } => return false
+            _ => {}
+        }
+    }
+    true
 }
 
 // Elements that are only drawn where others refer to them.
@@ -3208,7 +3269,8 @@ priv fn svg_render_element(
         if svg_lookup_mask(dom, mut defs, st.mask_id) is .Some(mask_nid) {
             let m_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskunits") ?? "objectboundingbox").trim())
             let mc_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskcontentunits") ?? "userspaceonuse").trim())
-            let is_alpha = svg_mask_is_alpha(dom, mask_nid, styled)
+            let mode = svg_mask_mode(dom, node_id, styled)
+            let is_alpha = mode == "alpha" || (mode.is_empty() && svg_mask_is_alpha(dom, mask_nid, styled))
             let ubbox = if m_units == "userspaceonuse" && mc_units != "objectboundingbox" {
                 Rect.zero()
             } else {
@@ -3241,21 +3303,27 @@ priv fn svg_render_element(
             mask_cmds.push(DrawCommand.SaveState)
             mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero })
             // What is in the mask inherits from it, and not from the element it is on. A mask that is hidden or
-            // translucent, or that has no paint, doesn't pass on its style. An alpha mask can have translucent paint.
+            // translucent, or a luminance mask without paint, doesn't pass on its style.
             let color = svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color)
             let mask_st = svg_default_state(mask_ctm, color)
-            svg_inherit_visibility(mut mask_st, dom, dom.nodes[mask_nid.to_u64()].parent, styled)
+            svg_inherit_from_around(mut mask_st, dom, dom.nodes[mask_nid.to_u64()].parent, styled, is_alpha)
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
-            let has_paint = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty() || mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
-            let paint_opacity = if is_alpha { 1.0 } else { std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity) }
-            let passes_style = has_paint && mask_st.visible && std.f64.min(mask_st.opacity, paint_opacity) >= 1.0
+            let has_fill = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty()
+            let has_stroke = mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
+            let has_paint = has_fill || has_stroke
+            let is_clear = (has_fill && mask_st.fill_opacity <= 0.0) || (has_stroke && mask_st.stroke_opacity <= 0.0)
+            let paint_opacity = std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)
+            let passes_style = (has_paint || is_alpha) && mask_st.visible && std.f64.min(mask_st.opacity, if is_alpha { 1.0 } else { paint_opacity }) >= 1.0
             if !passes_style { mask_st = svg_default_state(mask_ctm, st.color) }
             mask_st.ctm = mask_ctm
             mask_st.is_mask_content = is_alpha || passes_style
-            let mc = dom.nodes[mask_nid.to_u64()].first_child
-            while mc != DOM_NONE {
-                svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
-                mc = dom.nodes[mc.to_u64()].next_sibling
+            let start = mask_cmds.len()
+            svg_render_mask_content(dom, mask_nid, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth, mut reg, mut mask_cmds)
+            if is_alpha && passes_style && !is_clear && svg_draws_nothing(mask_cmds.view_of()) {
+                // Chrome's PDF shows the element without such a mask, so don't lose it because of what is inherited.
+                mask_cmds.truncate(start)
+                mask_st = svg_default_state(mask_ctm, st.color)
+                svg_render_mask_content(dom, mask_nid, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth, mut reg, mut mask_cmds)
             }
             mask_cmds.push(DrawCommand.RestoreState)
             cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
