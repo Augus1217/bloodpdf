@@ -2403,7 +2403,7 @@ priv fn font_blink_effective_size(font_size: f64) -> f64 {
     if font_size <= 0.0 {
         return font_size
     }
-    let px_100 = std.f64.floor(font_size * (400.0 / 3.0) + 1.0e-4)
+    let px_100 = std.f64.floor(font_size * (400.0 / 3.0) + 5.0e-5)
     (px_100 / 100.0) * 0.75
 }
 
@@ -5470,6 +5470,135 @@ pub fn FontRegistry.subset_glyph_unicode(reg: FontRegistry, font_id: u32, gid: u
     0u32
 }
 
+priv fn band_seg_update(x0: f64, y0: f64, x1: f64, y1: f64, btop: f64, bbot: f64, mut hit: bool, mut min_x: f64, mut max_x: f64) -> () {
+    let lo_y = std.f64.min(y0, y1)
+    let hi_y = std.f64.max(y0, y1)
+    if hi_y < btop || lo_y > bbot { return }
+    if y0 >= btop && y0 <= bbot {
+        if !hit || x0 < min_x { min_x = x0 }
+        if !hit || x0 > max_x { max_x = x0 }
+        hit = true
+    }
+    if y1 >= btop && y1 <= bbot {
+        if !hit || x1 < min_x { min_x = x1 }
+        if !hit || x1 > max_x { max_x = x1 }
+        hit = true
+    }
+    let dy = y1 - y0
+    if std.f64.abs(dy) > 1.0e-9 {
+        let t_top = (btop - y0) / dy
+        if t_top >= 0.0 && t_top <= 1.0 {
+            let xt = x0 + (x1 - x0) * t_top
+            if !hit || xt < min_x { min_x = xt }
+            if !hit || xt > max_x { max_x = xt }
+            hit = true
+        }
+        let t_bot = (bbot - y0) / dy
+        if t_bot >= 0.0 && t_bot <= 1.0 {
+            let xb = x0 + (x1 - x0) * t_bot
+            if !hit || xb < min_x { min_x = xb }
+            if !hit || xb > max_x { max_x = xb }
+            hit = true
+        }
+    }
+}
+
+// Compute horizontal ink-skip intervals [x0, x1] for a TrueType text run crossing [band_top, band_bot],
+// expanding each intersecting glyph by `pad` on both sides (matching Blink/Skia text-decoration-skip-ink: auto).
+pub fn FontRegistry.run_underline_intercepts(
+    reg: FontRegistry,
+    run: TextRun,
+    band_top: f64,
+    band_bot: f64,
+    pad: f64,
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if run.font_id < 14 || run.font_size <= 0.0 || run.gids.is_empty() || band_bot <= band_top {
+        return out
+    }
+    let idx = (run.font_id - 14).to_u64()
+    if idx >= reg.ttfs.len() { return out }
+    let ttf = reg.ttfs[idx].ttf
+    if ttf.units_per_em == 0u16 { return out }
+    let upem = ttf.units_per_em.to_f64()
+    let scale = run.font_size / upem
+    let space_orig = ttf_cmap_lookup(ttf, 32u32)
+    let slash_orig = ttf_cmap_lookup(ttf, 47u32)
+    let bslash_orig = ttf_cmap_lookup(ttf, 92u32)
+    let gx = run.x
+    for i in 0..run.gids.len() {
+        let g = run.gids[i].to_u64()
+        let is_sp = false
+        let adv_1000 = if g < reg.ttfs[idx].new_to_orig.len() {
+            let orig = reg.ttfs[idx].new_to_orig[g]
+            is_sp = orig == space_orig && space_orig != 0u16
+            let ov = if g < reg.ttfs[idx].gid_adv_override.len() { reg.ttfs[idx].gid_adv_override[g] } else { 0xFFFFu16 }
+            let adv = if ov != 0xFFFFu16 { ov.to_f64() } else { ttf_glyph_advance_1000(ttf, orig).to_f64() }
+            if orig != 0xFFFFu16 && orig != slash_orig && orig != bslash_orig {
+                let y_off = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
+                let by = run.y - y_off
+                // O(1) bbox reject: Blink skips ink only for true descenders crossing past the underline bottom
+                if ttf_glyph_bbox_1000(ttf, orig) is .Some((_, y0_1000, _, _)) {
+                    let lowest_y = by - y0_1000 * run.font_size / 1000.0
+                    if lowest_y >= band_top + (band_bot - band_top) * 0.40 {
+                        if ttf_glyph_path_full(ttf, orig, gx, by, scale) is .Some(ops) {
+                            let hit = false
+                            let min_x = 0.0
+                            let max_x = 0.0
+                            let sx = 0.0
+                            let sy = 0.0
+                            let cx = 0.0
+                            let cy = 0.0
+                            for oi in 0..ops.len() {
+                                match ops[oi] {
+                                    PathOp.MoveTo { x, y } => { sx = x; sy = y; cx = x; cy = y }
+                                    PathOp.LineTo { x, y } => {
+                                        band_seg_update(cx, cy, x, y, band_top, band_bot, mut hit, mut min_x, mut max_x)
+                                        cx = x; cy = y
+                                    }
+                                    PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                                        let px = cx; let py = cy
+                                        for step in 1..9 {
+                                            let t = step.to_f64() * 0.125
+                                            let mt = 1.0 - t
+                                            let nx = mt*mt*mt*cx + 3.0*mt*mt*t*x1 + 3.0*mt*t*t*x2 + t*t*t*x
+                                            let ny = mt*mt*mt*cy + 3.0*mt*mt*t*y1 + 3.0*mt*t*t*y2 + t*t*t*y
+                                            band_seg_update(px, py, nx, ny, band_top, band_bot, mut hit, mut min_x, mut max_x)
+                                            px = nx; py = ny
+                                        }
+                                        cx = x; cy = y
+                                    }
+                                    PathOp.Close => {
+                                        band_seg_update(cx, cy, sx, sy, band_top, band_bot, mut hit, mut min_x, mut max_x)
+                                        cx = sx; cy = sy
+                                    }
+                                }
+                            }
+                            if hit {
+                                let a = min_x - pad
+                                let b = max_x + pad
+                                if !out.is_empty() && a <= out[out.len() - 1u64].1 {
+                                    let li = out.len() - 1u64
+                                    if b > out[li].1 { out[li].1 = b }
+                                } else {
+                                    out.push((a, b))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            adv
+        } else {
+            0.0
+        }
+        let kern = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+        gx += (adv_1000 + kern) * run.font_size / 1000.0 + run.letter_spacing
+        if is_sp { gx += run.word_spacing }
+    }
+    out
+}
+
 // Zero-copy glyf bounding-box horizontal center in 1000-unit space for fallback mark centering
 priv fn ttf_glyph_bbox_x_center_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<f64> {
     let g = orig_gid.to_u64()
@@ -7035,7 +7164,7 @@ pub fn FontRegistry.shape_run_into(
                 has_prev = true
                 pos = advance_pos
             }
-            if glyph_count >= 16u64 && std.f64.abs(hb_drift_pt) >= 0.0002 {
+            if glyph_count >= 16u64 && (std.f64.abs(hb_drift_pt) >= 0.0002 || (glyph_count >= 32u64 && std.f64.abs(hb_drift_pt) >= 0.00015)) {
                 out_letter_spacing = letter_spacing + (hb_drift_pt / glyph_count.to_f64())
             }
         }

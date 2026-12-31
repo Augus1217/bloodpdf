@@ -1685,6 +1685,47 @@ priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: Corner
     let rbr_y = br_y * scale
     let rbl_y = bl_y * scale
 
+    // Match Skia SkPDFUtils::AppendPath 32-segment cubic circle for pure circular shapes
+    // (radio controls, circular outlines, border-radius: 50%) so Splash flatness matches Chrome.
+    if std.f64.abs(w - h) < 0.01
+        && rtl_x >= w * 0.499 && rtr_x >= w * 0.499 && rbr_x >= w * 0.499 && rbl_x >= w * 0.499
+        && rtl_y >= h * 0.499 && rtr_y >= h * 0.499 && rbr_y >= h * 0.499 && rbl_y >= h * 0.499
+    {
+        let cx = x + w * 0.5
+        let cy = y_bot + h * 0.5
+        let r = w * 0.5
+        let segs: u64 = if r <= 3.5 { 16u64 } else { 32u64 }
+        let d_ang = 6.283185307179586 / segs.to_f64()
+        // (4/3) * tan(pi / (2 * segs))
+        let alpha = if r <= 3.5 { 0.13132185610870397 } else { 0.06550250425925444 }
+        push_point(mut s, cx + r, cy)
+        s.push_str(" m\n")
+        for k in 0u64..segs {
+            let a0 = d_ang * k.to_f64()
+            let a1 = d_ang * (k + 1u64).to_f64()
+            let c0 = std.f64.cos(a0)
+            let s0 = std.f64.sin(a0)
+            let c1 = std.f64.cos(a1)
+            let s1 = std.f64.sin(a1)
+            let x0 = cx + r * c0
+            let y0 = cy + r * s0
+            let x3 = cx + r * c1
+            let y3 = cy + r * s1
+            let x1 = x0 - alpha * r * s0
+            let y1 = y0 + alpha * r * c0
+            let x2 = x3 + alpha * r * s1
+            let y2 = y3 - alpha * r * c1
+            push_point(mut s, x1, y1)
+            s.push_byte(32u8)
+            push_point(mut s, x2, y2)
+            s.push_byte(32u8)
+            push_point(mut s, x3, y3)
+            s.push_str(" c\n")
+        }
+        s.push_str("h\n")
+        return
+    }
+
     let x0 = x
     let x1 = x + w
     let y0 = y_bot        // bottom in PDF space (bl, br)
@@ -2076,7 +2117,38 @@ priv fn emit_stroke_rect(
             let light = lighten_bevel_color(color)
             let c1 = if style == BorderStyle.Inset { dark } else { light }
             let c2 = if style == BorderStyle.Inset { light } else { dark }
-            push_bevel_stroke_rect(mut s, rect, resolved, width, c1, c2, page_h)
+            if resolved.is_zero() {
+                // Match Blink BoxBorderPainter: axis-aligned `re f` for top/bottom + miter bevels for right/left.
+                let hw = width * 0.5
+                let ox0 = rect.x - hw
+                let ox1 = rect.x + rect.w + hw
+                let oy_top = page_h - (rect.y - hw)
+                let oy_bot = page_h - (rect.y + rect.h + hw)
+                let ow = ox1 - ox0
+                let bw = std.f64.min(width, std.f64.min(ow * 0.5, (oy_top - oy_bot) * 0.5))
+                push_rgb_triplet(mut s, c1)
+                s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_top - bw); s.push_byte(32u8)
+                push_num(mut s, ow); s.push_byte(32u8); push_num(mut s, bw); s.push_str(" re\nf\n")
+                push_rgb_triplet(mut s, c2)
+                s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_bot); s.push_byte(32u8)
+                push_num(mut s, ow); s.push_byte(32u8); push_num(mut s, bw); s.push_str(" re\nf\n")
+                // Right bevel (c2)
+                push_point(mut s, ox1 - bw, oy_top - bw); s.push_str(" m\n")
+                push_point(mut s, ox1 - bw, oy_bot); s.push_str(" l\n")
+                push_point(mut s, ox1, oy_bot); s.push_str(" l\n")
+                push_point(mut s, ox1, oy_top); s.push_str(" l\nf\n")
+                // Left bevel (c1)
+                push_rgb_triplet(mut s, c1)
+                s.push_str(" rg\n")
+                push_point(mut s, ox0, oy_top); s.push_str(" m\n")
+                push_point(mut s, ox0, oy_bot); s.push_str(" l\n")
+                push_point(mut s, ox0 + bw, oy_bot + bw); s.push_str(" l\n")
+                push_point(mut s, ox0 + bw, oy_top); s.push_str(" l\nf\n")
+            } else {
+                push_bevel_stroke_rect(mut s, rect, resolved, width, c1, c2, page_h)
+            }
         }
         BorderStyle.Solid | BorderStyle.Dashed | BorderStyle.Dotted | BorderStyle.None | BorderStyle.Hidden => {
             push_stroke_color_w(mut s, color, width)
@@ -3809,7 +3881,7 @@ priv fn emit_text_run(
 }
 
 priv fn push_stroke_style(mut s: std.bytes.Bytes, path: VectorPath) -> () {
-    push_num(mut s, path.stroke_width)
+    push_num(mut s, if path.stroke_width < 0.01 { 0.0 } else { path.stroke_width })
     s.push_str(" w\n")
     match path.line_cap {
         LineCap.Butt => s.push_str("0 J\n")
@@ -4653,7 +4725,10 @@ priv fn emit_draw_commands_range(
             DrawCommand.ClipRect { rect, radii } => {
                 end_text_if_open(mut st, mut s)
                 if rect.w > 0.0 && rect.h > 0.0 {
-                    push_rounded_rect_path(mut s, rect, radii, page_h, 4u64)
+                    let rr_c = radii.resolve(rect.w, rect.h)
+                    let max_r = std.f64.max(std.f64.max(rr_c.tl, rr_c.tr), std.f64.max(rr_c.br, rr_c.bl))
+                    let clip_segs: u64 = if max_r <= 2.5 { 2u64 } else { 4u64 }
+                    push_rounded_rect_path(mut s, rect, radii, page_h, clip_segs)
                 } else {
                     // Without a path, viewers disagree on whether this clips anything.
                     s.push_str("0 0 0 0 re\n")
