@@ -15089,6 +15089,19 @@ priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
         && !(s.min_height.is_auto() && s.overflow == Overflow.Visible)
 }
 
+// Whether an item of a grid has a height, a limit or an offset that is a percentage of its row.
+priv fn grid_reads_rows(state: LayoutState, node_id: u32, display: Display) -> bool {
+    if display != Display.Grid && display != Display.InlineGrid { return false }
+    for cid in collect_flattened_children(state, node_id) {
+        if state.dom.nodes[cid.to_u64()].kind != NodeKind.Element { continue }
+        let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+        for l in [s.height, s.min_height, s.max_height, s.top, s.bottom] {
+            if l.resolve_opt(-1.0).is_none() && l.resolve_opt(1.0).is_some() { return true }
+        }
+    }
+    false
+}
+
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
 priv struct ColumnItemHeight {
     sid: u32
@@ -15247,6 +15260,8 @@ priv fn measure_column_item(
     let abs_mark = state.pending_abs.len()
     let pending_fixed_mark = state.pending_fixed.len()
     let fixed_mark = state.fixed_boxes.len()
+    let footnotes_mark = state.footnotes.len()
+    let saved_footnote_counter = state.footnote_counter
     // The margins of the content stay inside the item, as in its final layout.
     let saved_item = state.column_item
     state.column_item = node_id
@@ -15259,6 +15274,8 @@ priv fn measure_column_item(
     state.pending_abs.truncate(abs_mark)
     state.pending_fixed.truncate(pending_fixed_mark)
     state.fixed_boxes.truncate(fixed_mark)
+    state.footnotes.truncate(footnotes_mark)
+    state.footnote_counter = saved_footnote_counter
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
     state.in_fitted_item = saved_in_fitted
@@ -15540,8 +15557,9 @@ priv fn layout_flex_box_impl(
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             fits = can_fit && fits_content(cs, child_avail_h)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
-            // Without limits, an item that fits its content is laid out with an automatic height right away.
-            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
+            // Without limits, an item that fits its content is laid out with an automatic height right away. A grid is
+            // measured first if something in it counts from the height of its row.
+            unmeasured = needs_natural && !(fits && grid_reads_rows(state, cid, cs.display)) && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
                 && (cs_min_h_opt.is_none() || (fits && cs_min_h_opt == .Some(0.0))) && cs_max_h_opt.is_none() && (fits || cs.calc_height.is_none())
             let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), fits)
@@ -16439,17 +16457,6 @@ priv fn grid_eval_breadth(kind: TrackBreadthKind, val: f64, pct: f64, avail_opt:
         TrackBreadthKind.Calc => if avail_opt is .Some(a) { .Some(std.f64.max(0.0, val + (pct / 100.0) * a)) } else { .None }
         _ => .None
     }
-}
-
-// The height of the rows an item is in, if they all have a fixed one, or -1.
-priv fn fixed_rows_height(row: u64, span: u64, row_offset: u64, rows: [GridTrackSize], auto_rows: [GridTrackSize], gap: f64) -> f64 {
-    let sum = gap * (span.to_f64() - 1.0)
-    for r in row..row + span {
-        let .Some(track) = grid_row_track_at(r, row_offset, rows, auto_rows) else { return -1.0 }
-        if track.kind != TrackSizeKind.Pt { return -1.0 }
-        sum += track.value
-    }
-    sum
 }
 
 priv fn grid_breadth_is_definite(kind: TrackBreadthKind, has_avail: bool) -> bool {
@@ -17775,8 +17782,6 @@ priv fn layout_grid_box_impl(
                 let sum = s_row_gap * (p.row_span.to_f64() - 1.0)
                 for r in p.row..p.row + p.row_span { sum += known_rows[r] }
                 sum
-            } else if keeps_rows {
-                fixed_rows_height(p.row, p.row_span, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of(), s_row_gap)
             } else {
                 child_avail_h
             }
