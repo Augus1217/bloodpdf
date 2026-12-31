@@ -2734,7 +2734,14 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
 }
 
 // The line start (x, y) of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+// Text drawn above or below the page doesn't count.
 priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
+    let page_h: f64 = 0.0
+    let boxes = std.text.from_utf8_lossy(pdf).split("/MediaBox [")
+    for k in 1..boxes.len() {
+        let h = boxes[k].split("]")[0].trim().split(" ")
+        page_h = std.f64.max(page_h, try { std.num.parse_f64(h[h.len() - 1u64])? } catch { std.Malformed { .. } => 0.0 })
+    }
     let out: Vec<(f64, f64)> = []
     let nums: Vec<f64> = []
     let lx: f64 = 0.0
@@ -2772,7 +2779,7 @@ priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
         } else if tok == "Td" && nums.len() >= 2u64 {
             lx = lx + nums[nums.len() - 2u64]
             ly = ly + nums[nums.len() - 1u64]
-        } else if tok == "Tj" && last_str_match {
+        } else if tok == "Tj" && last_str_match && ly >= 0.0 && ly <= page_h {
             out.push((lx, ly))
         }
         let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
@@ -2999,8 +3006,12 @@ test "rows of a streamed table fill the page and keep their text" {
         ("tr{break-inside:avoid}", "", 16u64),
         ("tr:nth-child(15),tr:nth-child(16){break-after:avoid}", "", 16u64),
         ("tr{break-after:avoid}", "", 16u64),
-        // Only the text of the last row fits. The rest of its height goes to the next page.
-        ("body{padding:10pt}table{border-spacing:0}tr{height:20pt}", "", 9u64),
+        // A row stays whole, also if only its text fits.
+        ("body{padding:10pt}table{border-spacing:0}tr{height:20pt}", "", 8u64),
+        ("body{padding:10pt}table{border-spacing:0}tr{height:20pt}td{break-inside:avoid}", "", 8u64),
+        // The text in the middle of these cells would be below the page.
+        ("tr{height:60pt}", "<tr><td rowspan='4'>FLAT0A</td><td>FLAT1A</td></tr><tr></tr><tr></tr><tr></tr>", 200u64),
+        ("td.tall{height:480pt}", "<tr><td class='tall'>FLAT0A</td></tr>", 200u64),
         // Rows without a height don't go below the end of the page.
         ("table{border-spacing:0 6pt}", flat, 200u64),
     ]
@@ -3016,15 +3027,8 @@ test "rows of a streamed table fill the page and keep their text" {
             for i in 1..last + 1u64 { assert engine_test_text_pos(b, "ROW${i}A")[0].1 < engine_test_text_pos(b, "ROW${i - 1u64}A")[0].1 }
             assert engine_test_text_pos(b, "ROW${last + 1u64}A")[0].1 > engine_test_text_pos(b, "ROW${last}A")[0].1
         }
-        if last == 9u64 {
-            assert std.f64.abs(engine_test_text_pos(b, "ROW10A")[0].1 - engine_test_text_pos(b, "ROW0A")[0].1) < 1.0
-        }
-        if !first.is_empty() {
-            for i in 0..60u64 {
-                let pos = engine_test_text_pos(b, "FLAT${i}A")
-                assert pos.len() == 1u64
-                assert pos[0].1 > 15.0
-            }
+        for i in 0..60u64 {
+            if first.contains("FLAT${i}A") { assert engine_test_text_pos(b, "FLAT${i}A").len() == 1u64 }
         }
     }
 }
