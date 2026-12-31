@@ -422,10 +422,22 @@ priv struct Type3FontBucket {
     gid_to_code: Map<u64, u8>
 }
 
+@derive(Copy)
+priv struct SmaskCacheEntry {
+    mw: u64
+    mh: u64
+    h1: u64
+    h2: u64
+    rgb: u32
+    smask_id: u32
+    img_id: u32
+}
+
 priv struct PdfWriter {
     sources: Vec<TagSource> = []
     reserved_img_ids: Vec<u32> = []
     t3_buckets: Vec<Type3FontBucket> = []
+    smask_cache: Vec<SmaskCacheEntry> = []
     objects: Vec<PdfObject>
     next_id: u32
     deflate: DeflateScratch
@@ -2061,6 +2073,446 @@ priv fn emit_fill_rect_solid(
     }
 }
 
+priv fn rrect_sdf_cov(
+    cx: f64,
+    cy: f64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rtl_x: f64,
+    rtl_y: f64,
+    rtr_x: f64,
+    rtr_y: f64,
+    rbr_x: f64,
+    rbr_y: f64,
+    rbl_x: f64,
+    rbl_y: f64,
+) -> f64 {
+    if cx < x0 - 1.0 || cx > x1 + 1.0 || cy < y0 - 1.0 || cy > y1 + 1.0 {
+        return 0.0
+    }
+    let sd = 0.0
+    if rtl_x > 0.01 && rtl_y > 0.01 && cx < x0 + rtl_x && cy < y0 + rtl_y {
+        let dx = (x0 + rtl_x - cx) / rtl_x
+        let dy = (y0 + rtl_y - cy) / rtl_y
+        sd = (std.f64.hypot(dx, dy) - 1.0) * std.f64.min(rtl_x, rtl_y)
+    } else if rtr_x > 0.01 && rtr_y > 0.01 && cx > x1 - rtr_x && cy < y0 + rtr_y {
+        let dx = (cx - (x1 - rtr_x)) / rtr_x
+        let dy = (y0 + rtr_y - cy) / rtr_y
+        sd = (std.f64.hypot(dx, dy) - 1.0) * std.f64.min(rtr_x, rtr_y)
+    } else if rbr_x > 0.01 && rbr_y > 0.01 && cx > x1 - rbr_x && cy > y1 - rbr_y {
+        let dx = (cx - (x1 - rbr_x)) / rbr_x
+        let dy = (cy - (y1 - rbr_y)) / rbr_y
+        sd = (std.f64.hypot(dx, dy) - 1.0) * std.f64.min(rbr_x, rbr_y)
+    } else if rbl_x > 0.01 && rbl_y > 0.01 && cx < x0 + rbl_x && cy > y1 - rbl_y {
+        let dx = (x0 + rbl_x - cx) / rbl_x
+        let dy = (cy - (y1 - rbl_y)) / rbl_y
+        sd = (std.f64.hypot(dx, dy) - 1.0) * std.f64.min(rbl_x, rbl_y)
+    } else {
+        let dx = std.f64.max(x0 - cx, cx - x1)
+        let dy = std.f64.max(y0 - cy, cy - y1)
+        sd = std.f64.max(dx, dy)
+    }
+    std.f64.clamp(0.5 - sd, 0.0, 1.0)
+}
+
+priv fn clamp_scaled_radii(
+    radii: CornerRadii,
+    w: f64,
+    h: f64,
+    sx: f64,
+    sy: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+    let rr = radii.resolve(w, h)
+    if rr.is_zero() || w <= 0.0 || h <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    let tl_x = std.f64.max(0.0, rr.tl)
+    let tr_x = std.f64.max(0.0, rr.tr)
+    let br_x = std.f64.max(0.0, rr.br)
+    let bl_x = std.f64.max(0.0, rr.bl)
+    let tl_y = std.f64.max(0.0, rr.tl_y.to_f64())
+    let tr_y = std.f64.max(0.0, rr.tr_y.to_f64())
+    let br_y = std.f64.max(0.0, rr.br_y.to_f64())
+    let bl_y = std.f64.max(0.0, rr.bl_y.to_f64())
+    let sc = 1.0
+    if tl_x + tr_x > w { sc = std.f64.min(sc, w / (tl_x + tr_x)) }
+    if bl_x + br_x > w { sc = std.f64.min(sc, w / (bl_x + br_x)) }
+    if tl_y + bl_y > h { sc = std.f64.min(sc, h / (tl_y + bl_y)) }
+    if tr_y + br_y > h { sc = std.f64.min(sc, h / (tr_y + br_y)) }
+    (tl_x * sc * sx, tl_y * sc * sy, tr_x * sc * sx, tr_y * sc * sy, br_x * sc * sx, br_y * sc * sy, bl_x * sc * sx, bl_y * sc * sy)
+}
+
+priv fn blur_1d_box_pass(src: [f64], mut dst: Vec<f64>, len: u64, left: i64, right: i64) -> () {
+    let win_f = (left + right + 1).to_f64()
+    let inv = 1.0 / win_f
+    let len_i = len.to_i64()
+    let acc = 0.0
+    let k = -left
+    while k <= right {
+        if k >= 0 && k < len_i {
+            acc += src[k.to_u64()]
+        }
+        k += 1
+    }
+    for x in 0..len {
+        dst[x] = acc * inv
+        let rem = x.to_i64() - left
+        let add = x.to_i64() + right + 1
+        if rem >= 0 && rem < len_i {
+            acc -= src[rem.to_u64()]
+        }
+        if add >= 0 && add < len_i {
+            acc += src[add.to_u64()]
+        }
+    }
+}
+
+priv fn blur_1d_line(src: [f64], mut dst: Vec<f64>, mut tmp: Vec<f64>, len: u64, sigma: f64, kernel: [f64], kr: i64) -> () {
+    if sigma <= 0.1 || len == 0u64 {
+        for i in 0..len { dst[i] = src[i] }
+        return
+    }
+    if kr > 0 {
+        let len_i = len.to_i64()
+        let kr_u = kr.to_u64()
+        for x in 0..len {
+            let xi = x.to_i64()
+            let s = 0.0
+            let i = -kr
+            while i <= kr {
+                let xx = xi + i
+                if xx >= 0 && xx < len_i {
+                    s += src[xx.to_u64()] * kernel[(i + kr).to_u64()]
+                }
+                i += 1
+            }
+            dst[x] = s
+        }
+        let _ = kr_u
+    } else {
+        // Skia SkBlurMask 3-pass box blur (exact symmetric kernel for both odd and even d)
+        let d = std.f64.floor(sigma * 1.8799712 + 0.5).to_i64()
+        if d <= 1 {
+            for i in 0..len { dst[i] = src[i] }
+            return
+        }
+        if (d & 1) == 1 {
+            let h = (d - 1) / 2
+            blur_1d_box_pass(src, mut dst, len, h, h)
+            blur_1d_box_pass(dst.view_of(), mut tmp, len, h, h)
+            blur_1d_box_pass(tmp.view_of(), mut dst, len, h, h)
+        } else {
+            let h = d / 2
+            blur_1d_box_pass(src, mut dst, len, h, h - 1)
+            blur_1d_box_pass(dst.view_of(), mut tmp, len, h - 1, h)
+            blur_1d_box_pass(tmp.view_of(), mut dst, len, h, h)
+        }
+    }
+}
+
+priv fn build_gaussian_kernel_1d(sigma: f64) -> (Vec<f64>, i64) {
+    // Use Skia's exact 3-pass box blur for sigma > 1.2 (matches SkBlurMask::BoxBlur core
+    // and finite tail without infinite Gaussian halo); use exact 1D Gaussian only for tiny sigma.
+    if sigma <= 0.1 || sigma > 1.2 {
+        return ([], 0)
+    }
+    let r = std.f64.ceil(sigma * 3.0).to_i64()
+    if r <= 0 || r > 8 {
+        return ([], 0)
+    }
+    let sz = (r * 2 + 1).to_u64()
+    let k = Vec.filled<f64>(sz, 0.0)
+    let sum = 0.0
+    let inv2s2 = -0.5 / (sigma * sigma)
+    let i = -r
+    while i <= r {
+        let fi = i.to_f64()
+        let v = std.f64.exp(fi * fi * inv2s2)
+        k[(i + r).to_u64()] = v
+        sum += v
+        i += 1
+    }
+    if sum > 0.0 {
+        for j in 0..sz { k[j] = k[j] / sum }
+    }
+    (k, r)
+}
+
+priv fn separable_blur_2d(src: [f64], w: u64, h: u64, sigma_x: f64, sigma_y: f64) -> Vec<u8> {
+    let n = w * h
+    let horiz = Vec.filled<f64>(n, 0.0)
+    let (kx, rx) = build_gaussian_kernel_1d(sigma_x)
+    let row_in = Vec.filled<f64>(w, 0.0)
+    let row_out = Vec.filled<f64>(w, 0.0)
+    let row_tmp = Vec.filled<f64>(w, 0.0)
+    for y in 0..h {
+        let base = y * w
+        for x in 0..w { row_in[x] = src[base + x] }
+        blur_1d_line(row_in.view_of(), mut row_out, mut row_tmp, w, sigma_x, kx.view_of(), rx)
+        for x in 0..w { horiz[base + x] = row_out[x] }
+    }
+
+    let (ky, ry) = build_gaussian_kernel_1d(sigma_y)
+    let col_in = Vec.filled<f64>(h, 0.0)
+    let col_out = Vec.filled<f64>(h, 0.0)
+    let col_tmp = Vec.filled<f64>(h, 0.0)
+    let out = Vec.filled<u8>(n, 0u8)
+    for x in 0..w {
+        for y in 0..h { col_in[y] = horiz[y * w + x] }
+        blur_1d_line(col_in.view_of(), mut col_out, mut col_tmp, h, sigma_y, ky.view_of(), ry)
+        for y in 0..h {
+            let v = std.f64.floor(std.f64.clamp(col_out[y] * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+            out[y * w + x] = v
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hash_smask_bytes(data: [u8]) -> (u64, u64) {
+    let h1: u64 = 0xCBF29CE484222325u64
+    let h2: u64 = 0x84222325CBF29CE4u64
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i].to_u64()
+        h1 = (h1 ^ b) * 0x100000001B3u64
+        h2 = (h2 ^ (b ^ 0xA5u64)) * 0x100000001B3u64
+        i += 1u64
+    }
+    (h1, h2)
+}
+
+priv fn emit_gray_smask_image_rect(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    mut st: PdfStreamState,
+    mask_bytes: [u8],
+    mw: u64,
+    mh: u64,
+    bx0: f64,
+    by0: f64,
+    bw: f64,
+    bh: f64,
+    color: Color,
+    page_h: f64,
+) -> () {
+    end_text_if_open(mut st, mut s)
+    // Emit a 1x1 solid-color RGB Image XObject paired with the mw x mh DeviceGray /SMask.
+    // Deduplicate identical masks across the document and always Flate-compress the 8-bit
+    // binary SMask stream (matching PNG XObject behavior) so repeated shadows stay tiny.
+    let (h1, h2) = hash_smask_bytes(mask_bytes)
+    let rgb = (color.r.to_u32() << 16) | (color.g.to_u32() << 8) | color.b.to_u32()
+    let cached_smask_id: u32 = 0u32
+    let cached_img_id: u32 = 0u32
+    for e in w.smask_cache {
+        if e.mw == mw && e.mh == mh && e.h1 == h1 && e.h2 == h2 {
+            cached_smask_id = e.smask_id
+            if e.rgb == rgb {
+                cached_img_id = e.img_id
+                break
+            }
+        }
+    }
+    let img_id = if cached_img_id != 0u32 {
+        cached_img_id
+    } else {
+        let smask_id = if cached_smask_id != 0u32 {
+            cached_smask_id
+        } else {
+            let smask_dict = std.bytes.Bytes.with_capacity(180)
+            smask_dict.push_str("/Type /XObject /Subtype /Image /Width ")
+            smask_dict.push_u64(mw)
+            smask_dict.push_str(" /Height ")
+            smask_dict.push_u64(mh)
+            smask_dict.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true")
+            pdf_add_stream_object(mut w, smask_dict.view_of(), mask_bytes, true)
+        }
+        let rgb_pixel: [u8; 3] = [color.r, color.g, color.b]
+        let img_dict = std.bytes.Bytes.with_capacity(160)
+        img_dict.push_str("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask ")
+        img_dict.push_u64(smask_id.to_u64())
+        img_dict.push_str(" 0 R")
+        let new_img_id = pdf_add_stream_object(mut w, img_dict.view_of(), rgb_pixel, false)
+        if w.smask_cache.len() < 512u64 {
+            w.smask_cache.push(SmaskCacheEntry { mw, mh, h1, h2, rgb, smask_id, img_id: new_img_id })
+        }
+        new_img_id
+    }
+
+    let fm_idx = for fi in 0..tr.form_obj_ids.len() {
+        if tr.form_obj_ids[fi] == img_id {
+            break fi
+        }
+    } else {
+        let idx = tr.form_obj_ids.len()
+        tr.form_obj_ids.push(img_id)
+        idx
+    }
+
+    let pdf_by0 = page_h - by0 - bh
+    s.push_str("q\n")
+    if color.a < 255u8 {
+        let a_gs_idx = get_or_add_gs(mut w, mut tr, color.alpha_f64(), color.alpha_f64())
+        push_gs_op(mut s, a_gs_idx)
+    }
+    push_num(mut s, bw); s.push_str(" 0 0 ")
+    push_num(mut s, bh); s.push_byte(32u8)
+    push_num(mut s, bx0); s.push_byte(32u8)
+    push_num(mut s, pdf_by0); s.push_str(" cm\n/Fm")
+    s.push_u64(fm_idx)
+    s.push_str(" Do\nQ\n")
+    st = PdfStreamState.unknown()
+}
+
+priv fn snap_blur_bounds_to_grid(ctm: Matrix2D, x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64, f64, f64) {
+    // Snap outer mask bounds to exact 0.48pt (1px @ 150 DPI, 2px @ 300 DPI) page coordinates so
+    // Poppler's SplashOutputDev::drawSoftMaskedImage integer-pixel rounding introduces zero shift.
+    let pure_trans = std.f64.abs(ctm.a - 1.0) < 1.0e-5 && std.f64.abs(ctm.d - 1.0) < 1.0e-5
+        && std.f64.abs(ctm.b) < 1.0e-5 && std.f64.abs(ctm.c) < 1.0e-5
+    let tx = if pure_trans { ctm.e } else { 0.0 }
+    let ty = if pure_trans { -ctm.f } else { 0.0 }
+    let g = 0.48
+    let sx0 = std.f64.floor((x0 + tx) / g) * g - tx
+    let sy0 = std.f64.floor((y0 + ty) / g) * g - ty
+    let sx1 = std.f64.ceil((x1 + tx) / g) * g - tx
+    let sy1 = std.f64.ceil((y1 + ty) / g) * g - ty
+    (sx0, sy0, sx1, sy1)
+}
+
+priv fn emit_fill_blurred_rect(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    mut st: PdfStreamState,
+    rect: Rect,
+    radii: CornerRadii,
+    color: Color,
+    sigma: f64,
+    page_h: f64,
+) -> () {
+    if color.is_transparent() || rect.w <= 0.0 || rect.h <= 0.0 {
+        return
+    }
+    if sigma <= 0.25 {
+        emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, color, page_h)
+        return
+    }
+    let pad = std.f64.ceil(sigma * 3.0) + 1.0
+    let (bx0, by0, bx1, by1) = snap_blur_bounds_to_grid(
+        tr.ctm,
+        rect.x - pad,
+        rect.y - pad,
+        rect.x + rect.w + pad,
+        rect.y + rect.h + pad,
+    )
+    let bw = bx1 - bx0
+    let bh = by1 - by0
+    let max_dim = std.f64.max(bw, bh)
+    let target_scale = 1.0 / 0.24
+    let cap_px = if bw * bh <= 60000.0 { 1200.0 } else { 512.0 }
+    let scale = std.f64.clamp(std.f64.min(target_scale, cap_px / std.f64.max(1.0, max_dim)), 0.5, target_scale)
+    let mw = std.num.max(2u64, std.f64.floor(bw * scale + 0.5).to_u64())
+    let mh = std.num.max(2u64, std.f64.floor(bh * scale + 0.5).to_u64())
+    let sx = mw.to_f64() / bw
+    let sy = mh.to_f64() / bh
+
+    let rx0 = (rect.x - bx0) * sx
+    let ry0 = (rect.y - by0) * sy
+    let rx1 = (rect.x + rect.w - bx0) * sx
+    let ry1 = (rect.y + rect.h - by0) * sy
+    let (rtl_x, rtl_y, rtr_x, rtr_y, rbr_x, rbr_y, rbl_x, rbl_y) = clamp_scaled_radii(radii, rect.w, rect.h, sx, sy)
+
+    let src = Vec.filled<f64>(mw * mh, 0.0)
+    for y in 0..mh {
+        let cy = y.to_f64() + 0.5
+        let row = y * mw
+        for x in 0..mw {
+            let cx = x.to_f64() + 0.5
+            src[row + x] = rrect_sdf_cov(cx, cy, rx0, ry0, rx1, ry1, rtl_x, rtl_y, rtr_x, rtr_y, rbr_x, rbr_y, rbl_x, rbl_y)
+        }
+    }
+    let mask = separable_blur_2d(src.view_of(), mw, mh, sigma * sx, sigma * sy)
+    emit_gray_smask_image_rect(mut w, mut tr, mut s, mut st, mask.view_of(), mw, mh, bx0, by0, bw, bh, color, page_h)
+}
+
+priv fn emit_fill_blurred_inset_rect(
+    mut w: PdfWriter,
+    mut tr: PageResourceTracker,
+    mut s: std.bytes.Bytes,
+    mut st: PdfStreamState,
+    pad_rect: Rect,
+    hole: Rect,
+    hole_radii: CornerRadii,
+    outer_rect: Rect,
+    color: Color,
+    sigma: f64,
+    page_h: f64,
+) -> () {
+    if color.is_transparent() || pad_rect.w <= 0.0 || pad_rect.h <= 0.0 {
+        return
+    }
+    let pad = std.f64.ceil(sigma * 3.0) + 1.0
+    let (bx0, by0, bx1, by1) = snap_blur_bounds_to_grid(
+        tr.ctm,
+        std.f64.min(pad_rect.x, outer_rect.x) - pad,
+        std.f64.min(pad_rect.y, outer_rect.y) - pad,
+        std.f64.max(pad_rect.x + pad_rect.w, outer_rect.x + outer_rect.w) + pad,
+        std.f64.max(pad_rect.y + pad_rect.h, outer_rect.y + outer_rect.h) + pad,
+    )
+    let bw = bx1 - bx0
+    let bh = by1 - by0
+    if bw <= 0.0 || bh <= 0.0 {
+        return
+    }
+    let max_dim = std.f64.max(bw, bh)
+    let target_scale = 1.0 / 0.24
+    let cap_px = if bw * bh <= 60000.0 { 1200.0 } else { 512.0 }
+    let scale = std.f64.clamp(std.f64.min(target_scale, cap_px / std.f64.max(1.0, max_dim)), 0.5, target_scale)
+    let mw = std.num.max(2u64, std.f64.floor(bw * scale + 0.5).to_u64())
+    let mh = std.num.max(2u64, std.f64.floor(bh * scale + 0.5).to_u64())
+    let sx = mw.to_f64() / bw
+    let sy = mh.to_f64() / bh
+
+    let ox0 = (outer_rect.x - bx0) * sx
+    let oy0 = (outer_rect.y - by0) * sy
+    let ox1 = (outer_rect.x + outer_rect.w - bx0) * sx
+    let oy1 = (outer_rect.y + outer_rect.h - by0) * sy
+    let has_hole = hole.w > 0.0 && hole.h > 0.0
+    let hx0 = (hole.x - bx0) * sx
+    let hy0 = (hole.y - by0) * sy
+    let hx1 = (hole.x + hole.w - bx0) * sx
+    let hy1 = (hole.y + hole.h - by0) * sy
+    let (htl_x, htl_y, htr_x, htr_y, hbr_x, hbr_y, hbl_x, hbl_y): (f64, f64, f64, f64, f64, f64, f64, f64) = if has_hole {
+        clamp_scaled_radii(hole_radii, hole.w, hole.h, sx, sy)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    let src = Vec.filled<f64>(mw * mh, 0.0)
+    for y in 0..mh {
+        let cy = y.to_f64() + 0.5
+        let row = y * mw
+        for x in 0..mw {
+            let cx = x.to_f64() + 0.5
+            let co = rrect_sdf_cov(cx, cy, ox0, oy0, ox1, oy1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            if co > 0.0 {
+                let ch = if has_hole {
+                    rrect_sdf_cov(cx, cy, hx0, hy0, hx1, hy1, htl_x, htl_y, htr_x, htr_y, hbr_x, hbr_y, hbl_x, hbl_y)
+                } else {
+                    0.0
+                }
+                src[row + x] = co * (1.0 - ch)
+            }
+        }
+    }
+    let mask = separable_blur_2d(src.view_of(), mw, mh, sigma * sx, sigma * sy)
+    emit_gray_smask_image_rect(mut w, mut tr, mut s, mut st, mask.view_of(), mw, mh, bx0, by0, bw, bh, color, page_h)
+}
+
 priv fn emit_stroke_rect(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -2108,9 +2560,63 @@ priv fn emit_stroke_rect(
             let c1 = if style == BorderStyle.Groove { dark } else { light }
             let c2 = if style == BorderStyle.Groove { light } else { dark }
             let half = width * 0.5
-            let off = width * 0.25
-            push_bevel_stroke_rect(mut s, offset_rect(rect, off), offset_resolved_radii(resolved, off), half, c1, c2, page_h)
-            push_bevel_stroke_rect(mut s, offset_rect(rect, -off), offset_resolved_radii(resolved, -off), half, c2, c1, page_h)
+            if resolved.is_zero() {
+                // Match Blink BoxBorderPainter: axis-aligned `re f` halves for top/bottom and
+                // miter-clipped axis-aligned `re f` halves for right/left (eliminates seam bleed).
+                let hw = width * 0.5
+                let ox0 = rect.x - hw
+                let ox1 = rect.x + rect.w + hw
+                let oy_top = page_h - (rect.y - hw)
+                let oy_bot = page_h - (rect.y + rect.h + hw)
+                let ow = ox1 - ox0
+                let oh = oy_top - oy_bot
+                let bw = std.f64.min(width, std.f64.min(ow * 0.5, oh * 0.5))
+                let bh = bw * 0.5
+                // Top: outer c1, inner c2
+                push_rgb_triplet(mut s, c1); s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_top - bh); s.push_byte(32u8)
+                push_num(mut s, ow); s.push_byte(32u8); push_num(mut s, bh); s.push_str(" re\nf\n")
+                push_rgb_triplet(mut s, c2); s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_top - bw); s.push_byte(32u8)
+                push_num(mut s, ow); s.push_byte(32u8); push_num(mut s, bh); s.push_str(" re\nf\n")
+                // Bottom: inner c1, outer c2
+                push_rgb_triplet(mut s, c1); s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_bot + bh); s.push_byte(32u8)
+                push_num(mut s, ow); s.push_byte(32u8); push_num(mut s, bh); s.push_str(" re\nf\n")
+                push_rgb_triplet(mut s, c2); s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_bot); s.push_byte(32u8)
+                push_num(mut s, ow); s.push_byte(32u8); push_num(mut s, bh); s.push_str(" re\nf\n")
+                // Right: miter-clipped inner c1, outer c2
+                s.push_str("q\n")
+                push_point(mut s, ox1, oy_top); s.push_str(" m\n")
+                push_point(mut s, ox1 - bw, oy_top - bw); s.push_str(" l\n")
+                push_point(mut s, ox1 - bw, oy_bot + bw); s.push_str(" l\n")
+                push_point(mut s, ox1, oy_bot); s.push_str(" l\nh\nW n\n")
+                push_rgb_triplet(mut s, c1); s.push_str(" rg\n")
+                push_num(mut s, ox1 - bw); s.push_byte(32u8); push_num(mut s, oy_bot); s.push_byte(32u8)
+                push_num(mut s, bh); s.push_byte(32u8); push_num(mut s, oh); s.push_str(" re\nf\n")
+                push_rgb_triplet(mut s, c2); s.push_str(" rg\n")
+                push_num(mut s, ox1 - bh); s.push_byte(32u8); push_num(mut s, oy_bot); s.push_byte(32u8)
+                push_num(mut s, bh); s.push_byte(32u8); push_num(mut s, oh); s.push_str(" re\nf\n")
+                s.push_str("Q\n")
+                // Left: miter-clipped outer c1, inner c2
+                s.push_str("q\n")
+                push_point(mut s, ox0, oy_top); s.push_str(" m\n")
+                push_point(mut s, ox0 + bw, oy_top - bw); s.push_str(" l\n")
+                push_point(mut s, ox0 + bw, oy_bot + bw); s.push_str(" l\n")
+                push_point(mut s, ox0, oy_bot); s.push_str(" l\nh\nW n\n")
+                push_rgb_triplet(mut s, c1); s.push_str(" rg\n")
+                push_num(mut s, ox0); s.push_byte(32u8); push_num(mut s, oy_bot); s.push_byte(32u8)
+                push_num(mut s, bh); s.push_byte(32u8); push_num(mut s, oh); s.push_str(" re\nf\n")
+                push_rgb_triplet(mut s, c2); s.push_str(" rg\n")
+                push_num(mut s, ox0 + bh); s.push_byte(32u8); push_num(mut s, oy_bot); s.push_byte(32u8)
+                push_num(mut s, bh); s.push_byte(32u8); push_num(mut s, oh); s.push_str(" re\nf\n")
+                s.push_str("Q\n")
+            } else {
+                let off = width * 0.25
+                push_bevel_stroke_rect(mut s, offset_rect(rect, off), offset_resolved_radii(resolved, off), half, c1, c2, page_h)
+                push_bevel_stroke_rect(mut s, offset_rect(rect, -off), offset_resolved_radii(resolved, -off), half, c2, c1, page_h)
+            }
         }
         BorderStyle.Inset | BorderStyle.Outset => {
             let dark = darken_bevel_color(color)
@@ -4370,6 +4876,12 @@ priv fn compute_draw_commands_pdf_bbox(
             | DrawCommand.DrawImage { rect, .. } => {
                 bbox_include_td_rect(ctm, page_h, mut has, mut min_x, mut min_y, mut max_x, mut max_y, rect, 4.0)
             }
+            DrawCommand.FillBlurredRect { rect, sigma, .. } => {
+                bbox_include_td_rect(ctm, page_h, mut has, mut min_x, mut min_y, mut max_x, mut max_y, rect, sigma * 3.0 + 4.0)
+            }
+            DrawCommand.FillBlurredInsetRect { pad_rect, sigma, .. } => {
+                bbox_include_td_rect(ctm, page_h, mut has, mut min_x, mut min_y, mut max_x, mut max_y, pad_rect, sigma * 3.0 + 4.0)
+            }
             DrawCommand.StrokeRect { rect, width, .. } => {
                 bbox_include_td_rect(ctm, page_h, mut has, mut min_x, mut min_y, mut max_x, mut max_y, rect, width + 4.0)
             }
@@ -4516,7 +5028,8 @@ priv fn emit_draw_commands_range(
     let i = start_idx
     while i < end_idx {
         let artifact = tr.tagged && !tr.in_figure && match cmds[i] {
-            DrawCommand.FillRect { .. } | DrawCommand.StrokeRect { .. }
+            DrawCommand.FillRect { .. } | DrawCommand.FillBlurredRect { .. }
+            | DrawCommand.FillBlurredInsetRect { .. } | DrawCommand.StrokeRect { .. }
             | DrawCommand.FillLinearGradient { .. } | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. }
             | DrawCommand.DrawLine { .. } | DrawCommand.DrawTextDecoration { .. }
@@ -4975,6 +5488,16 @@ priv fn emit_draw_commands_range(
                     emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, color, page_h)
                 }
             }
+            DrawCommand.FillBlurredRect { rect, radii, color, sigma } => {
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    emit_fill_blurred_rect(mut w, mut tr, mut s, mut st, rect, radii, color, sigma, page_h)
+                }
+            }
+            DrawCommand.FillBlurredInsetRect { pad_rect, hole, hole_radii, outer_rect, color, sigma } => {
+                if pad_rect.w > 0.0 && pad_rect.h > 0.0 {
+                    emit_fill_blurred_inset_rect(mut w, mut tr, mut s, mut st, pad_rect, hole, hole_radii, outer_rect, color, sigma, page_h)
+                }
+            }
             DrawCommand.StrokeRect { rect, radii, color, width, style } => {
                 end_text_if_open(mut st, mut s)
                 emit_stroke_rect(mut w, mut tr, mut s, rect, radii, color, width, style, page_h)
@@ -5015,12 +5538,25 @@ priv fn emit_draw_commands_range(
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[0].color, page_h)
                     } else if emit_radial_gradient_shading(mut w, mut tr, rect, page_h, gradient) is .Some(res) {
                         end_text_if_open(mut st, mut s)
-                        s.push_str("q\n")
-                        push_rounded_rect_path(mut s, rect, radii, page_h)
-                        s.push_str("W n\n")
-                        push_gs_opt(mut s, res.gs_idx)
-                        if res.cm is .Some(m) { push_cm(mut s, m) }
-                        push_sh_end(mut s, res.sh_idx)
+                        if !radii.is_zero() {
+                            let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
+                            let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, res.cm)
+                            s.push_str("q\n")
+                            push_gs_opt(mut s, res.gs_idx)
+                            s.push_str("/Pattern cs\n/P")
+                            s.push_u64(pat_idx.to_u64())
+                            s.push_str(" scn\n")
+                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            s.push_str("f\nQ\n")
+                            st = PdfStreamState.unknown()
+                        } else {
+                            s.push_str("q\n")
+                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            s.push_str("W n\n")
+                            push_gs_opt(mut s, res.gs_idx)
+                            if res.cm is .Some(m) { push_cm(mut s, m) }
+                            push_sh_end(mut s, res.sh_idx)
+                        }
                     } else if !gradient.stops.is_empty() {
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[gradient.stops.len() - 1].color, page_h)
                     }
@@ -5032,16 +5568,29 @@ priv fn emit_draw_commands_range(
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[0].color, page_h)
                     } else if emit_conic_gradient_shading(mut w, mut tr, rect, page_h, gradient) is .Some(res) {
                         end_text_if_open(mut st, mut s)
-                        s.push_str("q\n")
-                        push_rounded_rect_path(mut s, rect, radii, page_h)
-                        s.push_str("W n\n")
-                        push_gs_opt(mut s, res.gs_idx)
-                        if res.form_idx is .Some(fm_idx) {
-                            s.push_str("/Fm")
-                            s.push_u64(fm_idx.to_u64())
-                            s.push_str(" Do\nQ\n")
+                        if !radii.is_zero() && res.form_idx.is_none() {
+                            let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
+                            let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, .None)
+                            s.push_str("q\n")
+                            push_gs_opt(mut s, res.gs_idx)
+                            s.push_str("/Pattern cs\n/P")
+                            s.push_u64(pat_idx.to_u64())
+                            s.push_str(" scn\n")
+                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            s.push_str("f\nQ\n")
+                            st = PdfStreamState.unknown()
                         } else {
-                            push_sh_end(mut s, res.sh_idx)
+                            s.push_str("q\n")
+                            push_rounded_rect_path(mut s, rect, radii, page_h)
+                            s.push_str("W n\n")
+                            push_gs_opt(mut s, res.gs_idx)
+                            if res.form_idx is .Some(fm_idx) {
+                                s.push_str("/Fm")
+                                s.push_u64(fm_idx.to_u64())
+                                s.push_str(" Do\nQ\n")
+                            } else {
+                                push_sh_end(mut s, res.sh_idx)
+                            }
                         }
                     }
                 }
@@ -5864,6 +6413,8 @@ priv fn commands_need_writer_objects(cmds: [DrawCommand]) -> bool {
             | DrawCommand.BeginBlendGroup { .. }
             | DrawCommand.BeginSoftMask { .. }
             | DrawCommand.ClipText { .. }
+            | DrawCommand.FillBlurredRect { .. }
+            | DrawCommand.FillBlurredInsetRect { .. }
             | DrawCommand.FillLinearGradient { .. }
             | DrawCommand.FillRadialGradient { .. }
             | DrawCommand.FillConicGradient { .. } => return true

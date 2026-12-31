@@ -8716,17 +8716,6 @@ priv fn push_rounded_rect_path_ops(mut ops: Vec<PathOp>, rect: Rect, radii: Corn
     ops.push(PathOp.Close)
 }
 
-// Abramowitz & Stegun 26.2.23 rational approximation for standard normal inverse CDF (error < 4.5e-4).
-priv fn normal_inv_cdf(p_in: f64) -> f64 {
-    let p = std.f64.clamp(p_in, 0.0001, 0.9999)
-    let sign = if p < 0.5 { -1.0 } else { 1.0 }
-    let q = if p < 0.5 { p } else { 1.0 - p }
-    let t = std.f64.sqrt(-2.0 * std.f64.ln(q))
-    let num = 2.515517 + (0.802853 + 0.010328 * t) * t
-    let den = 1.0 + (1.432788 + (0.189269 + 0.001308 * t) * t) * t
-    sign * (t - num / den)
-}
-
 priv fn paint_box_shadows(
     mut cmds: Vec<DrawCommand>,
     rect: Rect,
@@ -8759,7 +8748,7 @@ priv fn paint_box_shadows(
         }
         let ext = std.f64.max(std.f64.abs(sh.offset_x), std.f64.abs(sh.offset_y))
             + std.f64.max(0.0, sh.spread)
-            + std.f64.max(0.0, sh.blur) * 1.2
+            + std.f64.max(0.0, sh.blur) * 1.6
             + 4.0
         max_ext = std.f64.max(max_ext, ext)
     }
@@ -8829,82 +8818,17 @@ priv fn paint_box_shadows(
             }
             let srad = spread_radii(radii, sh.spread)
             cmds.push(DrawCommand.FillRect { rect: sr, radii: srad, color: sh.color })
-        } else if sh.color.a > 0u8 && sh.color.a <= 24u8 {
-            // Exact inverse-CDF placement for low-alpha shadows: each 1/255 shell (PDF /ca 0.004)
-            // sits at the Gaussian z where the continuous CDF crosses the shell's midpoint quantile,
-            // capped at SkBlurMask's 3-pass box-blur visible 1/255 tail (~1.86 sigma).
-            let sigma = sh.blur * 0.5
-            let base_rad = spread_radii(radii, sh.spread)
-            let n_shells = sh.color.a.to_u64()
-            let denom = n_shells.to_f64()
-            for step in 0..n_shells {
-                let mid_cdf = (step.to_f64() + 0.5) / denom
-                let z = std.f64.min(1.86, normal_inv_cdf(1.0 - mid_cdf))
-                let blur_d = sigma * z
-                let expand = sh.spread + blur_d
-                let sw = shadow_src.w + expand * 2.0
-                let sh_h = shadow_src.h + expand * 2.0
-                if sw > 0.0 && sh_h > 0.0 {
-                    let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 1u8)
-                    let sr = Rect {
-                        x: shadow_src.x + sh.offset_x - expand
-                        y: shadow_src.y + sh.offset_y - expand
-                        w: sw
-                        h: sh_h
-                    }
-                    let srad = if base_rad.is_zero() {
-                        CornerRadii.uniform(std.f64.max(0.0, blur_d + sigma * 0.85))
-                    } else {
-                        expand_radii(base_rad, blur_d)
-                    }
-                    cmds.push(DrawCommand.FillRect { rect: sr, radii: clamp_radii_to_rect(srad, sr), color: layer_col })
-                }
-            }
         } else {
-            // 18-shell Gaussian CDF approximation matched to Skia SkMaskFilter blur (sigma = blur * 0.5)
             let sigma = sh.blur * 0.5
-            let base_rad = spread_radii(radii, sh.spread)
-            let z_vals: [f64; 18] = [
-                2.26, 1.96, 1.69, 1.44, 1.20, 0.97, 0.75, 0.53, 0.31,
-                0.09, -0.13, -0.35, -0.58, -0.82, -1.08, -1.37, -1.71, -2.14
-            ]
-            let cdf_vals: [f64; 18] = [
-                0.0158, 0.0322, 0.0571, 0.0918, 0.1379, 0.1949, 0.2611, 0.3372, 0.4207,
-                0.5080, 0.5948, 0.6772, 0.7549, 0.8238, 0.8830, 0.9306, 0.9656, 1.0000
-            ]
-            let base_alpha = sh.color.alpha_f64()
-            let acc_alpha = 0.0
-            for step in 0..18u64 {
-                let target_a = base_alpha * cdf_vals[step]
-                let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
-                    (target_a - acc_alpha) / (1.0 - acc_alpha)
-                } else {
-                    0.0
-                }
-                let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
-                if alpha_u8 > 0u8 {
-                    let eff_a = alpha_u8.to_f64() / 255.0
-                    acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
-                    let blur_d = sigma * z_vals[step]
-                    let expand = sh.spread + blur_d
-                    let sw = shadow_src.w + expand * 2.0
-                    let sh_h = shadow_src.h + expand * 2.0
-                    if sw > 0.0 && sh_h > 0.0 {
-                        let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
-                        let sr = Rect {
-                            x: shadow_src.x + sh.offset_x - expand
-                            y: shadow_src.y + sh.offset_y - expand
-                            w: sw
-                            h: sh_h
-                        }
-                        let srad = if base_rad.is_zero() {
-                            CornerRadii.uniform(std.f64.max(0.0, blur_d + sigma * 0.85))
-                        } else {
-                            expand_radii(base_rad, blur_d)
-                        }
-                        cmds.push(DrawCommand.FillRect { rect: sr, radii: clamp_radii_to_rect(srad, sr), color: layer_col })
-                    }
-                }
+            let sr = Rect {
+                x: shadow_src.x + sh.offset_x - sh.spread
+                y: shadow_src.y + sh.offset_y - sh.spread
+                w: std.f64.max(0.0, shadow_src.w + sh.spread * 2.0)
+                h: std.f64.max(0.0, shadow_src.h + sh.spread * 2.0)
+            }
+            if sr.w > 0.0 && sr.h > 0.0 {
+                let srad = clamp_radii_to_rect(spread_radii(radii, sh.spread), sr)
+                cmds.push(DrawCommand.FillBlurredRect { rect: sr, radii: srad, color: sh.color, sigma })
             }
         }
     }
@@ -8971,40 +8895,28 @@ priv fn paint_inset_box_shadows(mut cmds: Vec<DrawCommand>, rect: Rect, radii: C
             emit_inset_shadow_ring(mut cmds, rect, hole, hole_rad, outer_cover, sh.color)
         } else {
             let sigma = sh.blur * 0.5
-            let base_rad = spread_radii(radii, -sh.spread)
-            let z_vals: [f64; 18] = [
-                2.26, 1.96, 1.69, 1.44, 1.20, 0.97, 0.75, 0.53, 0.31,
-                0.09, -0.13, -0.35, -0.58, -0.82, -1.08, -1.37, -1.71, -2.14
-            ]
-            let cdf_vals: [f64; 18] = [
-                0.0158, 0.0322, 0.0571, 0.0918, 0.1379, 0.1949, 0.2611, 0.3372, 0.4207,
-                0.5080, 0.5948, 0.6772, 0.7549, 0.8238, 0.8830, 0.9306, 0.9656, 1.0000
-            ]
-            let base_alpha = sh.color.alpha_f64()
-            let acc_alpha = 0.0
-            for step in 0..18u64 {
-                let target_a = base_alpha * cdf_vals[step]
-                let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
-                    (target_a - acc_alpha) / (1.0 - acc_alpha)
-                } else {
-                    0.0
-                }
-                let alpha_u8 = std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
-                if alpha_u8 > 0u8 {
-                    let eff_a = alpha_u8.to_f64() / 255.0
-                    acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
-                    let shrink = sh.spread + sigma * z_vals[step]
-                    let hole = Rect {
-                        x: rect.x + sh.offset_x + shrink
-                        y: rect.y + sh.offset_y + shrink
-                        w: std.f64.max(0.0, rect.w - shrink * 2.0)
-                        h: std.f64.max(0.0, rect.h - shrink * 2.0)
-                    }
-                    let hole_rad = spread_radii(base_rad, -(sigma * z_vals[step]))
-                    let layer_col = Color.rgba(sh.color.r, sh.color.g, sh.color.b, alpha_u8)
-                    emit_inset_shadow_ring(mut cmds, rect, hole, hole_rad, outer_cover, layer_col)
-                }
+            let hole = Rect {
+                x: rect.x + sh.offset_x + sh.spread
+                y: rect.y + sh.offset_y + sh.spread
+                w: std.f64.max(0.0, rect.w - sh.spread * 2.0)
+                h: std.f64.max(0.0, rect.h - sh.spread * 2.0)
             }
+            let hole_radii = spread_radii(radii, -sh.spread)
+            // Blink BoxPainterBase inset outer rect: padding box outset by sigma (blur * 0.5)
+            let inset_outer = Rect {
+                x: rect.x - sigma
+                y: rect.y - sigma
+                w: rect.w + sigma * 2.0
+                h: rect.h + sigma * 2.0
+            }
+            cmds.push(DrawCommand.FillBlurredInsetRect {
+                pad_rect: rect
+                hole
+                hole_radii
+                outer_rect: inset_outer
+                color: sh.color
+                sigma
+            })
         }
     }
     cmds.push(DrawCommand.RestoreState)
@@ -9551,23 +9463,6 @@ priv fn outline_expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
         if tr_y > 0.0 { std.f64.max(0.0, tr_y + delta) } else { 0.0 },
         if br_y > 0.0 { std.f64.max(0.0, br_y + delta) } else { 0.0 },
         if bl_y > 0.0 { std.f64.max(0.0, bl_y + delta) } else { 0.0 },
-    )
-}
-
-priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
-    let tl_y = if r.tl_y < 0.0f32 { r.tl } else { r.tl_y.to_f64() }
-    let tr_y = if r.tr_y < 0.0f32 { r.tr } else { r.tr_y.to_f64() }
-    let br_y = if r.br_y < 0.0f32 { r.br } else { r.br_y.to_f64() }
-    let bl_y = if r.bl_y < 0.0f32 { r.bl } else { r.bl_y.to_f64() }
-    CornerRadii.elliptical(
-        if r.tl > 0.0 { std.f64.max(0.0, r.tl + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if r.tr > 0.0 { std.f64.max(0.0, r.tr + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if r.br > 0.0 { std.f64.max(0.0, r.br + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if r.bl > 0.0 { std.f64.max(0.0, r.bl + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if tl_y > 0.0 { std.f64.max(0.0, tl_y + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if tr_y > 0.0 { std.f64.max(0.0, tr_y + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if br_y > 0.0 { std.f64.max(0.0, br_y + delta) } else { std.f64.max(0.0, delta * 0.5) },
-        if bl_y > 0.0 { std.f64.max(0.0, bl_y + delta) } else { std.f64.max(0.0, delta * 0.5) },
     )
 }
 
@@ -11780,6 +11675,12 @@ priv fn apply_color_filter_to_cmds(mut cmds: Vec<DrawCommand>, op: FilterOp) -> 
             DrawCommand.FillRect { rect, radii, color } => {
                 cmds[i] = DrawCommand.FillRect { rect, radii, color: apply_color_filter_op(color, op) }
             }
+            DrawCommand.FillBlurredRect { rect, radii, color, sigma } => {
+                cmds[i] = DrawCommand.FillBlurredRect { rect, radii, color: apply_color_filter_op(color, op), sigma }
+            }
+            DrawCommand.FillBlurredInsetRect { pad_rect, hole, hole_radii, outer_rect, color, sigma } => {
+                cmds[i] = DrawCommand.FillBlurredInsetRect { pad_rect, hole, hole_radii, outer_rect, color: apply_color_filter_op(color, op), sigma }
+            }
             DrawCommand.StrokeRect { rect, radii, color, width, style } => {
                 cmds[i] = DrawCommand.StrokeRect { rect, radii, color: apply_color_filter_op(color, op), width, style }
             }
@@ -11896,6 +11797,19 @@ priv fn translate_draw_commands(move cmds: Vec<DrawCommand>, dx: f64, dy: f64) -
             DrawCommand.FillRect { rect, radii, color } => {
                 out.push(DrawCommand.FillRect { rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, color })
             }
+            DrawCommand.FillBlurredRect { rect, radii, color, sigma } => {
+                out.push(DrawCommand.FillBlurredRect { rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, color, sigma })
+            }
+            DrawCommand.FillBlurredInsetRect { pad_rect, hole, hole_radii, outer_rect, color, sigma } => {
+                out.push(DrawCommand.FillBlurredInsetRect {
+                    pad_rect: Rect { x: pad_rect.x + dx, y: pad_rect.y + dy, w: pad_rect.w, h: pad_rect.h }
+                    hole: Rect { x: hole.x + dx, y: hole.y + dy, w: hole.w, h: hole.h }
+                    hole_radii
+                    outer_rect: Rect { x: outer_rect.x + dx, y: outer_rect.y + dy, w: outer_rect.w, h: outer_rect.h }
+                    color
+                    sigma
+                })
+            }
             DrawCommand.StrokeRect { rect, radii, color, width, style } => {
                 out.push(DrawCommand.StrokeRect { rect: Rect { x: rect.x + dx, y: rect.y + dy, w: rect.w, h: rect.h }, radii, color, width, style })
             }
@@ -11953,56 +11867,14 @@ priv fn translate_draw_commands(move cmds: Vec<DrawCommand>, dx: f64, dy: f64) -
 }
 
 pub fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: CornerRadii, color: Color, sigma: f64) -> () {
-    if sigma <= 0.25 || color.is_transparent() || rect.w <= 0.0 || rect.h <= 0.0 {
+    if color.is_transparent() || rect.w <= 0.0 || rect.h <= 0.0 {
+        return
+    }
+    if sigma <= 0.25 {
         out.push(DrawCommand.FillRect { rect, radii, color })
         return
     }
-    // 18-shell Gaussian CDF matching Skia/Blink SkImageFilters::Blur (stdDeviation = sigma)
-    // Shifted outward by half a step (+0.11*sigma) so each shell interval's midpoint hits the exact CDF!
-    let z_vals: [f64; 18] = [
-        2.26, 1.96, 1.69, 1.44, 1.20, 0.97, 0.75, 0.53, 0.31,
-        0.09, -0.13, -0.35, -0.58, -0.82, -1.08, -1.37, -1.71, -2.14
-    ]
-    let cdf_vals: [f64; 18] = [
-        0.0158, 0.0322, 0.0571, 0.0918, 0.1379, 0.1949, 0.2611, 0.3372, 0.4207,
-        0.5080, 0.5948, 0.6772, 0.7549, 0.8238, 0.8830, 0.9306, 0.9656, 1.0000
-    ]
-    let base_alpha = color.alpha_f64()
-    let acc_alpha = 0.0
-    for step in 0..18u64 {
-        let target_a = base_alpha * cdf_vals[step]
-        let step_a = if acc_alpha < 0.999 && target_a > acc_alpha {
-            (target_a - acc_alpha) / (1.0 - acc_alpha)
-        } else {
-            0.0
-        }
-        let alpha_u8 = if step == 17u64 && base_alpha >= 0.999 {
-            255u8
-        } else {
-            std.f64.floor(std.f64.clamp(step_a * 255.0 + 0.5, 0.0, 255.0)).to_u8()
-        }
-        if alpha_u8 > 0u8 {
-            let eff_a = alpha_u8.to_f64() / 255.0
-            acc_alpha = acc_alpha + eff_a * (1.0 - acc_alpha)
-            let d = sigma * z_vals[step]
-            let sw = rect.w + d * 2.0
-            let sh = rect.h + d * 2.0
-            if sw > 0.0 && sh > 0.0 {
-                let sr = Rect { x: rect.x - d, y: rect.y - d, w: sw, h: sh }
-                let srad = if radii.is_zero() {
-                    let rc = d + sigma * 0.85
-                    if rc > 0.25 { CornerRadii.uniform(rc) } else { CornerRadii.zero() }
-                } else {
-                    expand_radii(radii, d)
-                }
-                out.push(DrawCommand.FillRect {
-                    rect: sr
-                    radii: clamp_radii_to_rect(srad, sr)
-                    color: Color.rgba(color.r, color.g, color.b, alpha_u8)
-                })
-            }
-        }
-    }
+    out.push(DrawCommand.FillBlurredRect { rect, radii: clamp_radii_to_rect(radii, rect), color, sigma })
 }
 
 priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, sh_color: Color, max_out: u64) -> Vec<DrawCommand> {
@@ -12314,7 +12186,7 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                     let cap = if cur.len() * 4u64 > page_limit { page_limit } else { cur.len() * 4u64 }
                     let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cap)
                     for c in move cur {
-                        if blurred.len() + 20u64 <= page_limit {
+                        if blurred.len() + 68u64 <= page_limit {
                             match c {
                                 DrawCommand.FillRect { rect, radii, color } => {
                                     emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
@@ -12322,28 +12194,23 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                                 DrawCommand.DrawText { run } => {
                                     let base_a = run.color.alpha_f64()
                                     if base_a > 0.001 {
-                                        let r1 = radius * 0.85
-                                        let r2 = radius * 1.75
-                                        let dx8: [f64; 8] = [1.0, 0.707, 0.0, -0.707, -1.0, -0.707, 0.0, 0.707]
-                                        let dy8: [f64; 8] = [0.0, 0.707, 1.0, 0.707, 0.0, -0.707, -1.0, -0.707]
+                                        // 8x8 symmetric 2D Gaussian tensor-product grid (matches SkImageFilters::Blur)
+                                        let g_off: [f64; 8] = [-2.10, -1.50, -0.90, -0.30, 0.30, 0.90, 1.50, 2.10]
+                                        let g_wt: [f64; 8] = [0.0268, 0.0789, 0.1620, 0.2323, 0.2323, 0.1620, 0.0789, 0.0268]
                                         blurred.push(DrawCommand.BeginOpacityGroup { alpha: base_a })
-                                        for k in 0..8u64 {
-                                            let sr2 = run.clone()
-                                            sr2.x = sr2.x + dx8[k] * r2
-                                            sr2.y = sr2.y + dy8[k] * r2
-                                            sr2.color = Color.rgba(run.color.r, run.color.g, run.color.b, 14u8)
-                                            blurred.push(DrawCommand.DrawText { run: move sr2 })
+                                        for iy in 0..8u64 {
+                                            let dy = g_off[iy] * radius
+                                            for ix in 0..8u64 {
+                                                let a_u8 = std.f64.floor(std.f64.clamp(g_wt[ix] * g_wt[iy] * 301.0 + 0.5, 0.0, 255.0)).to_u8()
+                                                if a_u8 > 0u8 {
+                                                    let sr = run.clone()
+                                                    sr.x = sr.x + g_off[ix] * radius
+                                                    sr.y = sr.y + dy
+                                                    sr.color = Color.rgba(run.color.r, run.color.g, run.color.b, a_u8)
+                                                    blurred.push(DrawCommand.DrawText { run: move sr })
+                                                }
+                                            }
                                         }
-                                        for k in 0..8u64 {
-                                            let sr1 = run.clone()
-                                            sr1.x = sr1.x + dx8[k] * r1
-                                            sr1.y = sr1.y + dy8[k] * r1
-                                            sr1.color = Color.rgba(run.color.r, run.color.g, run.color.b, 28u8)
-                                            blurred.push(DrawCommand.DrawText { run: move sr1 })
-                                        }
-                                        let src = run.clone()
-                                        src.color = Color.rgba(run.color.r, run.color.g, run.color.b, 44u8)
-                                        blurred.push(DrawCommand.DrawText { run: move src })
                                         blurred.push(DrawCommand.EndOpacityGroup)
                                     }
                                 }
