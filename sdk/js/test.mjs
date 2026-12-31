@@ -1532,6 +1532,33 @@ async function main() {
     }
   });
 
+  await test('Unsupported image formats give one warning per format across table batches, page templates and margin boxes', async () => {
+    const { getPresetById } = await import(pathToFileURL(join(repoRoot, 'web', 'presets.js')).href);
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const webp = 'data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==';
+      const img = `<img src="${webp}" width="9" height="9">`;
+      const table = engine.renderDetailed(getPresetById('stress50').html.replaceAll('<td>', `<td>${img}`));
+      assert.deepEqual(table.warnings, ['img format not supported: image/webp (use PNG or JPEG)']);
+      // A border on the table body stops the streaming after the first batch.
+      const restarted = engine.renderDetailed(
+        `<table><tbody style="border:1px solid red">${`<tr><td>${img}</td></tr>`.repeat(200)}</tbody></table>`
+      );
+      assert.deepEqual(restarted.warnings, table.warnings);
+      const templates = engine.renderDetailed(img, { headerTemplate: img, footerTemplate: img });
+      assert.deepEqual(templates.warnings, table.warnings);
+      const margins = engine.renderDetailed(
+        `<style>@page{margin:20mm;@top-left{content:"a";background:url(${webp})}@top-right{content:"b";background:url(data:application/octet-stream;base64,AAAA)}}</style>x`
+      );
+      assert.deepEqual(margins.warnings, [
+        'margin image format not supported: image/webp (use PNG or JPEG)',
+        'margin image format not supported: unknown (use PNG or JPEG)',
+      ]);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Memory budget: optional maxMemoryBytes allows stress50 <= 10 MiB & rejects low limit cleanly with recovery', async () => {
     const { getPresetById } = await import(pathToFileURL(join(repoRoot, 'web', 'presets.js')).href);
     const stress50Html = getPresetById('stress50').html;
