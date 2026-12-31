@@ -1914,6 +1914,7 @@ priv struct SvgTextChunkItem {
     ux: f64
     uy: f64
     advance: f64
+    extent: (f64, f64) // Where the leftmost glyph starts and the rightmost one ends, from `ux`.
     font_size: f64
     paint: str // The id of the gradient or pattern that fills the text, if one does.
     color: Color
@@ -1938,6 +1939,29 @@ priv fn svg_text_paint(dom: DomTree, mut defs: SvgDefs, st: SvgState, opacity: f
     if st.fill.has_color || st.fill_opacity * opacity <= 0.0 { return "" }
     let id = st.fill.gradient_id.clone()
     if svg_lookup_grad(dom, mut defs, id) is .Some(_) || svg_lookup_pattern(dom, mut defs, id) is .Some(_) { id } else { "" }
+}
+
+// Where the leftmost glyph of a run starts and the rightmost one ends, from the start of the run. Negative
+// spacing can move the pen back over glyphs that reach further than its last position. A space only moves the pen.
+priv fn svg_run_extent(reg: FontRegistry, run: TextRun) -> (f64, f64) {
+    let cps: Vec<u32> = []
+    if run.gids.is_empty() { for ch in run.text.chars() { let cp: u32 = ch; cps.push(cp) } }
+    let (pen, start, end): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..(run.gids.len() + cps.len()) {
+        let (width, cp) = if run.gids.is_empty() {
+            (reg.measure_codepoint(run.font_id, cps[i], run.font_size), cps[i])
+        } else {
+            let adv = if reg.subset_glyph_ink(run.font_id, run.gids[i]) is .Some(ink) { ink.adv } else { 0.0 }
+            (adv * run.font_size / 1000.0, reg.ttfs[run.font_id.to_u64() - 14].gid_primary_cp[run.gids[i].to_u64()])
+        }
+        if cp != 32 {
+            start = std.f64.min(start, pen)
+            end = std.f64.max(end, pen + width)
+        }
+        let kern = if i < run.kerns.len() { run.kerns[i] * run.font_size / 1000.0 } else { 0.0 }
+        pen += width + kern + run.letter_spacing + (if cp == 32 { run.word_spacing } else { 0.0 })
+    }
+    (start, end)
 }
 
 priv fn svg_shape_text_chunk_item(
@@ -1983,6 +2007,7 @@ priv fn svg_shape_text_chunk_item(
     let run = reg.shape_run(font_id, txt, st.font_size * scale, col, p.x, p.y,
         st.letter_spacing * scale, st.word_spacing * scale, st.ligatures, st.numeric)
     let advance = run.width / scale
+    let (start, end) = if st.letter_spacing < 0.0 || st.word_spacing < 0.0 { svg_run_extent(reg, run) } else { (0.0f64, run.width) }
     let stroke_scale = if st.non_scaling_stroke {
         if simple { 0.75 } else { 0.75 / std.f64.max(1.0e-6, svg_matrix_scale_factor(st.ctm)) }
     } else {
@@ -1993,7 +2018,7 @@ priv fn svg_shape_text_chunk_item(
     run.stroke_line_join = st.line_join
     run.paint_order_stroke_first = st.paint_order_stroke_first
     (.Some(SvgTextChunkItem {
-        run, ctm: st.ctm, simple, scale, ux, uy: origin.y, advance, font_size: st.font_size,
+        run, ctm: st.ctm, simple, scale, ux, uy: origin.y, advance, extent: (start / scale, end / scale), font_size: st.font_size,
         paint: move paint, color: st.color, fill_alpha, unpainted,
     }), advance)
 }
@@ -2045,10 +2070,8 @@ priv fn svg_emit_text(
     for i in 0..placed.len() {
         let ascent = reg.ascent_pt(placed[i].run.font_id, placed[i].font_size)
         let descent = reg.descent_pt(placed[i].run.font_id, placed[i].font_size)
-        // Negative letter spacing can end a text at or before its start, but its glyphs still have a width.
-        let advance = placed[i].advance
-        let back = if advance > 0.0 { 0.0 } else { std.f64.max(0.0, -placed[i].run.letter_spacing / placed[i].scale) }
-        let line = Rect { x: placed[i].ux + std.f64.min(0.0, advance), y: placed[i].uy - ascent, w: std.f64.abs(advance) + back, h: ascent - descent }
+        let (start, end) = placed[i].extent
+        let line = Rect { x: placed[i].ux + start, y: placed[i].uy - ascent, w: end - start, h: ascent - descent }
         bbox = svg_union_rect(bbox, line, i > 0)
     }
     for item in move placed {
@@ -2089,15 +2112,15 @@ priv fn svg_paint_text_area(
     bbox: Rect,
     mut cmds: Vec<DrawCommand>,
 ) {
-    // Glyphs can reach outside their line, above all with negative letter spacing.
+    // Glyphs can reach outside their line.
     let pad = item.font_size * 0.5
     let ascent = reg.ascent_pt(item.run.font_id, item.font_size) + pad * 0.5
     let descent = reg.descent_pt(item.run.font_id, item.font_size) - pad * 0.5
-    let overlap = std.f64.max(0.0, -item.run.letter_spacing / item.scale)
+    let (start, end) = item.extent
     let cover = Rect {
-        x: std.f64.min(item.ux, item.ux + item.advance) - pad
+        x: item.ux + start - pad
         y: item.uy - ascent
-        w: std.f64.abs(item.advance) + overlap + pad * 2.0
+        w: end - start + pad * 2.0
         h: ascent - descent
     }
     let ops = svg_build_rect_ops(cover.x, cover.y, cover.w, cover.h, 0.0, 0.0)
