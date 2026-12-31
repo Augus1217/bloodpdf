@@ -91,9 +91,147 @@ priv fn can_paint_color(fonts: FontRegistry, id: u32) -> bool {
     i < fonts.ttfs.len() && (fonts.ttfs[i].has_emoji || fonts.ttfs[i].color)
 }
 
+priv fn t3_ops_bbox(ops: [PathOp], pad: i32) -> (i32, i32, i32, i32) {
+    if ops.is_empty() { return (0, 0, 0, 0) }
+    let min_x = 1.0e9
+    let min_y = 1.0e9
+    let max_x = -1.0e9
+    let max_y = -1.0e9
+    for i in 0..ops.len() {
+        match ops[i] {
+            PathOp.MoveTo { x, y } | PathOp.LineTo { x, y } => {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                if x1 < min_x { min_x = x1 }
+                if x1 > max_x { max_x = x1 }
+                if y1 < min_y { min_y = y1 }
+                if y1 > max_y { max_y = y1 }
+                if x2 < min_x { min_x = x2 }
+                if x2 > max_x { max_x = x2 }
+                if y2 < min_y { min_y = y2 }
+                if y2 > max_y { max_y = y2 }
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            PathOp.Close => ()
+        }
+    }
+    if min_x > max_x { return (0, 0, 0, 0) }
+    (
+        std.f64.floor(min_x).to_i32() - pad,
+        std.f64.floor(min_y).to_i32() - pad,
+        std.f64.ceil(max_x).to_i32() + pad,
+        std.f64.ceil(max_y).to_i32() + pad,
+    )
+}
+
+// Build a PDF Type3 font glyph set for synthetic-bold TrueType runs so Poppler
+// and PDF viewers render unhinted symmetric 1/32 em bold outlines via the exact
+// Type3 d1 pipeline Chrome/Skia uses, with native /ToUnicode text extraction.
+priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bool {
+    if !run.synthetic_bold || run.font_id < 14u32 || run.gids.is_empty()
+        || run.stroke_color.is_some() || run.color.is_transparent()
+        || std.f64.abs(run.synthetic_oblique_tan) > 0.0001
+        || run.font_size <= 0.0 {
+        return false
+    }
+    let idx = run.font_id.to_u64() - 14u64
+    if idx >= fonts.ttfs.len() { return false }
+    let src = fonts.ttfs[idx]
+    if src.ttf.units_per_em == 0u16 { return false }
+
+    let slot_to_code: Map<u64, u8> = Map.new()
+    let glyphs: Vec<Type3GlyphDef> = []
+    let codes: Vec<u8> = Vec.with_capacity<u8>(run.gids.len())
+    let total_ops = 0u64
+
+    for i in 0..run.gids.len() {
+        let slot = run.gids[i].to_u64()
+        if slot >= src.new_to_orig.len() || slot >= src.gid_primary_cp.len() { return false }
+        let code = match slot_to_code.lookup(slot) {
+            .Some(c) => c
+            .None => {
+                if glyphs.len() >= 254u64 { return false }
+                let c = (glyphs.len() + 1u64).to_u8()
+                let orig = src.new_to_orig[slot]
+                let .Some(g_ops) = ttf_glyph_path_1000(src.ttf, orig) else { return false }
+                total_ops += g_ops.len()
+                if total_ops > 65536u64 { return false }
+                let adv = src.gid_adv_override[slot]
+                let width = if adv == 65535u16 { ttf_glyph_advance_1000(src.ttf, orig) } else { adv }
+                let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 32)
+                glyphs.push(Type3GlyphDef {
+                    code: c
+                    width_1000: width.to_i32()
+                    bbox_min_x: min_x
+                    bbox_min_y: min_y
+                    bbox_max_x: max_x
+                    bbox_max_y: max_y
+                    ops: move g_ops
+                    unicode: src.gid_primary_cp[slot]
+                })
+                slot_to_code.insert(slot, c)
+                c
+            }
+        }
+        codes.push(code)
+    }
+
+    let mark_codes: Vec<u8> = []
+    if run.pos_marks && !run.y_offsets.is_empty() {
+        let mi = 0u64
+        while mi + 2u64 < run.y_offsets.len() {
+            let gv = run.y_offsets[mi + 2u64]
+            let mslot = if gv > 0.0f32 { gv.to_u32().to_u64() } else { 0u64 }
+            if mslot >= src.new_to_orig.len() || mslot >= src.gid_primary_cp.len() { return false }
+            let code = match slot_to_code.lookup(mslot) {
+                .Some(c) => c
+                .None => {
+                    if glyphs.len() >= 254u64 { return false }
+                    let c = (glyphs.len() + 1u64).to_u8()
+                    let morig = src.new_to_orig[mslot]
+                    let .Some(m_ops) = ttf_glyph_path_1000(src.ttf, morig) else { return false }
+                    total_ops += m_ops.len()
+                    if total_ops > 65536u64 { return false }
+                    let adv = src.gid_adv_override[mslot]
+                    let width = if adv == 65535u16 { ttf_glyph_advance_1000(src.ttf, morig) } else { adv }
+                    let (min_x, min_y, max_x, max_y) = t3_ops_bbox(m_ops.view_of(), 32)
+                    glyphs.push(Type3GlyphDef {
+                        code: c
+                        width_1000: width.to_i32()
+                        bbox_min_x: min_x
+                        bbox_min_y: min_y
+                        bbox_max_x: max_x
+                        bbox_max_y: max_y
+                        ops: move m_ops
+                        unicode: src.gid_primary_cp[mslot]
+                    })
+                    slot_to_code.insert(mslot, c)
+                    c
+                }
+            }
+            mark_codes.push(code)
+            mi += 3u64
+        }
+    }
+
+    if glyphs.is_empty() { return false }
+    run.t3_glyphs = move glyphs
+    run.t3_codes = move codes
+    run.t3_mark_codes = move mark_codes
+    true
+}
+
 // Paint emoji from a separately registered face without changing the shaped
 // text's advances, subset, extraction or logical reading order.
 priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
+    if run.synthetic_bold && paint_synthetic_bold_glyphs(fonts, mut run) { return }
     if !can_paint_color(fonts, run.font_id) || run.gids.is_empty()
         || run.stroke_color.is_some() || run.pos_marks || run.color.is_transparent() { return }
     let idx = run.font_id.to_u64() - 14

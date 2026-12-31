@@ -746,8 +746,16 @@ priv fn begin_page_content(
         rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.page_area_w, h: pb.page_area_h }
         radii: CornerRadii.zero()
     })
+    let frac_x = pb.content_x - blink_snap_px_pt(pb.content_x)
     if pb.print_scale != 1.0 {
-        cmds.push(DrawCommand.Transform { matrix: pb.print_transform() })
+        let m = pb.print_transform()
+        cmds.push(DrawCommand.Transform {
+            matrix: Matrix2D { a: m.a, b: m.b, c: m.c, d: m.d, e: m.e + frac_x * m.a, f: m.f }
+        })
+    } else if std.f64.abs(frac_x) > 1.0e-5 {
+        cmds.push(DrawCommand.Transform {
+            matrix: Matrix2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: frac_x, f: 0.0 }
+        })
     }
 }
 
@@ -1264,6 +1272,13 @@ priv fn flush_ready_pages(
                 mut boxes, fixed_boxes, p.pages[pg_u].content_x, p.pages[pg_u].content_y,
                 mut p.run_pool, mut p.extras, p.options.tagged && pg_u != 0u64,
             )
+        }
+        let page_frac_x = p.pages[pg_u].content_x - blink_snap_px_pt(p.pages[pg_u].content_x)
+        if std.f64.abs(page_frac_x) > 1.0e-5 {
+            for bi_s in 0..boxes.len() {
+                shift_box_tree_pools(mut boxes[bi_s], -page_frac_x, 0.0, mut p.run_pool, mut p.extras)
+            }
+            page_clip.x = page_clip.x - page_frac_x
         }
         if needs_writer {
             begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg, p.canvas_bg_style_id, p.canvas_bg_extra_id, p.style_pool, p.extras.view_of())
@@ -10982,6 +10997,8 @@ priv fn collect_box_text_runs_for_clip(
                 run.y = paint_r.y + box_e.border.top + box_e.padding.top + asc
             } else if run.snap_y {
                 run.y = blink_snap_px_pt(run.y)
+            } else if b.kind == BoxKind.TextLine {
+                run.y = run.y + (paint_r.y - b.rect.y)
             }
         }
         out.push(move run)
@@ -12550,6 +12567,8 @@ priv fn run_paint_stack(
                                     run.y = padded_inline_top_stack[padded_inline_top_stack.len() - 1u64] + asc_pt
                                 } else if run.snap_y {
                                     run.y = blink_snap_px_pt(run.y)
+                                } else if b.kind == BoxKind.TextLine {
+                                    run.y = run.y + (paint_r.y - b.rect.y)
                                 }
                             }
                             let .Some(run) = cull_run_to_clip(move run, box_clip, fonts) else { continue }
@@ -13829,6 +13848,13 @@ priv fn paint_single_page_builder(
         append_fixed_boxes(mut pb.boxes, fixed_boxes, pb.content_x, pb.content_y, mut run_pool, mut extras, false)
     }
     let page_clip = page_side_clip(pb)
+    let page_frac_x = pb.content_x - blink_snap_px_pt(pb.content_x)
+    if std.f64.abs(page_frac_x) > 1.0e-5 {
+        for bi_s in 0..pb.boxes.len() {
+            shift_box_tree_pools(mut pb.boxes[bi_s], -page_frac_x, 0.0, mut run_pool, mut extras)
+        }
+        page_clip.x = page_clip.x - page_frac_x
+    }
     paint_children_z_ordered(mut cmds, std.mem.take(mut pb.boxes), style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
     if !fn_boxes.is_empty() {
         paint_page_footnotes(
