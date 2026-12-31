@@ -1686,6 +1686,51 @@ test "engine CSS GCPM running elements position:running() and content:element() 
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Page three body content.)")
 }
 
+test "engine running element keeps nested columns and bands inside the page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("""
+        <!DOCTYPE html><style>
+          @page { size: 400px 300px; margin: 40px 20px; @top-center { content: element(rest); } }
+          @page :first { margin-top: 100px; @top-center { content: element(first); } @bottom-right { content: element(sign); } }
+          body { margin: 0; font: 16px/20px sans-serif; }
+          .first { position: running(first); } .rest { position: running(rest); } .sign { position: running(sign); }
+          .cols { display: flex; justify-content: space-between; } .row { display: flex; }
+          .band { padding: 0 8px; background: #c00; }
+        </style>
+        <div class="first"><div class="cols"><div>LOGO</div><div>QUOTE</div></div><div class="band">BAND</div></div>
+        <div class="rest">REST</div>
+        <div class="sign"><div class="row"><div>NAME</div><div>DATE</div></div></div>
+        <p>One</p><p style="break-before: page">Two</p>
+    """, opts)
+    assert res.page_count == 2u32
+    let pdf = res.pdf_bytes.view_of()
+    // The page area runs from 15pt to 285pt. The columns and the band fill it.
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 15 192.054 Tm\n(LOGO) Tj\n227.328 0 Td\n(QUOTE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "15 172.62 270 15 re")
+    // A row without a band ends at the right edge, and a single line stays centered.
+    assert engine_test_bytes_contains_ascii(pdf, "197.328 -165.12 Td\n(NAME) Tj\n34.668 0 Td\n(DATE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 133.998 207.054 Tm\n(REST) Tj")
+}
+
+test "engine fixed watermark after a long table repeats on every page" {
+    let rows = ""
+    for _ in 0..200 { rows.push("<tr><td>Row</td></tr>") }
+    let mark = "<div class='mark'>DRAFT</div>"
+    let table = "<table><tbody>$rows</tbody></table>"
+    let css = "<style>.mark { position: fixed; top: 40%; left: 20%; transform: rotate(-30deg); opacity: .2; }</style>"
+    for body in ["$mark$table", "$table$mark", "$table<div>$mark</div>"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let res = render_html_to_pdf("<html><head>$css</head><body>$body</body></html>", opts)
+        assert res.page_count > 2u32
+        let marks = 0u32
+        let pdf = std.text.from_utf8_lossy(res.pdf_bytes.view_of())
+        for _ in pdf.split("(DRAFT) Tj") { marks += 1u32 }
+        assert marks == res.page_count + 1u32
+    }
+}
+
 test "engine running elements show the page number and page count of each page" {
     let html = """
         <!DOCTYPE html>
@@ -2344,6 +2389,67 @@ test "measuring a box of an extreme size gives finite numbers" {
     assert !json.contains("inf") && !json.contains("nan")
 }
 
+test "svg gradient strokes follow the drawing and rotated gradients stay transparent" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let stroke = render_html_to_pdf("""
+    <style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0 }</style>
+    <svg viewBox="0 0 60 60" style="display:block; margin:30pt 0 0 45pt; width:60pt; height:60pt">
+      <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="60" y2="0">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+      </linearGradient>
+      <path d="M0 30H60" stroke="url(#g)" stroke-width="9"/>
+    </svg>
+    """, opts)
+    // The pattern is moved with the drawing: 45pt right and 30pt down.
+    assert engine_test_bytes_contains_ascii(stroke.pdf_bytes.view_of(), "/Matrix [1 0 0 1 45 -30]")
+
+    let faded = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g" gradientUnits="userSpaceOnUse" r="1" gradientTransform="translate(30 30) rotate(30) scale(30 20)">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="red" stop-opacity="0"/>
+      </radialGradient>
+      <rect width="60" height="60" fill="url(#g)"/>
+    </svg>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(faded.pdf_bytes.view_of(), "/SMask << /Type /Mask /S /Luminosity /G ")
+}
+
+test "svg gradient transparency combines with opacity and with a mask" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let half = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g"><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="blue" stop-opacity="0.5"/></radialGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    // The opacity of the stops times that of the shape.
+    assert engine_test_bytes_contains_ascii(half.pdf_bytes.view_of(), "/ca 0.1 ")
+    // A stop that another at the same offset replaces doesn't count.
+    let replaced = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <linearGradient id="g"><stop stop-color="red"/><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="red" stop-opacity="0.5"/></linearGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(replaced.pdf_bytes.view_of(), "/ca 0.1 ")
+
+    let mask = "<mask id='m'><rect width='30' height='60' fill='white'/></mask>"
+    for (alpha, group) in [("1", false), ("0", true)] {
+        let got = render_html_to_pdf("""
+        <svg viewBox="0 0 60 60" width="60" height="60">$mask
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue" stop-opacity="$alpha"/></linearGradient>
+          <rect width="60" height="60" fill="url(#g)" mask="url(#m)"/>
+        </svg>
+        """, opts)
+        // A PDF has one soft mask at a time, so content that sets one is drawn in a group of its own.
+        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
+        let groups = pdf.split("/S /Transparency").len() - 1
+        assert groups == (if group { 3 } else { 1 })
+    }
+}
+
 test "text far off the page does not stop the render" {
     for style in ["line-height: 1e12", "line-height: 1e300", "margin-left: -1e30px", "letter-spacing: 1e30px", "word-spacing: 1e18px"] {
         let r = render_html_to_pdf_default("<p style='$style'>a b</p><p>c</p>")
@@ -2364,4 +2470,53 @@ test "names of whole document features are found at any place and in any case" {
     for text in ["", "foot", "footnot", "foot note", "running (", "target-count", "target_text", "\u{f6}\u{e4}footnot\u{e9}"] {
         assert !needs_whole_document(text)
     }
+}
+
+test "a box that is thinner than a pixel still clips its content" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let page = render_html_to_pdf("""
+    <div style="display:flex; flex-direction:column; height:200px; overflow:hidden">
+      <div style="flex:1; min-height:0; overflow:hidden"><p>CLIPPED</p></div>
+      <div style="flex:none; height:199.7px">SHOWN</div>
+    </div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:hidden">CLIPPED</div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:hidden; position:relative"><b style="position:absolute">CLIPPED</b></div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:hidden"><div style="position:absolute">OUTSIDE</div></div>
+    <div style="height:1px; overflow:hidden">SLIVER</div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow-x:clip">ONEAXIS</div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:clip; overflow-clip-margin:22px">MARGIN</div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow-x:clip; position:relative"><b style="position:absolute">HOISTED</b></div>
+    """, opts)
+    assert !engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "CLIPPED")
+    assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SHOWN")
+    assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SLIVER")
+    assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "OUTSIDE")
+    for text in ["ONEAXIS", "MARGIN", "HOISTED"] { assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), text) }
+}
+
+test "a clip without an area is written with a path" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for style in ["height:0; border-top:4px solid; overflow:hidden", "height:0.3px; contain:paint"] {
+        let page = render_html_to_pdf("<div style='${style}'>CLIPPED</div>", opts)
+        assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "q\n0 0 0 0 re\nW n\n")
+        assert !engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "q\nW n\n")
+    }
+}
+
+test "a table without rows does not clip its caption away" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let plain = render_html_to_pdf("<div style='opacity:0.9'><table><caption>Caption</caption></table></div>", opts)
+    for style in ["overflow:hidden", "overflow:clip", "contain:paint", "overflow:hidden; border-collapse:collapse"] {
+        let html = "<div style='opacity:0.9'><table style='${style}'><caption>Caption</caption></table></div>"
+        assert render_html_to_pdf(html, opts).pdf_bytes == plain.pdf_bytes
+    }
+    let positioned = "<table style='overflow:hidden'><caption style='position:relative'>Caption</caption></table>"
+    assert engine_test_bytes_contains_ascii(render_html_to_pdf(positioned, opts).pdf_bytes.view_of(), "Caption")
+    // The border and padding give the grid a height, but it still has no content.
+    let bordered = "<table style='border:1px solid; padding:5px'><caption>Caption</caption></table>"
+    let clipped = "<table style='border:1px solid; padding:5px; overflow:hidden'><caption>Caption</caption></table>"
+    assert render_html_to_pdf(clipped, opts).pdf_bytes == render_html_to_pdf(bordered, opts).pdf_bytes
 }
