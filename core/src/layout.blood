@@ -8584,7 +8584,7 @@ priv struct LineAtomMetrics {
     spaces: u64
     cjk_opps: u64
     leaders: u64
-    sub_sup: bool
+    top_va_shift: bool
 }
 
 @inline(never)
@@ -8607,7 +8607,7 @@ priv fn measure_line_atoms(
     let space_count: u64 = 0
     let cjk_opps: u64 = 0
     let prev_word_idx: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-    let any_sub_sup = false
+    let top_from_va_shift = false
 
     let line_leader_cnt: u64 = 0u64
     // Neighbouring baseline-aligned text mostly has the metrics already counted here.
@@ -8621,7 +8621,10 @@ priv fn measure_line_atoms(
             line_w = line_w + (if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l })
             // D-02: Inline wrapper struts & empty styled spans contribute their line-height to the line box!
             let (r_asc_l, r_desc_l) = blink_leading_space(fonts.is_truetype(rec.font_id), rec.line_height, rec.ascent, rec.descent)
-            max_top = std.f64.max(max_top, rec.ascent + r_asc_l)
+            if rec.ascent + r_asc_l > max_top + 1.0e-6 {
+                max_top = rec.ascent + r_asc_l
+                top_from_va_shift = false
+            }
             max_bot = std.f64.max(max_bot, rec.descent + r_desc_l)
             continue
         }
@@ -8659,16 +8662,17 @@ priv fn measure_line_atoms(
             if a.props.vertical_align == VerticalAlign.Top || a.props.vertical_align == VerticalAlign.Bottom {
                 max_box_h = std.f64.max(max_box_h, a.line_height)
             } else {
-                if a.props.vertical_align == VerticalAlign.Super || a.props.vertical_align == VerticalAlign.Sub {
-                    any_sub_sup = true
-                }
                 let eff_css_lh = if a.css_line_height > 0.0 { a.css_line_height } else { a.line_height }
                 let va_shift = compute_atom_va_shift(
                     a.props.vertical_align, a.props.vertical_align_offset,
                     a_top, a_bot, eff_css_lh,
                     a.parent_font_size, a.parent_ascent, a.parent_descent, a.parent_x_height,
                 )
-                max_top = std.f64.max(max_top, a_top - va_shift)
+                let cand_top = a_top - va_shift
+                if cand_top > max_top + 1.0e-6 {
+                    max_top = cand_top
+                    top_from_va_shift = is_sub_sup || !a.props.vertical_align_offset.is_auto()
+                }
                 max_bot = std.f64.max(max_bot, a_bot + va_shift)
             }
             if a_is_plain {
@@ -8703,7 +8707,7 @@ priv fn measure_line_atoms(
         spaces: space_count
         cjk_opps
         leaders: line_leader_cnt
-        sub_sup: any_sub_sup
+        top_va_shift: top_from_va_shift
     }
 }
 
@@ -9467,11 +9471,10 @@ priv fn layout_inline_atoms_with_mut_floats(
         let max_box_h = lm.box_h
         let space_count = lm.spaces
         let cjk_opps = lm.cjk_opps
-        let any_sub_sup = lm.sub_sup
         let line_leader_cnt = lm.leaders
 
         let line_h = std.f64.max(max_box_h, max_top + max_bot)
-        let line_has_sub_sup = any_sub_sup && (max_top > strut_top + 0.01 || max_bot > strut_bot + 0.01)
+        let line_has_sub_sup = lm.top_va_shift
         let baseline_y = cur_y + max_top
 
         // Alignment, text-align-last (R2-TXT-09 logical Start/End), direction: rtl, & Justify word+CJK spacing (R2-TXT-10)
@@ -10545,8 +10548,16 @@ priv fn emit_inline_text_run(
     )
     let text_y = ctx.baseline_y + va_off + geom.rel_dy
     let is_sub_sup = run_props.vertical_align == VerticalAlign.Sub
-        || (run_props.vertical_align == VerticalAlign.Super && !ctx.line_has_sub_sup)
-    let do_snap = !is_sub_sup || std.f64.abs(geom.rel_dy) > 0.001
+        || run_props.vertical_align == VerticalAlign.Super
+    let has_va_shift = std.f64.abs(va_off) > 0.001
+        || std.f64.abs(geom.rel_dy) > 0.001
+        || run_props.vertical_align != VerticalAlign.Baseline
+        || !run_props.vertical_align_offset.is_auto()
+    let do_snap = if is_sub_sup {
+        std.f64.abs(geom.rel_dy) > 0.001 || (run_props.vertical_align == VerticalAlign.Super && ctx.line_has_sub_sup)
+    } else {
+        has_va_shift || !ctx.line_has_sub_sup
+    }
     let r_idx: u32 = if run_props.emoji_gid != 0 {
         let shaped = shape_emoji_run(mut fonts, run_font, run_props, txt, text_x, text_y)
         shaped.snap_y = do_snap

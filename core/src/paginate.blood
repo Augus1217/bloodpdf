@@ -9470,6 +9470,45 @@ priv fn paint_all_background_layers(
                 }
                 if x0 + w <= seen_r.x + 0.01 || y + h <= seen_r.y + 0.01
                     || x0 >= seen_r.x + seen_r.w - 0.01 || y >= seen_r.y + seen_r.h - 0.01 { continue }
+                let extend_rounded_lin = lin_opt.is_some()
+                    && clip_mode == BackgroundClip.BorderBox
+                    && !clip_rad.is_zero()
+                    && sz.kind != BackgroundSizeKind.Explicit
+                    && (is_stitched_full
+                        || (std.f64.abs(raw_x0 - g_origin.x) < 0.01
+                            && std.f64.abs(raw_y0 - g_origin.y) < 0.01
+                            && std.f64.abs(w - g_origin.w) < 0.01
+                            && std.f64.abs(h - g_origin.h) < 0.01))
+                if extend_rounded_lin {
+                    if lin_opt is .Some(g) && !g.repeating && !g.has_coords {
+                        let gx_dx = 0.0
+                        let gx_dy = 0.0
+                        if g.corner_dir >= 1u8 && g.corner_dir <= 4u8 {
+                            let diag = std.f64.sqrt(w * w + h * h)
+                            let ux = if diag > 1.0e-9 { h / diag } else { 0.7071067811865475 }
+                            let uy = if diag > 1.0e-9 { w / diag } else { 0.7071067811865475 }
+                            gx_dx = if g.corner_dir <= 2u8 { ux } else { -ux }
+                            gx_dy = if g.corner_dir == 1u8 || g.corner_dir == 4u8 { -uy } else { uy }
+                        } else {
+                            let rad = g.angle_deg * (std.f64.PI / 180.0)
+                            gx_dx = std.f64.sin(rad)
+                            gx_dy = -std.f64.cos(rad)
+                        }
+                        let half_len = (w * std.f64.abs(gx_dx) + h * std.f64.abs(gx_dy)) * 0.5
+                        let cx = x0 + w * 0.5
+                        let cy = y + h * 0.5
+                        let gg = g.clone()
+                        gg.has_coords = true
+                        gg.x1 = cx - gx_dx * half_len
+                        gg.y1 = cy - gx_dy * half_len
+                        gg.x2 = cx + gx_dx * half_len
+                        gg.y2 = cy + gx_dy * half_len
+                        let full_r = snap_rect_px(box_paint_raw)
+                        let full_rad = clamp_radii_to_rect(style.border_radius, full_r)
+                        cmds.push(DrawCommand.FillLinearGradient { rect: full_r, radii: full_rad, gradient: move gg })
+                        continue
+                    }
+                }
                 cmds.push(DrawCommand.SaveState)
                 cmds.push(DrawCommand.ClipRect { rect: clip_r, radii: clip_rad })
                 let guard: u32 = 0
@@ -13278,37 +13317,26 @@ priv fn run_paint_stack(
                                         sr.stroke_color = .None
                                         cmds.push(DrawCommand.DrawText { run: move sr })
                                     } else {
-                                        // 2-ring 8-dir + center soft Gaussian approximation inside opacity group
-                                        // matching Skia SkBlurMaskFilter (sigma = blur * 0.5) without alpha over-accumulation
+                                        // 6x6 symmetric Gaussian grid inside an isolated opacity group matching
+                                        // Skia SkBlurMaskFilter (sigma = blur * 0.5) without alpha over-accumulation.
                                         let sigma = sh.blur * 0.5
-                                        let r1 = sigma * 0.72
-                                        let r2 = sigma * 1.48
                                         let base_a = sh.color.alpha_f64()
-                                        let dx8: [f64; 8] = [1.0, 0.707, 0.0, -0.707, -1.0, -0.707, 0.0, 0.707]
-                                        let dy8: [f64; 8] = [0.0, 0.707, 1.0, 0.707, 0.0, -0.707, -1.0, -0.707]
+                                        let off6: [f64; 6] = [-1.55, -0.93, -0.31, 0.31, 0.93, 1.55]
+                                        let w3x3: [u8; 9] = [16u8, 12u8, 8u8, 12u8, 10u8, 6u8, 8u8, 6u8, 4u8]
                                         cmds.push(DrawCommand.BeginOpacityGroup { alpha: base_a })
-                                        for k in 0..8u64 {
-                                            let sr2 = run.clone()
-                                            sr2.x = sr2.x + sh.offset_x + dx8[k] * r2
-                                            sr2.y = sr2.y + sh.offset_y + dy8[k] * r2
-                                            sr2.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 13u8)
-                                            sr2.stroke_color = .None
-                                            cmds.push(DrawCommand.DrawText { run: move sr2 })
+                                        for iy in 0..6u64 {
+                                            let qy = if iy < 3u64 { 2u64 - iy } else { iy - 3u64 }
+                                            let dy = off6[iy] * sigma
+                                            for ix in 0..6u64 {
+                                                let qx = if ix < 3u64 { 2u64 - ix } else { ix - 3u64 }
+                                                let sr = run.clone()
+                                                sr.x = sr.x + sh.offset_x + off6[ix] * sigma
+                                                sr.y = sr.y + sh.offset_y + dy
+                                                sr.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, w3x3[qy * 3u64 + qx])
+                                                sr.stroke_color = .None
+                                                cmds.push(DrawCommand.DrawText { run: move sr })
+                                            }
                                         }
-                                        for k in 0..8u64 {
-                                            let sr1 = run.clone()
-                                            sr1.x = sr1.x + sh.offset_x + dx8[k] * r1
-                                            sr1.y = sr1.y + sh.offset_y + dy8[k] * r1
-                                            sr1.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 28u8)
-                                            sr1.stroke_color = .None
-                                            cmds.push(DrawCommand.DrawText { run: move sr1 })
-                                        }
-                                        let src = run.clone()
-                                        src.x = src.x + sh.offset_x
-                                        src.y = src.y + sh.offset_y
-                                        src.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 42u8)
-                                        src.stroke_color = .None
-                                        cmds.push(DrawCommand.DrawText { run: move src })
                                         cmds.push(DrawCommand.EndOpacityGroup)
                                     }
                                 }
