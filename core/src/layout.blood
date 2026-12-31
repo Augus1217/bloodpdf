@@ -1798,8 +1798,11 @@ priv fn decode_background_tile(
                 let .Some(rid) = root else { return .None }
                 let nat = svg_intrinsic_size(dom, rid, true)
                 let has_ratio = nat.aspect_ratio > 0.001
-                let nw = if nat.has_width || has_ratio { nat.width } else { area_w }
-                let nh = if nat.has_height || has_ratio { nat.height } else { area_h }
+                // Chrome gives a side in viewport units no size of its own, so such a tile only shows at another size.
+                let (vw, vh) = (svg_side_in_viewport_units(dom, rid, "width"), svg_side_in_viewport_units(dom, rid, "height"))
+                if size.kind == BackgroundSizeKind.Auto && (vw || vh) { return .None }
+                let nw = if nat.has_width || has_ratio { nat.width } else if vw { 0.0 } else { area_w }
+                let nh = if nat.has_height || has_ratio { nat.height } else if vh { 0.0 } else { area_h }
                 let (width, height) = if has_ratio || size.kind == BackgroundSizeKind.Auto {
                     background_tile_size(size, area_w, area_h, nw, nh)
                 } else if size.kind == BackgroundSizeKind.Explicit {
@@ -1809,7 +1812,7 @@ priv fn decode_background_tile(
                 }
                 if width <= 0.0 || height <= 0.0 { return .None }
                 let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
-                let commands = draw_svg_image(mut state, mut fonts, dom, rid, target, Color.black())
+                let commands = draw_svg_image(mut state, mut fonts, dom, rid, target, Color.black(), std.mem.take(mut nat.styled))
                 return .Some(BackgroundTile { image_id: .None, commands, width, height })
             }
             _ => return .None
@@ -3980,12 +3983,13 @@ priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -
 // Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
 // so images in unused definitions are never decoded.
 priv fn draw_svg_image(
-    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color,
+    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color, move kept: Option<StyledTree>,
 ) -> Vec<DrawCommand> {
-    let drawing = draw_svg_document(dom, root, target, mut fonts, color, Map.new())
+    let styled = move kept ?? svg_document_styles(dom, target.w, target.h)
+    let drawing = draw_svg(dom, root, target, mut fonts, color, styled, Map.new(), true)
     if !drawing.missing.is_empty() {
         let images = collect_svg_images(mut state, move drawing.missing)
-        drawing = draw_svg_document(dom, root, target, mut fonts, color, move images)
+        drawing = draw_svg(dom, root, target, mut fonts, color, styled, move images, true)
     }
     move drawing.commands
 }
@@ -4179,7 +4183,7 @@ priv fn layout_img_element(
     let src = state.dom.node_get_attr(node_id, "src") ?? ""
     let img_id_opt: Option<u32> = .None
     let img_color_filtered = false
-    let svg_dom_opt: Option<(DomTree, u32)> = .None
+    let svg_dom_opt: Option<(DomTree, u32, Option<StyledTree>)> = .None
     let svg_ar_opt: Option<f64> = .None
     let nat_w = 0.0
     let nat_h = 0.0
@@ -4225,7 +4229,7 @@ priv fn layout_img_element(
                     nat_w = if sz.width > 0.0 { sz.width } else { 100.0 }
                     nat_h = if sz.height > 0.0 { sz.height } else { 100.0 }
                     svg_ar_opt = .Some(sz.aspect_ratio)
-                    svg_dom_opt = .Some((move sdom, srid))
+                    svg_dom_opt = .Some((move sdom, srid, std.mem.take(mut sz.styled)))
                     img_loaded = true
                 }
             }
@@ -4333,8 +4337,8 @@ priv fn layout_img_element(
 
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
-    if move svg_dom_opt is .Some((sdom, srid)) {
-        svg_cmds = draw_svg_image(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color)
+    if move svg_dom_opt is .Some((sdom, srid, kept)) {
+        svg_cmds = draw_svg_image(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color, move kept)
         kind = BoxKind.Svg
     }
 
@@ -13750,7 +13754,7 @@ priv fn decode_list_marker_image_at(
             let ih = if nat.has_height && nat.height > 0.0 { nat.height } else { fallback_sz }
             let mx = if use_origin { 0.0 } else if is_rtl { cr_w + 5.25 } else { -(iw + 5.25) }
             let my = if use_origin { 0.0 } else { bl_rel_y - ih }
-            let cmds = draw_svg_image(mut state, mut fonts, dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, col)
+            let cmds = draw_svg_image(mut state, mut fonts, dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, col, std.mem.take(mut nat.styled))
             .Some((move cmds, iw, ih))
         }
         DataUriPayload.Image { image } => {
