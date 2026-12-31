@@ -17141,7 +17141,7 @@ priv fn layout_with_limit(
         && (s.column_count <= 1u32 && s.column_width.is_auto() || children_read_height(state, node_id, s)) && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
     let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
     let is_grid = s.display == Display.Grid || s.display == Display.InlineGrid
-    let is_column = is_container && !is_grid && (s.flex_direction == FlexDirection.Column || s.flex_direction == FlexDirection.ColumnReverse)
+    let is_column = is_container && !is_grid && is_flex_column(s)
     if !is_plain && !(is_container && (cuts_content || is_grid || is_column)) {
         return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
@@ -17163,8 +17163,12 @@ priv fn layout_with_limit(
 // Whether an item whose basis is a percentage, as in `flex: 1`, takes the height of its content whatever its own
 // height, since the column has none to count from. Without a height, a limit or a scrolled overflow it does so already.
 priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
-    length_has_pct(s.flex_basis) && avail_h < 0.0
+    length_has_pct(s.flex_basis) && avail_h < 0.0 && !(s.display == Display.Flex && s.flex_wrap != FlexWrap.Nowrap && is_flex_column(s))
         && (!s.min_height.is_auto() || style_is_scroll_container(s) || !s.height.is_auto() || s.calc_height.is_some() || is_without_content(s))
+}
+
+priv fn is_flex_column(s: ComputedStyle) -> bool {
+    s.flex_direction == FlexDirection.Column || s.flex_direction == FlexDirection.ColumnReverse
 }
 
 // Whether the content of a box doesn't count in its height.
@@ -17197,7 +17201,7 @@ priv fn grid_reads_rows(state: LayoutState, node_id: u32, display: Display) -> b
 
 // Whether an element has a child with a height, a limit or an offset that is a percentage of the height around it.
 priv fn children_read_height(state: LayoutState, node_id: u32, parent: ComputedStyle) -> bool {
-    let is_column = parent.display == Display.Flex && (parent.flex_direction == FlexDirection.Column || parent.flex_direction == FlexDirection.ColumnReverse)
+    let is_column = parent.display == Display.Flex && is_flex_column(parent)
     for cid in collect_flattened_children(state, node_id) {
         if state.dom.nodes[cid.to_u64()].kind != NodeKind.Element { continue }
         let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
@@ -17271,7 +17275,7 @@ priv fn container_size(active: [ActiveContainer], i: u64, readers: ContainerHeig
     for name in readers.names {
         if reads_h { break }
         reads_h = css_container_name_matches(c.name, name)
-            && for j in i + 1..active.len() { if css_container_name_matches(active[j].name, name) { break false } } else { true }
+            && for j in i + 1..active.len() { if active[j].is_size && css_container_name_matches(active[j].name, name) { break false } } else { true }
     }
     (c.width_pt, if reads_h { c.height_pt } else { 0.0 })
 }
@@ -17401,6 +17405,8 @@ priv fn measured_style(mut state: LayoutState, node_id: u32, sid: u32, fits: boo
     st.calc_height = .None
     st.height = Length.auto()
     if fits {
+        // An image doesn't take the height in its attribute instead.
+        if state.dom.node_tag_is(node_id, "img") { st.height = Length.percent(100.0) }
         // Its limits don't count in the height of the content. The flex container applies them.
         if !st.min_height.is_auto() { st.min_height = Length.pt(0.0) }
         st.max_height = Length.none()
