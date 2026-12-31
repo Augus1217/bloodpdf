@@ -2637,6 +2637,11 @@ priv struct CssNodePropStore {
     lens: Vec<u32>
     kv: Vec<str>
     prop_defs: Vec<CssPropertyDef>
+    // While a pseudo-element is styled, the store holds its custom properties in place of its
+    // element's: those of the element, that it inherits from
+    element_kv: Option<Vec<str>> = .None
+    // Or, if it sets none, the element's, without the registered ones that don't inherit
+    only_inherited: bool = false
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
@@ -2794,7 +2799,7 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
     }
     if node_props.lookup_def(name) is .Some(def) {
         if !def.inherits {
-            if node_props.get_own(node_id, name) is .Some(s) {
+            if !node_props.only_inherited && node_props.get_own(node_id, name) is .Some(s) {
                 if s != "__css_invalid_var__" {
                     return .Some(s)
                 }
@@ -12280,7 +12285,7 @@ priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched
 // `revert` act as `inherit` (custom properties inherit unless registered with inherits: false, then
 // they act as `initial`). Tailwind v4 writes `--tw-gradient-via-stops: initial` and reads it as
 // `var(--tw-gradient-via-stops, <fallback>)`.
-priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str, inherit_from_self: bool = false) -> str {
+priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str) -> str {
     let v = value.trim()
     if v.len() < 5 || v.len() > 7 { return value.clone() }
     let is_initial = std.text.eq_ignore_ascii_case(v, "initial")
@@ -12297,8 +12302,11 @@ priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props
         }
         return "__css_invalid_var__"
     }
-    let par = if inherit_from_self {
-        node_id
+    if node_props.element_kv is .Some(kv) {
+        if css_kv_get(kv.view_of(), name) is .Some(s) { return s }
+    }
+    let par = if node_props.element_kv.is_some() && non_inherited {
+        DOM_NONE
     } else if node_id.to_u64() < nodes.len() {
         nodes[node_id.to_u64()].parent
     } else {
@@ -12329,7 +12337,6 @@ priv fn css_apply_matched_list(
     mut svg_decls: Vec<(str, str)>,
     collect_svg: bool,
     ch_faces: FontChFaces,
-    inherit_from_self: bool = false,
 ) -> bool {
     if matched.is_empty() {
         return false
@@ -12375,7 +12382,7 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree.nodes, node_id, node_props, matched[i].property, matched[i].value, inherit_from_self))
+            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree.nodes, node_id, node_props, matched[i].property, matched[i].value))
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -12393,7 +12400,7 @@ priv fn css_apply_matched_list(
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
                 .Some(raw) => {
-                    let rv = css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw, inherit_from_self)
+                    let rv = css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw)
                     if rv == "__css_invalid_var__" {
                         .Some(rv)
                     } else if node_props.lookup_def(k) is .Some(pdef) {
@@ -12670,23 +12677,13 @@ priv fn css_apply_pseudo_matched_list(
 ) {
     let dummy_svg: Vec<(str, str)> = []
     let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
-    let reads_cp = !node_props.prop_defs.is_empty()
-        && for m in matched { if css_has_var_call(m.value) { break true } } else { false }
-    let saved = if own_cp || reads_cp { node_props.get_all(node_id) } else { [] }
     if !own_cp {
-        // Of the element's custom properties it only loses those that don't inherit.
-        let kept: Vec<str> = []
-        for i in 0..saved.len() / 2 {
-            if node_props.lookup_def(saved[i * 2]) is .Some(d) && !d.inherits { continue }
-            kept.push(saved[i * 2].clone())
-            kept.push(saved[i * 2 + 1].clone())
-        }
-        let hides = kept.len() < saved.len()
-        if hides { node_props.set(node_id, kept) }
-        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
-        if hides { node_props.set(node_id, saved) }
+        node_props.only_inherited = true
+        let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
+        node_props.only_inherited = false
         return
     }
+    let saved = node_props.get_all(node_id)
     let k: u64 = 0
     while k + 1 < saved.len() {
         let skip_non_inherited = if node_props.lookup_def(saved[k]) is .Some(d) { !d.inherits } else { false }
@@ -12705,8 +12702,9 @@ priv fn css_apply_pseudo_matched_list(
         }
         k += 2u64
     }
-    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
-    node_props.set(node_id, saved.view_of())
+    node_props.element_kv = .Some(move saved)
+    let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
+    if std.mem.take(mut node_props.element_kv) is .Some(kv) { node_props.set(node_id, kv.view_of()) }
 }
 
 // HTML "rules for parsing dimension values" ("100", "100px", "50%", "100pt"): a length in px
