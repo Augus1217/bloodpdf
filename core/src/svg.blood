@@ -2495,11 +2495,11 @@ priv fn svg_parse_ref_pos(raw: str, ref_len: f64, font_size: f64, kw_zero: str, 
     else { svg_parse_length(raw, ref_len, font_size, rem) ?? 0.0 }
 }
 
-priv fn svg_pat_coord(s_opt: Option<str>, is_user: bool, vb_dim: f64, base: f64, span: f64, font_size: f64, rem: f64) -> f64 {
+priv fn svg_pat_coord(s: str, is_user: bool, vb_dim: f64, base: f64, span: f64, font_size: f64, rem: f64) -> f64 {
     if is_user {
-        if s_opt is .Some(s) { svg_parse_length(s, vb_dim, font_size, rem) ?? 0.0 } else { 0.0 }
+        svg_parse_length(s, vb_dim, font_size, rem) ?? 0.0
     } else {
-        base + (if s_opt is .Some(s) { svg_parse_grad_coord(s, 0.0) } else { 0.0 }) * span
+        base + svg_parse_grad_coord(s, 0.0) * span
     }
 }
 
@@ -2545,7 +2545,7 @@ priv fn svg_render_pattern_fill(
     let y_str = "0"
     let w_str = "0"
     let h_str = "0"
-    let has_x = false; let has_y = false; let has_w = false; let has_h = false
+    let has_w = false; let has_h = false
     let pat_tx_str = ""
     let par_str = "xMidYMid meet"
     let vb_opt: Option<(f64, f64, f64, f64)> = .None
@@ -2558,8 +2558,8 @@ priv fn svg_render_pattern_fill(
         let nid = chain[ci]
         if svg_get_attr_ci(dom, nid, "patternunits") is .Some(u) { pat_units = svg_lower_ascii(u.trim()) }
         if svg_get_attr_ci(dom, nid, "patterncontentunits") is .Some(u) { content_units = svg_lower_ascii(u.trim()) }
-        if svg_get_attr_ci(dom, nid, "x") is .Some(v) { x_str = v; has_x = true }
-        if svg_get_attr_ci(dom, nid, "y") is .Some(v) { y_str = v; has_y = true }
+        if svg_get_attr_ci(dom, nid, "x") is .Some(v) { x_str = v }
+        if svg_get_attr_ci(dom, nid, "y") is .Some(v) { y_str = v }
         if svg_get_attr_ci(dom, nid, "width") is .Some(v) { w_str = v; has_w = true }
         if svg_get_attr_ci(dom, nid, "height") is .Some(v) { h_str = v; has_h = true }
         if svg_get_attr_ci(dom, nid, "patterntransform") is .Some(v) { pat_tx_str = v }
@@ -2576,34 +2576,25 @@ priv fn svg_render_pattern_fill(
     if !found_content || !has_w || !has_h { return true }
 
     let is_user_units = pat_units == "userspaceonuse"
-    let px = svg_pat_coord(if has_x { .Some(x_str) } else { .None }, is_user_units, vb_w, ubbox.x, ubbox.w, st.font_size, dom.root_font_size)
-    let py = svg_pat_coord(if has_y { .Some(y_str) } else { .None }, is_user_units, vb_h, ubbox.y, ubbox.h, st.font_size, dom.root_font_size)
-    let pw = svg_pat_coord(.Some(w_str), is_user_units, vb_w, 0.0, ubbox.w, st.font_size, dom.root_font_size)
-    let ph = svg_pat_coord(.Some(h_str), is_user_units, vb_h, 0.0, ubbox.h, st.font_size, dom.root_font_size)
+    let px = svg_pat_coord(x_str, is_user_units, vb_w, ubbox.x, ubbox.w, st.font_size, dom.root_font_size)
+    let py = svg_pat_coord(y_str, is_user_units, vb_h, ubbox.y, ubbox.h, st.font_size, dom.root_font_size)
+    let pw = svg_pat_coord(w_str, is_user_units, vb_w, 0.0, ubbox.w, st.font_size, dom.root_font_size)
+    let ph = svg_pat_coord(h_str, is_user_units, vb_h, 0.0, ubbox.h, st.font_size, dom.root_font_size)
     if pw <= 1.0e-6 || ph <= 1.0e-6 { return true }
 
     let pat_tx = if !pat_tx_str.is_empty() { parse_svg_transform(pat_tx_str) } else { Matrix2D.identity() }
-    let min_x = cover.x
-    let min_y = cover.y
-    let max_x = cover.x + cover.w
-    let max_y = cover.y + cover.h
+    // Where tiles are needed, in the space of the pattern.
+    let area = cover
     if !pat_tx_str.is_empty() {
         if svg_matrix_inverse(pat_tx) is .Some(inv) {
-            let (x0, y0) = svg_pt_transform(inv, cover.x, cover.y)
-            let (x1, y1) = svg_pt_transform(inv, cover.x + cover.w, cover.y)
-            let (x2, y2) = svg_pt_transform(inv, cover.x, cover.y + cover.h)
-            let (x3, y3) = svg_pt_transform(inv, cover.x + cover.w, cover.y + cover.h)
-            min_x = std.f64.min(std.f64.min(x0, x1), std.f64.min(x2, x3))
-            max_x = std.f64.max(std.f64.max(x0, x1), std.f64.max(x2, x3))
-            min_y = std.f64.min(std.f64.min(y0, y1), std.f64.min(y2, y3))
-            max_y = std.f64.max(std.f64.max(y0, y1), std.f64.max(y2, y3))
+            area = svg_ops_bbox(svg_transform_ops(svg_build_rect_ops(cover.x, cover.y, cover.w, cover.h, 0.0, 0.0).view_of(), inv).view_of())
         }
     }
 
-    let ix0_f = std.f64.floor((min_x - px) / pw)
-    let ix1_f = std.f64.ceil((max_x - px) / pw)
-    let iy0_f = std.f64.floor((min_y - py) / ph)
-    let iy1_f = std.f64.ceil((max_y - py) / ph)
+    let ix0_f = std.f64.floor((area.x - px) / pw)
+    let ix1_f = std.f64.ceil((area.x + area.w - px) / pw)
+    let iy0_f = std.f64.floor((area.y - py) / ph)
+    let iy1_f = std.f64.ceil((area.y + area.h - py) / ph)
     if !svg_finite_coord(ix0_f) || !svg_finite_coord(ix1_f) || !svg_finite_coord(iy0_f) || !svg_finite_coord(iy1_f) {
         return false
     }
@@ -2980,44 +2971,37 @@ priv fn svg_emit_shape(
     if use_group {
         cmd_begin_opacity(mut cmds, st.opacity)
     }
+    let path = VectorPath {
+        ops: tx_ops
+        fill_color
+        fill_gradient
+        fill_rule: st.fill_rule
+        stroke_color
+        stroke_width: scaled_sw
+        line_cap: st.line_cap
+        line_join: st.line_join
+        dash_array: scaled_dash
+        dash_offset: st.dash_offset * stroke_scale
+        fill_opacity: fill_alpha
+        stroke_opacity: stroke_alpha
+        fill_radial_gradient
+        stroke_gradient
+        stroke_radial_gradient
+        paint_order_stroke_first: st.paint_order_stroke_first
+    }
     if fill_pattern_nid is .Some(pat_nid) {
-        let stroke_vp: Option<VectorPath> = if has_stroke {
-            .Some(VectorPath {
-                ops: if st.paint_order_stroke_first { tx_ops.clone() } else { tx_ops.clone() }
-                fill_color: .None, fill_gradient: .None, fill_rule: st.fill_rule,
-                stroke_color, stroke_width: scaled_sw, line_cap: st.line_cap, line_join: st.line_join,
-                dash_array: move scaled_dash, dash_offset: st.dash_offset * stroke_scale,
-                fill_opacity: 0.0, stroke_opacity: stroke_alpha, fill_radial_gradient: .None,
-                stroke_gradient: move stroke_gradient, stroke_radial_gradient: move stroke_radial_gradient,
-                paint_order_stroke_first: false,
-            })
-        } else { .None }
+        // Only the stroke is left for the path to paint.
+        let stroke: Option<VectorPath> = if has_stroke { .Some(move path) } else { .None }
         if st.paint_order_stroke_first {
-            if std.mem.take(mut stroke_vp) is .Some(vp) { cmd_draw_path(mut cmds, move vp) }
+            if std.mem.take(mut stroke) is .Some(vp) { cmd_draw_path(mut cmds, move vp) }
         }
-        svg_render_pattern_fill(dom, pat_nid, ubbox, ubbox, move tx_ops, st, mut defs, styled, vb_w, vb_h, fill_alpha, depth, mut reg, mut cmds)
-        if !st.paint_order_stroke_first {
-            if move stroke_vp is .Some(vp) { cmd_draw_path(mut cmds, move vp) }
-        }
+        svg_render_pattern_fill(
+            dom, pat_nid, ubbox, ubbox, svg_transform_ops(ops.view_of(), st.ctm), st, mut defs, styled, vb_w, vb_h,
+            fill_alpha, depth, mut reg, mut cmds,
+        )
+        if move stroke is .Some(vp) { cmd_draw_path(mut cmds, move vp) }
     } else {
-        cmd_draw_path(mut cmds, VectorPath {
-            ops: tx_ops
-            fill_color
-            fill_gradient
-            fill_rule: st.fill_rule
-            stroke_color
-            stroke_width: scaled_sw
-            line_cap: st.line_cap
-            line_join: st.line_join
-            dash_array: scaled_dash
-            dash_offset: st.dash_offset * stroke_scale
-            fill_opacity: fill_alpha
-            stroke_opacity: stroke_alpha
-            fill_radial_gradient
-            stroke_gradient
-            stroke_radial_gradient
-            paint_order_stroke_first: st.paint_order_stroke_first
-        })
+        cmd_draw_path(mut cmds, move path)
     }
     if use_group {
         cmd_end_opacity(mut cmds)
