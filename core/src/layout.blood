@@ -224,6 +224,8 @@ priv struct Counted {
 priv struct GridRows {
     width: f64
     heights: Vec<f64>
+    // The height of the grid, with its gaps.
+    total: f64
 }
 
 priv struct CounterEntry {
@@ -15095,9 +15097,9 @@ priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
         && !(s.min_height.is_auto() && s.overflow == Overflow.Visible)
 }
 
-// Whether a grid has rows that are a percentage of its height.
+// Whether a grid has rows or gaps that are a percentage of its height.
 priv fn has_percentage_rows(s: ComputedStyle) -> bool {
-    if s.display != Display.Grid && s.display != Display.InlineGrid { return false }
+    if s.row_gap_pct != 0.0 { return true }
     for tracks in [s.grid_template_rows.view_of(), s.grid_auto_rows.view_of()] {
         for t in tracks {
             if t.is_pct || t.min_is_pct || t.max_is_pct || t.kind == TrackSizeKind.Calc
@@ -16010,7 +16012,7 @@ priv fn layout_flex_box_impl(
                 let saved_item = state.column_item
                 state.column_item = it.node_id
                 let content = std.f64.max(it.content_main, it.shrinks_from)
-                let has_content_height = !has_percentage_rows(its) && (content >= 1.0e9 || (content > it.declared_min + 0.001 && std.f64.abs(it.target_main - content) <= 0.001))
+                let has_content_height = content >= 1.0e9 || (content > it.declared_min + 0.001 && std.f64.abs(it.target_main - content) <= 0.001)
                 let has_limit_height = it.shrinks_from >= 0.0 || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
                 let item_box = if has_content_height {
                     let saved_in_fitted = state.in_fitted_item
@@ -16959,6 +16961,9 @@ priv fn layout_grid_box_impl(
         .Some(clamp_content_height(s, to_content_h(s, hh, pad, border), avail_h, pad, border))
     } else if aspect_ratio_raw_h(s, cw, pad, border) is .Some(arh) {
         .Some(clamp_content_height(s, to_content_h(s, arh, pad, border), avail_h, pad, border))
+    } else if state.in_fitted_item && has_percentage_rows(s) && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 {
+        // Rows and gaps that are a percentage count from the height the grid had without them.
+        .Some(clamp_content_height(s, g.total, avail_h, pad, border))
     } else {
         .None
     }
@@ -18083,14 +18088,13 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    if has_known_rows && definite_ch.is_none() {
-        row_h = known_rows
-    } else if keeps_rows && !has_known_rows {
-        state.grid_rows.insert(node_id, GridRows { width: cw, heights: row_h.clone() })
-    }
+    if has_known_rows && definite_ch.is_none() { row_h = known_rows }
     let total_gh = total_row_gaps
     for r in 0..num_rows {
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
+    }
+    if keeps_rows && !has_known_rows && definite_ch.is_none() {
+        state.grid_rows.insert(node_id, GridRows { width: cw, heights: row_h.clone(), total: total_gh })
     }
     let raw_free_gh = if definite_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)
