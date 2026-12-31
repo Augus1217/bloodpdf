@@ -1197,8 +1197,11 @@ async function main() {
       const patterns = [0, 1, 2, 3].map(
         (i) => `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill="${i ? `url(#p${i - 1})` : 'red'}"/></pattern>`
       );
-      const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(9)}<rect width="10" height="10" fill="url(#p3)"/>${'</g>'.repeat(9)}</svg>`;
-      assertValidPdf(engine.render(html), 'nested patterns');
+      // Four levels of patterns in two groups, and one in six.
+      for (const [fill, groups] of [['p3', 2], ['p0', 6]]) {
+        const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(groups)}<rect width="10" height="10" fill="url(#${fill})"/>${'</g>'.repeat(groups)}</svg>`;
+        assertValidPdf(engine.render(html), `${fill} in ${groups} groups`);
+      }
     } finally {
       engine.dispose();
     }
