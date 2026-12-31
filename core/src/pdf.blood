@@ -1136,7 +1136,46 @@ priv fn emit_linear_gradient_shading(
         [cx - dx * half_len, cy - dy * half_len, cx + dx * half_len, cy + dy * half_len]
     }
     let line_length = std.f64.hypot(coords[2] - coords[0], coords[3] - coords[1])
-    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, line_length)
+    let stops = if grad.has_coords && grad.repeating && line_length > 1.0e-6 {
+        let vx = coords[2] - coords[0]
+        let vy = coords[3] - coords[1]
+        let len2 = vx * vx + vy * vy
+        let cxs: [f64; 4] = [rect.x, rect.x + rect.w, rect.x, rect.x + rect.w]
+        let cys: [f64; 4] = [pdf_bottom, pdf_bottom, pdf_bottom + rect.h, pdf_bottom + rect.h]
+        let min_t = 1.0e9
+        let max_t = -1.0e9
+        for ci in 0u64..4u64 {
+            let t = ((cxs[ci] - coords[0]) * vx + (cys[ci] - coords[1]) * vy) / len2
+            if t < min_t { min_t = t }
+            if t > max_t { max_t = t }
+        }
+        let k_min = std.f64.max(-32.0, std.f64.floor(min_t))
+        let k_max = std.f64.min(32.0, std.f64.ceil(max_t))
+        let n_reps_f = k_max - k_min
+        if n_reps_f > 1.0 && n_reps_f <= 64.0 && (k_min < 0.0 || k_max > 1.0) {
+            let base_stops = expand_gradient_stops(grad.stops.view_of(), false, line_length)
+            let tiled: Vec<GradientStop> = Vec.with_capacity<GradientStop>(base_stops.len() * n_reps_f.to_u64() + 2u64)
+            let n_reps = n_reps_f.to_u64()
+            for r in 0..n_reps {
+                let rf = r.to_f64()
+                for si in 0..base_stops.len() {
+                    let off = (rf + base_stops[si].offset) / n_reps_f
+                    tiled.push(GradientStop { offset: off, color: base_stops[si].color })
+                }
+            }
+            coords = [
+                coords[0] + k_min * vx,
+                coords[1] + k_min * vy,
+                coords[0] + k_max * vx,
+                coords[1] + k_max * vy,
+            ]
+            tiled
+        } else {
+            expand_gradient_stops(grad.stops.view_of(), grad.repeating, line_length)
+        }
+    } else {
+        expand_gradient_stops(grad.stops.view_of(), grad.repeating, line_length)
+    }
     if stops.len() < 2 { return .None }
     let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
     let sh_obj_id = emit_shading_dict_obj(mut w, 2u8, false, coords, fn_obj_id)
@@ -2182,9 +2221,8 @@ priv fn emit_text_decoration(
             push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
         }
         TextDecorationStyle.Double => {
-            let stripe = std.f64.max(width * 0.65, 0.4)
-            let gap = std.f64.max(width * 1.4, 1.2)
-            let half_sep = (stripe + gap) * 0.5
+            let stripe = std.f64.max(width, 0.5)
+            let half_sep = std.f64.max(width, 0.75)
             push_num(mut s, stripe)
             s.push_str(" w\n[] 0 d\n")
             push_stroke_seg(mut s, x1, page_h - y1 + half_sep, x2, page_h - y2 + half_sep)
@@ -2192,21 +2230,33 @@ priv fn emit_text_decoration(
         }
         TextDecorationStyle.Wavy => {
             let amp = std.f64.max(width * 1.35, 1.2)
-            let half_wl = std.f64.max(width * 2.5, 2.5)
+            let ctrl_amp = amp * 1.3333
+            let half_wl = std.f64.max(width * 3.67, 3.6)
+            // Clip strictly to [start_x, end_x] and anchor phase to global x so adjacent
+            // spans under a propagated wavy decoration share one continuous wave phase!
+            let clip_h = (ctrl_amp + width) * 2.5
+            push_num(mut s, start_x)
+            s.push_byte(32u8)
+            push_num(mut s, py - clip_h * 0.5)
+            s.push_byte(32u8)
+            push_num(mut s, end_x - start_x)
+            s.push_byte(32u8)
+            push_num(mut s, clip_h)
+            s.push_str(" re W n\n")
             push_num(mut s, width)
             s.push_str(" w\n1 J 1 j [] 0 d\n")
-            push_point(mut s, start_x, py)
+            let k0 = std.f64.floor(start_x / half_wl).to_i64()
+            let cx = k0.to_f64() * half_wl
+            let up = (k0 & 1i64) == 0i64
+            push_point(mut s, cx, py)
             s.push_str(" m\n")
-            let cx = start_x
-            let up = true
-            while cx < end_x - 0.01 {
-                let nx = std.f64.min(cx + half_wl, end_x)
-                let seg = nx - cx
+            while cx < end_x + half_wl {
+                let nx = cx + half_wl
                 let dir = if up { 1.0 } else { -1.0 }
-                let cy_ctrl = py + dir * amp
-                push_point(mut s, cx + seg * 0.333, cy_ctrl)
+                let cy_ctrl = py + dir * ctrl_amp
+                push_point(mut s, cx + half_wl * 0.333, cy_ctrl)
                 s.push_byte(32u8)
-                push_point(mut s, cx + seg * 0.667, cy_ctrl)
+                push_point(mut s, cx + half_wl * 0.667, cy_ctrl)
                 s.push_byte(32u8)
                 push_point(mut s, nx, py)
                 s.push_str(" c\n")

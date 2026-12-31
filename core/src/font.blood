@@ -341,8 +341,9 @@ pub struct ParsedTrueType {
     pub gpos_subtables: Vec<GposSubtableRef>
     pub gsub_ligas: Vec<GsubLigaEntry>
     pub gsub_ligas3: Vec<(u32, u16, u16)> = []
-    /// ASCII glyphs after the font's 'tnum' feature, 0 where it changes nothing. Empty without the feature.
+    /// ASCII glyphs after the font's 'tnum' / 'frac' features, 0 where unchanged. Empty without feature.
     pub tnum_gid: Vec<u16> = []
+    pub frac_gid: Vec<u16> = []
     pub gpos_mark_refs: Vec<GposMarkRef>
     pub ascii_gid: Vec<u16>
     pub ascii_adv: Vec<u16>
@@ -2105,15 +2106,16 @@ priv fn font_init_ascii_caches(mut ttf: ParsedTrueType) {
     ttf.ascii_all_printable = all_print
     ttf.has_kern = !ttf.gpos_subtables.is_empty() || !ttf.kern_subtables.is_empty()
     font_init_ot_caches(mut ttf)
-    ttf.tnum_gid = font_tnum_ascii_glyphs(ttf)
+    ttf.tnum_gid = font_single_feat_ascii_glyphs(ttf, font_tag(116, 110, 117, 109)) // 'tnum'
+    ttf.frac_gid = font_single_feat_ascii_glyphs(ttf, font_tag(102, 114, 97, 99)) // 'frac'
 }
 
-priv fn font_tnum_ascii_glyphs(ttf: ParsedTrueType) -> Vec<u16> {
+priv fn font_single_feat_ascii_glyphs(ttf: ParsedTrueType, feat_tag: u32) -> Vec<u16> {
     let out: Vec<u16> = []
     let b = ttf.raw_bytes.view_of()
     let .Some(rec) = font_find_table(ttf.tables.view_of(), font_tag(71, 83, 85, 66)) else { return out }
     let .Some((fl_off, _, _, end)) = ot_table_header(b, rec) else { return out }
-    let tags: [u32; 1] = [font_tag(116, 110, 117, 109)] // 'tnum'
+    let tags: [u32; 1] = [feat_tag]
     let lookups = font_collect_ot_lookups(b, fl_off, end, tags)
     if lookups.is_empty() { return out }
     let gdef_off = ttf.gdef_offset.to_u64()
@@ -2138,10 +2140,30 @@ priv fn font_tnum_ascii_glyphs(ttf: ParsedTrueType) -> Vec<u16> {
     out
 }
 
-priv fn ttf_tabular_gid(ttf: ParsedTrueType, cp: u32, gid: u16) -> u16 {
-    if cp >= 128u32 || ttf.tnum_gid.is_empty() { return gid }
-    let sub = ttf.tnum_gid[cp.to_u64()]
-    if sub != 0u16 { sub } else { gid }
+priv fn ttf_numeric_active(ttf: ParsedTrueType, numeric: FontNumeric) -> bool {
+    (numeric == FontNumeric.Tabular && !ttf.tnum_gid.is_empty())
+        || (numeric == FontNumeric.Frac && (!ttf.frac_gid.is_empty() || !ttf.tnum_gid.is_empty()))
+}
+
+priv fn ttf_numeric_gid(ttf: ParsedTrueType, cp: u32, gid: u16, numeric: FontNumeric) -> u16 {
+    if cp >= 128u32 { return gid }
+    if numeric == FontNumeric.Frac && !ttf.frac_gid.is_empty() {
+        let fsub = ttf.frac_gid[cp.to_u64()]
+        if fsub != 0u16 { return fsub }
+    }
+    if (numeric == FontNumeric.Tabular || numeric == FontNumeric.Frac) && !ttf.tnum_gid.is_empty() {
+        let tsub = ttf.tnum_gid[cp.to_u64()]
+        if tsub != 0u16 { return tsub }
+    }
+    gid
+}
+
+priv fn ttf_numeric_ascii_sub(ttf: ParsedTrueType, b0: u8, numeric: FontNumeric) -> bool {
+    let idx = b0.to_u64()
+    if numeric == FontNumeric.Frac && !ttf.frac_gid.is_empty() && ttf.frac_gid[idx] != 0u16 {
+        return true
+    }
+    (numeric == FontNumeric.Tabular || numeric == FontNumeric.Frac) && !ttf.tnum_gid.is_empty() && ttf.tnum_gid[idx] != 0u16
 }
 
 priv fn ttf_ascii_has_liga(ttf: ParsedTrueType, b: u8) -> bool {
@@ -3553,9 +3575,10 @@ pub fn FontRegistry.synthetic_oblique_tan(reg: FontRegistry, font_id: u32, want_
     }
     let idx = (font_id - 14u32).to_u64()
     if idx < reg.ttfs.len() && reg.ttfs[idx].style == FontStyle.Normal {
-        // Blink Skia font_cache_skia.cc SetSyntheticItalic uses fixed kSkewX = 0.25 for non-variable TTFs
+        // Blink Skia font_cache_skia.cc SetSyntheticItalic uses fixed kSkewX = 0.25 for positive
+        // oblique/italic on static TTFs, and does not synthesize negative oblique angles (< 0).
         if want_style == FontStyle.Oblique && oblique_deg < 0.0 {
-            -0.25
+            0.0
         } else {
             0.25
         }
@@ -4005,7 +4028,7 @@ pub fn FontRegistry.measure_codepoint(reg: FontRegistry, font_id: u32, cp: u32, 
         if idx < reg.ttfs.len() {
             let eff_sz = font_blink_effective_size(font_size)
             let gid = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp)
-            if numeric == FontNumeric.Tabular { gid = ttf_tabular_gid(reg.ttfs[idx].ttf, cp, gid) }
+            if ttf_numeric_active(reg.ttfs[idx].ttf, numeric) { gid = ttf_numeric_gid(reg.ttfs[idx].ttf, cp, gid, numeric) }
             if !allow_liga { return subpixel_advance_pt(reg.ttfs[idx].ttf, gid, font_subpixel_em(eff_sz)) }
             let k = font_adv_pt_per_unit(font_size, reg.ttfs[idx].ttf.units_per_em)
             return ttf_glyph_advance_raw(reg.ttfs[idx].ttf, gid).to_f64() * k
@@ -4028,11 +4051,11 @@ pub fn FontRegistry.measure_pair_adjust(
         let idx = (font_id - 14).to_u64()
         if idx < reg.ttfs.len() {
             let entry = reg.ttfs[idx]
-            if numeric == FontNumeric.Tabular && !entry.ttf.tnum_gid.is_empty() {
+            if ttf_numeric_active(entry.ttf, numeric) {
                 let l0 = ttf_cmap_lookup(entry.ttf, left_cp)
                 let r0 = ttf_cmap_lookup(entry.ttf, right_cp)
-                let l1 = ttf_tabular_gid(entry.ttf, left_cp, l0)
-                let r1 = ttf_tabular_gid(entry.ttf, right_cp, r0)
+                let l1 = ttf_numeric_gid(entry.ttf, left_cp, l0, numeric)
+                let r1 = ttf_numeric_gid(entry.ttf, right_cp, r0, numeric)
                 let is_liga = allow_liga
                     && font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), (l0.to_u32() << 16) | r0.to_u32()).is_some()
                 if (l1 != l0 || r1 != r0) && !is_liga {
@@ -5798,7 +5821,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
         for i in 0..out.len() {
             let cp = out[i].to_uni_cp
             if cp < 128u32 && out[i].orig_gid == ttf.ascii_gid[cp.to_u64()] {
-                out[i].orig_gid = ttf_tabular_gid(ttf, cp, out[i].orig_gid)
+                out[i].orig_gid = ttf_numeric_gid(ttf, cp, out[i].orig_gid, FontNumeric.Tabular)
             }
         }
     }
@@ -6023,7 +6046,7 @@ pub fn FontRegistry.measure_text_mut(
 ) -> f64 {
     if font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len() && font_needs_complex_shaping(text) {
         let idx = (font_id - 14).to_u64()
-        let tabular = numeric == FontNumeric.Tabular && !reg.ttfs[idx].ttf.tnum_gid.is_empty()
+        let tabular = ttf_numeric_active(reg.ttfs[idx].ttf, numeric)
         if ligatures.enabled(letter_spacing) && !tabular && !reg.ttfs[idx].ttf.has_space_in_gsub {
             let (ok_rtl, has_sp) = font_is_pure_rtl_cacheable(text)
             if ok_rtl && !has_sp {
@@ -6107,7 +6130,7 @@ pub fn FontRegistry.measure_text(
         let idx = (font_id - 14).to_u64()
         let entry = reg.ttfs[idx]
         let eff_sz = font_blink_effective_size(font_size)
-        let tabular = numeric == FontNumeric.Tabular && !entry.ttf.tnum_gid.is_empty()
+        let tabular = ttf_numeric_active(entry.ttf, numeric)
         if font_needs_complex_shaping(text) {
             if ligatures.enabled(letter_spacing) && !tabular && !entry.word_cache_slots.is_empty() {
                 if font_word_cache_lookup(entry, text, 0, text.len()) is .Some(si) {
@@ -6136,7 +6159,7 @@ pub fn FontRegistry.measure_text(
             let b0 = bytes[pos]
             let is_pa = b0 >= 32u8 && b0 < 127u8
             if quick && is_pa && (prev_ascii != 0u8 || !has_prev) && !(allow_liga && ttf_ascii_has_liga(entry.ttf, b0))
-                && !(tabular && entry.ttf.tnum_gid[b0.to_u64()] != 0u16) {
+                && !(tabular && ttf_numeric_ascii_sub(entry.ttf, b0, numeric)) {
                 let c = (b0 - 32u8).to_u64()
                 let kern = if has_kern && has_prev { entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + c] } else { 0i16 }
                 if kern != -32768i16 {
@@ -6184,7 +6207,7 @@ pub fn FontRegistry.measure_text(
                 }
             }
             if tabular && advance_pos == next_pos {
-                cur_gid = ttf_tabular_gid(entry.ttf, cp1, g1)
+                cur_gid = ttf_numeric_gid(entry.ttf, cp1, g1, numeric)
                 if cur_gid != g1 { cur_ascii = 0u8 }
             }
             if has_prev && has_kern {
@@ -6545,7 +6568,7 @@ pub fn FontRegistry.shape_run_into(
         let adv_k = font_adv_pt_per_unit(font_size, reg.ttfs[idx].ttf.units_per_em)
         let allow_liga = ligatures.enabled(letter_spacing) && !reg.ttfs[idx].ttf.gsub_ligas.is_empty()
         let has_kern = reg.ttfs[idx].ttf.has_kern
-        let tabular = numeric == FontNumeric.Tabular && !reg.ttfs[idx].ttf.tnum_gid.is_empty()
+        let tabular = ttf_numeric_active(reg.ttfs[idx].ttf, numeric)
         let n = text.len()
         // Ultra-fast batch-chunk ASCII loop BEFORE font_needs_complex_shaping (printable ASCII is never complex!)
         let did_fast_ascii = false
@@ -6786,7 +6809,7 @@ pub fn FontRegistry.shape_run_into(
                 let b0 = bytes[pos]
                 let is_pa = b0 >= 32u8 && b0 < 127u8
                 if quick && is_pa && (prev_ascii != 0u8 || !has_prev) && (b0 != 32u8 || word_spacing == 0.0)
-                    && !(tabular && reg.ttfs[idx].ttf.tnum_gid[b0.to_u64()] != 0u16) {
+                    && !(tabular && ttf_numeric_ascii_sub(reg.ttfs[idx].ttf, b0, numeric)) {
                     let entry = reg.ttfs[idx]
                     let c = (b0 - 32u8).to_u64()
                     let gid = entry.ascii_subset_gid[b0.to_u64()]
@@ -6857,7 +6880,7 @@ pub fn FontRegistry.shape_run_into(
                     }
                 }
                 if tabular && !is_liga {
-                    cur_orig_gid = ttf_tabular_gid(reg.ttfs[idx].ttf, cp, g1)
+                    cur_orig_gid = ttf_numeric_gid(reg.ttfs[idx].ttf, cp, g1, numeric)
                     if cur_orig_gid != g1 { cur_ascii = 0u8 }
                 }
                 if cur_orig_gid == 0u16 {

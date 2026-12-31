@@ -8321,15 +8321,26 @@ priv fn css_parse_transforms(raw: str, ctx: CssEvalCtx) -> Vec<TransformOp> {
             }
             17 => if !args.is_empty() {
                 seen_perspective = true
-                ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+                if css_len(args[0], ctx) is .Some(l) {
+                    if l.kind == LengthKind.Pt && l.value > 0.0 {
+                        ops.push(TransformOp.Perspective { depth: l.value })
+                    } else {
+                        ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+                    }
+                } else {
+                    ops.push(TransformOp.Translate { x: 0.0, y: 0.0 })
+                }
             }
-            // F-PNT-5: rotateX / rotateY / rotate3d apply 2D cosine foreshortening even when
-            // perspective() precedes them (instead of collapsing to an identity no-op).
+            // F-PNT-5: rotateX / rotateY keep 3D angle when perspective() precedes them for
+            // trapezoid perspective projection, and apply 2D cosine foreshortening otherwise.
             18 | 19 => if !args.is_empty() {
-                let _ = seen_perspective
                 if css_parse_angle_deg(args[0]) is .Some(deg) {
-                    let c = std.f64.cos(deg * (std.f64.PI / 180.0))
-                    ops.push(if fname == "rotatex" { TransformOp.Scale { x: 1.0, y: c } } else { TransformOp.Scale { x: c, y: 1.0 } })
+                    if seen_perspective {
+                        ops.push(if fname == "rotatex" { TransformOp.RotateX { deg } } else { TransformOp.RotateY { deg } })
+                    } else {
+                        let c = std.f64.cos(deg * (std.f64.PI / 180.0))
+                        ops.push(if fname == "rotatex" { TransformOp.Scale { x: 1.0, y: c } } else { TransformOp.Scale { x: c, y: 1.0 } })
+                    }
                 }
             }
             20 => if args.len() >= 4 {
@@ -11946,6 +11957,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 }
                 for f in feats {
                     if f.0 == "tnum" { style.numeric = if f.1 != 0 { FontNumeric.Tabular } else { FontNumeric.Normal } }
+                    if f.0 == "frac" && f.1 != 0 { style.numeric = FontNumeric.Frac }
                     else if f.0 == "liga" { style.ligatures = if f.1 != 0 { FontLigatures.Normal } else { FontLigatures.None } }
                     else if f.0 == "smcp" { style.font_variant = if f.1 != 0 { FontVariant.SmallCaps } else { FontVariant.Normal } }
                 }
@@ -13132,7 +13144,7 @@ priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str
 }
 
 priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;font-variant-ligatures;font-variant-numeric;"
-priv const CSS_SVG_CASCADE_PROPS: str = ";display;visibility;color;opacity;overflow;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;fill-rule;clip-rule;clip-path;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;alignment-baseline;vector-effect;paint-order;stop-color;stop-opacity;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;mask-type;"
+priv const CSS_SVG_CASCADE_PROPS: str = ";display;visibility;color;opacity;overflow;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;fill-rule;clip-rule;clip-path;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;alignment-baseline;vector-effect;paint-order;stop-color;stop-opacity;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;mask-type;filter;"
 priv const CSS_SVG_PRES_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;font-variant-ligatures;font-variant-numeric;display;visibility;color;opacity;overflow;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;fill-rule;clip-rule;clip-path;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;alignment-baseline;vector-effect;paint-order;stop-color;stop-opacity;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;mask-type;"
 
 priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_id: u32) -> bool {
@@ -14098,9 +14110,15 @@ priv fn css_compute_single_element(
         first_line_styles.insert(node_id, fl_sid)
     }
     if !matched_first_letter.is_empty() {
-        let pflt = css_inherit_from(pool.styles[sid.to_u64()])
-        css_apply_pseudo_matched_list(mut pflt, pool.styles[sid.to_u64()], mut matched_first_letter, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
-        pflt.decoration_parent = css_decoration_parent(pool.styles[sid.to_u64()], sid, pflt)
+        // CSS Pseudo-Elements 4 §2.2: ::first-letter inherits from ::first-line when present!
+        let fl_base_sid = first_line_styles.lookup(node_id) ?? sid
+        let pflt = css_inherit_from(pool.styles[fl_base_sid.to_u64()])
+        css_apply_pseudo_matched_list(mut pflt, pool.styles[fl_base_sid.to_u64()], mut matched_first_letter, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
+        if pflt.float == FloatKind.None {
+            pflt.decoration_parent = css_decoration_parent(pool.styles[fl_base_sid.to_u64()], fl_base_sid, pflt)
+        } else {
+            pflt.decoration_parent = STYLE_NONE
+        }
         let flt_sid = pool.intern(move pflt)
         first_letter_styles.insert(node_id, flt_sid)
     }

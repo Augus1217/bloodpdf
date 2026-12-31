@@ -999,6 +999,7 @@ priv fn extra_has_paint_content(b: LayoutBox, extras: [LayoutExtra]) -> bool {
         || !ex.column_rule_spans.is_empty()
         || ex.slice_cut_edges != 0u8
         || ex.slice_stitched_total_h > 0.5
+        || ex.slice_stitched_total_w > 0.5
 }
 
 priv fn is_plain_text_block_fast(b: LayoutBox, style_pool: StylePool, extras: [LayoutExtra]) -> bool {
@@ -8388,6 +8389,9 @@ priv fn compose_transforms(ops: [TransformOp], rect: Rect, origin: TransformOrig
                 Matrix2D { a: 1.0, b: t, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
             }
             TransformOp.Matrix { m: mm } => mm
+            TransformOp.Perspective { .. } => Matrix2D.identity()
+            TransformOp.RotateX { deg } => Matrix2D.scale(1.0, cos_f64(deg_to_rad(deg)))
+            TransformOp.RotateY { deg } => Matrix2D.scale(cos_f64(deg_to_rad(deg)), 1.0)
         }
         m = Matrix2D.mul(m, step)
     }
@@ -9020,13 +9024,15 @@ priv fn paint_all_background_layers(
         let orig_mode = if i == 0 { style.background_origin } else { style.additional_backgrounds[i - 1u64].origin }
         let clip_mode = if i == 0 { style.background_clip } else { style.additional_backgrounds[i - 1u64].clip }
 
-        let orig_box_raw = if !is_canvas && has_ex && extras[extra_id.to_u64()].slice_stitched_total_h > 0.5 {
+        let orig_box_raw = if !is_canvas && has_ex
+            && (extras[extra_id.to_u64()].slice_stitched_total_h > 0.5 || extras[extra_id.to_u64()].slice_stitched_total_w > 0.5)
+        {
             let ex_s = extras[extra_id.to_u64()]
             Rect {
-                x: box_paint_raw.x
-                y: box_paint_raw.y - ex_s.slice_stitched_y_offset
-                w: box_paint_raw.w
-                h: ex_s.slice_stitched_total_h
+                x: if ex_s.slice_stitched_total_w > 0.5 { box_paint_raw.x - ex_s.slice_stitched_x_offset } else { box_paint_raw.x }
+                y: if ex_s.slice_stitched_total_h > 0.5 { box_paint_raw.y - ex_s.slice_stitched_y_offset } else { box_paint_raw.y }
+                w: if ex_s.slice_stitched_total_w > 0.5 { ex_s.slice_stitched_total_w } else { box_paint_raw.w }
+                h: if ex_s.slice_stitched_total_h > 0.5 { ex_s.slice_stitched_total_h } else { box_paint_raw.h }
             }
         } else {
             box_paint_raw
@@ -9122,7 +9128,8 @@ priv fn paint_all_background_layers(
                     cmds.push(DrawCommand.FillConicGradient { rect: clip_r, radii: clip_rad, gradient: cg.clone() })
                 }
             } else {
-                let is_stitched_full = !is_canvas && has_ex && extras[extra_id.to_u64()].slice_stitched_total_h > 0.5
+                let is_stitched_full = !is_canvas && has_ex
+                    && (extras[extra_id.to_u64()].slice_stitched_total_h > 0.5 || extras[extra_id.to_u64()].slice_stitched_total_w > 0.5)
                     && !(sz.kind == BackgroundSizeKind.Explicit)
                 let (x0, step_x, rx) = if is_stitched_full {
                     (raw_x0, w, false)
@@ -9917,6 +9924,13 @@ priv enum PaintTask {
         clip_overflow: bool
         pushed_clip_path: bool
         pushed_transform: bool
+        has_persp_3d: bool = false
+        persp_cmd_start: u64 = 0u64
+        persp_depth: f64 = 0.0
+        persp_rx_deg: f64 = 0.0
+        persp_ry_deg: f64 = 0.0
+        persp_ox: f64 = 0.0
+        persp_oy: f64 = 0.0
         pushed_opacity: bool
         pushed_blend: bool = false
         filter_cmd_start: u64 = 0u64
@@ -11133,9 +11147,10 @@ pub fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: Cor
         return
     }
     // 18-shell Gaussian CDF matching Skia/Blink SkImageFilters::Blur (stdDeviation = sigma)
+    // Shifted outward by half a step (+0.11*sigma) so each shell interval's midpoint hits the exact CDF!
     let z_vals: [f64; 18] = [
-        2.15, 1.85, 1.58, 1.33, 1.09, 0.86, 0.64, 0.42, 0.20,
-        -0.02, -0.24, -0.46, -0.69, -0.93, -1.19, -1.48, -1.82, -2.25
+        2.26, 1.96, 1.69, 1.44, 1.20, 0.97, 0.75, 0.53, 0.31,
+        0.09, -0.13, -0.35, -0.58, -0.82, -1.08, -1.37, -1.71, -2.14
     ]
     let cdf_vals: [f64; 18] = [
         0.0158, 0.0322, 0.0571, 0.0918, 0.1379, 0.1949, 0.2611, 0.3372, 0.4207,
@@ -11184,8 +11199,26 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
     let limit = max_out - 1u64
     out.push(DrawCommand.SaveState)
     out.push(DrawCommand.Transform { matrix: Matrix2D.translate(ox, oy) })
+    let blend_skip_depth: u32 = 0u32
     for i in 0..src.len() {
+        if blend_skip_depth > 0u32 {
+            match src[i] {
+                DrawCommand.BeginBlendGroup { .. } => { blend_skip_depth += 1u32 }
+                DrawCommand.EndBlendGroup => { blend_skip_depth -= 1u32 }
+                _ => {}
+            }
+            continue
+        }
         match src[i] {
+            DrawCommand.BeginBlendGroup { blend_mode, .. } => {
+                // Skip color-filter blend overlays (e.g. grayscale Saturation fill) so
+                // `filter: grayscale(...) drop-shadow(...)` does not double-cast the shadow!
+                if blend_mode == BlendMode.Saturation || blend_mode == BlendMode.Color
+                    || blend_mode == BlendMode.Luminosity || blend_mode == BlendMode.Hue
+                {
+                    blend_skip_depth = 1u32
+                }
+            }
             DrawCommand.SaveState => out.push(DrawCommand.SaveState)
             DrawCommand.RestoreState => out.push(DrawCommand.RestoreState)
             DrawCommand.Transform { matrix } => { if out.len() < limit { out.push(DrawCommand.Transform { matrix }) } }
@@ -11263,6 +11296,113 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
     out
 }
 
+priv fn extract_perspective_3d(st: ComputedStyle) -> Option<(f64, f64, f64)> {
+    if st.translate_prop.is_some() || st.rotate_prop.is_some() || st.scale_prop.is_some() {
+        return .None
+    }
+    let depth = 0.0
+    let rx = 0.0
+    let ry = 0.0
+    let has_rot = false
+    for i in 0..st.transforms.len() {
+        match st.transforms[i] {
+            TransformOp.Perspective { depth: d } => {
+                if d > 1.0 { depth = d }
+            }
+            TransformOp.RotateX { deg } => { rx += deg; has_rot = true }
+            TransformOp.RotateY { deg } => { ry += deg; has_rot = true }
+            _ => return .None
+        }
+    }
+    if depth > 1.0 && has_rot {
+        .Some((depth, rx, ry))
+    } else {
+        .None
+    }
+}
+
+priv fn persp_3d_project_pt(x: f64, y: f64, ox: f64, oy: f64, depth: f64, rx_deg: f64, ry_deg: f64) -> (f64, f64) {
+    let lx = x - ox
+    let ly = y - oy
+    let ry = deg_to_rad(ry_deg)
+    let rx = deg_to_rad(rx_deg)
+    let cy = cos_f64(ry)
+    let sy = sin_f64(ry)
+    let cx = cos_f64(rx)
+    let sx = sin_f64(rx)
+    // Apply rotateY then rotateX (matching CSS right-to-left for perspective() rotateX/Y())
+    let x1 = lx * cy
+    let y1 = ly
+    let z1 = -lx * sy
+    let x2 = x1
+    let y2 = y1 * cx - z1 * sx
+    let z2 = y1 * sx + z1 * cx
+    let w = std.f64.max(0.15, 1.0 - z2 / depth)
+    (ox + x2 / w, oy + y2 / w)
+}
+
+priv fn apply_perspective_3d_to_cmds(
+    mut cmds: Vec<DrawCommand>,
+    start_idx: u64,
+    depth: f64,
+    rx_deg: f64,
+    ry_deg: f64,
+    ox: f64,
+    oy: f64,
+) -> () {
+    if start_idx >= cmds.len() { return }
+    let sub: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len() - start_idx)
+    while cmds.len() > start_idx {
+        let pop_opt: Option<DrawCommand> = try { .Some(cmds.pop()?) } catch { std.NotFound { .. } => .None }
+        if pop_opt is .Some(c) { sub.push(move c) }
+    }
+    let orig: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(sub.len())
+    while !sub.is_empty() {
+        let pop_opt: Option<DrawCommand> = try { .Some(sub.pop()?) } catch { std.NotFound { .. } => .None }
+        if pop_opt is .Some(c) { orig.push(move c) }
+    }
+    for c in move orig {
+        match c {
+            DrawCommand.FillRect { rect, color, .. } => {
+                let (p0x, p0y) = persp_3d_project_pt(rect.x, rect.y, ox, oy, depth, rx_deg, ry_deg)
+                let (p1x, p1y) = persp_3d_project_pt(rect.x + rect.w, rect.y, ox, oy, depth, rx_deg, ry_deg)
+                let (p2x, p2y) = persp_3d_project_pt(rect.x + rect.w, rect.y + rect.h, ox, oy, depth, rx_deg, ry_deg)
+                let (p3x, p3y) = persp_3d_project_pt(rect.x, rect.y + rect.h, ox, oy, depth, rx_deg, ry_deg)
+                let vp = VectorPath.empty()
+                vp.ops = [
+                    PathOp.MoveTo { x: p0x, y: p0y }
+                    PathOp.LineTo { x: p1x, y: p1y }
+                    PathOp.LineTo { x: p2x, y: p2y }
+                    PathOp.LineTo { x: p3x, y: p3y }
+                    PathOp.Close
+                ]
+                vp.fill_color = .Some(color)
+                cmds.push(DrawCommand.DrawPath { path: move vp })
+            }
+            DrawCommand.DrawText { run } => {
+                // Local affine Jacobian of the 3D perspective projection at the text run's midpoint!
+                let tx = run.x + run.width * 0.5
+                let ty = run.y - run.font_size * 0.35
+                let (pcx, pcy) = persp_3d_project_pt(tx, ty, ox, oy, depth, rx_deg, ry_deg)
+                let eps = 1.0
+                let (pxx, pxy) = persp_3d_project_pt(tx + eps, ty, ox, oy, depth, rx_deg, ry_deg)
+                let (pyx, pyy) = persp_3d_project_pt(tx, ty + eps, ox, oy, depth, rx_deg, ry_deg)
+                let a = (pxx - pcx) / eps
+                let b = (pxy - pcy) / eps
+                let c_m = (pyx - pcx) / eps
+                let d = (pyy - pcy) / eps
+                let e = pcx - (a * tx + c_m * ty)
+                let f = pcy - (b * tx + d * ty)
+                cmds.push(DrawCommand.SaveState)
+                cmds.push(DrawCommand.Transform { matrix: Matrix2D { a, b, c: c_m, d, e, f } })
+                cmds.push(DrawCommand.DrawText { run: move run })
+                cmds.push(DrawCommand.RestoreState)
+            }
+            other => cmds.push(move other)
+        }
+    }
+}
+
 priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [FilterOp]) -> () {
     if filters.is_empty() || start_idx >= cmds.len() { return }
     let sub: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cmds.len() - start_idx)
@@ -11317,10 +11457,38 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                     let cap = if cur.len() * 4u64 > page_limit { page_limit } else { cur.len() * 4u64 }
                     let blurred: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(cap)
                     for c in move cur {
-                        if blurred.len() + 18u64 <= page_limit {
+                        if blurred.len() + 20u64 <= page_limit {
                             match c {
                                 DrawCommand.FillRect { rect, radii, color } => {
                                     emit_gaussian_blur_rect(mut blurred, rect, radii, color, radius)
+                                }
+                                DrawCommand.DrawText { run } => {
+                                    let base_a = run.color.alpha_f64()
+                                    if base_a > 0.001 {
+                                        let r1 = radius * 0.85
+                                        let r2 = radius * 1.75
+                                        let dx8: [f64; 8] = [1.0, 0.707, 0.0, -0.707, -1.0, -0.707, 0.0, 0.707]
+                                        let dy8: [f64; 8] = [0.0, 0.707, 1.0, 0.707, 0.0, -0.707, -1.0, -0.707]
+                                        blurred.push(DrawCommand.BeginOpacityGroup { alpha: base_a })
+                                        for k in 0..8u64 {
+                                            let sr2 = run.clone()
+                                            sr2.x = sr2.x + dx8[k] * r2
+                                            sr2.y = sr2.y + dy8[k] * r2
+                                            sr2.color = Color.rgba(run.color.r, run.color.g, run.color.b, 14u8)
+                                            blurred.push(DrawCommand.DrawText { run: move sr2 })
+                                        }
+                                        for k in 0..8u64 {
+                                            let sr1 = run.clone()
+                                            sr1.x = sr1.x + dx8[k] * r1
+                                            sr1.y = sr1.y + dy8[k] * r1
+                                            sr1.color = Color.rgba(run.color.r, run.color.g, run.color.b, 28u8)
+                                            blurred.push(DrawCommand.DrawText { run: move sr1 })
+                                        }
+                                        let src = run.clone()
+                                        src.color = Color.rgba(run.color.r, run.color.g, run.color.b, 44u8)
+                                        blurred.push(DrawCommand.DrawText { run: move src })
+                                        blurred.push(DrawCommand.EndOpacityGroup)
+                                    }
                                 }
                                 other => blurred.push(move other)
                             }
@@ -11621,21 +11789,42 @@ priv fn run_paint_stack(
                 }
 
                 // F-PNT-3: CSS Transforms 1 §2 — non-atomic inline boxes are not transformable.
-                let pushed_transform = b.kind != BoxKind.Inline && style_pool.styles[sid].has_any_transform()
+                let raw_has_transform = b.kind != BoxKind.Inline && style_pool.styles[sid].has_any_transform()
+                let has_persp_3d = false
+                let persp_cmd_start = cmds.len()
+                let persp_depth = 0.0
+                let persp_rx_deg = 0.0
+                let persp_ry_deg = 0.0
+                let persp_ox = 0.0
+                let persp_oy = 0.0
+                let pushed_transform = false
                 let is_pure_translate = false
-                if pushed_transform {
-                    cmds.push(DrawCommand.SaveState)
-                    let mat = compose_style_transforms(style_pool.styles[sid], paint_r)
-                    if mat.a == 1.0 && mat.b == 0.0 && mat.c == 0.0 && mat.d == 1.0 {
-                        is_pure_translate = true
-                    }
-                    // Follow the clip through a translation; give up culling under other transforms.
-                    box_clip = if is_pure_translate && paint_clip_active(box_clip) {
-                        Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                if raw_has_transform {
+                    if extract_perspective_3d(style_pool.styles[sid]) is .Some((pd, prx, pry)) {
+                        has_persp_3d = true
+                        persp_cmd_start = cmds.len()
+                        persp_depth = pd
+                        persp_rx_deg = prx
+                        persp_ry_deg = pry
+                        let to = style_pool.styles[sid].transform_origin
+                        persp_ox = paint_r.x + to.x.resolve(paint_r.w)
+                        persp_oy = paint_r.y + to.y.resolve(paint_r.h)
+                        box_clip = paint_clip_unbounded()
                     } else {
-                        paint_clip_unbounded()
+                        pushed_transform = true
+                        cmds.push(DrawCommand.SaveState)
+                        let mat = compose_style_transforms(style_pool.styles[sid], paint_r)
+                        if mat.a == 1.0 && mat.b == 0.0 && mat.c == 0.0 && mat.d == 1.0 {
+                            is_pure_translate = true
+                        }
+                        // Follow the clip through a translation; give up culling under other transforms.
+                        box_clip = if is_pure_translate && paint_clip_active(box_clip) {
+                            Rect { x: box_clip.x - mat.e, y: box_clip.y - mat.f, w: box_clip.w, h: box_clip.h }
+                        } else {
+                            paint_clip_unbounded()
+                        }
+                        cmds.push(DrawCommand.Transform { matrix: mat })
                     }
-                    cmds.push(DrawCommand.Transform { matrix: mat })
                 }
 
                 let radii = clamp_radii_to_rect(style_pool.styles[sid].border_radius, paint_r)
@@ -11711,6 +11900,30 @@ priv fn run_paint_stack(
                         if !clip_runs.is_empty() {
                             pushed_bg_clip_text = true
                             bg_clip_text_depth += 1u32
+                            let bg_dec_st = style_pool.styles[sid]
+                            let dec_rects: Vec<Rect> = []
+                            if bg_dec_st.has_decoration() && bg_dec_st.color.is_transparent() {
+                                for ci in 0..clip_runs.len() {
+                                    let cr = clip_runs[ci]
+                                    let dcmds = build_text_decoration_commands_geom(
+                                        cr.x, cr.y, cr.width, cr.font_size, Color.black(), bg_dec_st, fonts.metrics(cr.font_id),
+                                    )
+                                    for dci in 0..dcmds.len() {
+                                        match dcmds[dci] {
+                                            DrawCommand.DrawLine { x1, y1, x2, width: dw, .. }
+                                            | DrawCommand.DrawTextDecoration { x1, y1, x2, width: dw, .. } => {
+                                                dec_rects.push(Rect {
+                                                    x: std.f64.min(x1, x2)
+                                                    y: y1 - dw * 0.5
+                                                    w: std.f64.abs(x2 - x1)
+                                                    h: dw
+                                                })
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                             cmds.push(DrawCommand.SaveState)
                             cmds.push(DrawCommand.ClipText { runs: move clip_runs })
                             if !style_pool.styles[sid].background_color.is_transparent() {
@@ -11726,6 +11939,23 @@ priv fn run_paint_stack(
                                 box_paint_raw, edges, radii, bg_r, bg_rad, false,
                             )
                             cmds.push(DrawCommand.RestoreState)
+                            for di in 0..dec_rects.len() {
+                                cmds.push(DrawCommand.SaveState)
+                                cmds.push(DrawCommand.ClipRect { rect: dec_rects[di], radii: CornerRadii.zero() })
+                                if !style_pool.styles[sid].background_color.is_transparent() {
+                                    cmds.push(DrawCommand.FillRect {
+                                        rect: bg_r
+                                        radii: bg_rad
+                                        color: style_pool.styles[sid].background_color
+                                    })
+                                }
+                                paint_all_background_layers(
+                                    mut cmds, style_pool.styles[sid],
+                                    if has_extra { b.extra_id } else { BOX_EXTRA_NONE }, extras.view_of(),
+                                    box_paint_raw, edges, radii, bg_r, bg_rad, false,
+                                )
+                                cmds.push(DrawCommand.RestoreState)
+                            }
                         }
                     } else {
                         paint_background_fill(
@@ -11817,12 +12047,6 @@ priv fn run_paint_stack(
                     compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of())
                 }
                 let clip_overflow = ov_clip_opt.is_some()
-                if pushed_line_baseline {
-                    let _ = try { line_baseline_stack.pop()? } catch { std.NotFound { .. } => 0.0 }
-                }
-                if pushed_bg_clip_text && bg_clip_text_depth > 0u32 {
-                    bg_clip_text_depth -= 1u32
-                }
                 if ov_clip_opt is .Some((clip_rect, clip_radii)) {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: clip_rect, radii: clip_radii })
@@ -11940,19 +12164,20 @@ priv fn run_paint_stack(
                                         sr.stroke_color = .None
                                         cmds.push(DrawCommand.DrawText { run: move sr })
                                     } else {
-                                        // 2-ring 8-dir + center soft Gaussian approximation for text-shadow blur
-                                        let r1 = sh.blur * 0.45
-                                        let r2 = sh.blur * 0.85
+                                        // 2-ring 8-dir + center soft Gaussian approximation inside opacity group
+                                        // matching Skia SkBlurMaskFilter (sigma = blur * 0.5) without alpha over-accumulation
+                                        let sigma = sh.blur * 0.5
+                                        let r1 = sigma * 0.72
+                                        let r2 = sigma * 1.48
                                         let base_a = sh.color.alpha_f64()
-                                        let a_in = std.f64.floor(std.f64.clamp(base_a * 0.28 * 255.0 + 0.5, 1.0, 255.0)).to_u8()
-                                        let a_out = std.f64.floor(std.f64.clamp(base_a * 0.14 * 255.0 + 0.5, 1.0, 255.0)).to_u8()
                                         let dx8: [f64; 8] = [1.0, 0.707, 0.0, -0.707, -1.0, -0.707, 0.0, 0.707]
                                         let dy8: [f64; 8] = [0.0, 0.707, 1.0, 0.707, 0.0, -0.707, -1.0, -0.707]
+                                        cmds.push(DrawCommand.BeginOpacityGroup { alpha: base_a })
                                         for k in 0..8u64 {
                                             let sr2 = run.clone()
                                             sr2.x = sr2.x + sh.offset_x + dx8[k] * r2
                                             sr2.y = sr2.y + sh.offset_y + dy8[k] * r2
-                                            sr2.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, a_out)
+                                            sr2.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 13u8)
                                             sr2.stroke_color = .None
                                             cmds.push(DrawCommand.DrawText { run: move sr2 })
                                         }
@@ -11960,16 +12185,17 @@ priv fn run_paint_stack(
                                             let sr1 = run.clone()
                                             sr1.x = sr1.x + sh.offset_x + dx8[k] * r1
                                             sr1.y = sr1.y + sh.offset_y + dy8[k] * r1
-                                            sr1.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, a_in)
+                                            sr1.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 28u8)
                                             sr1.stroke_color = .None
                                             cmds.push(DrawCommand.DrawText { run: move sr1 })
                                         }
                                         let src = run.clone()
                                         src.x = src.x + sh.offset_x
                                         src.y = src.y + sh.offset_y
-                                        src.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, a_in)
+                                        src.color = Color.rgba(sh.color.r, sh.color.g, sh.color.b, 42u8)
                                         src.stroke_color = .None
                                         cmds.push(DrawCommand.DrawText { run: move src })
+                                        cmds.push(DrawCommand.EndOpacityGroup)
                                     }
                                 }
                             }
@@ -11990,7 +12216,8 @@ priv fn run_paint_stack(
                                         rfid
                                     }
                                     let dec_fs = if is_propagated { dec.font_size } else { rfs }
-                                    let dec_y = if is_propagated && !line_baseline_stack.is_empty()
+                                    let dec_y = if (is_propagated || (b.kind == BoxKind.Inline && dec.display != Display.Inline))
+                                        && !line_baseline_stack.is_empty()
                                         && dec.vertical_align == VerticalAlign.Baseline
                                         && dec.vertical_align_offset.is_auto()
                                     {
@@ -12074,6 +12301,13 @@ priv fn run_paint_stack(
                     clip_overflow
                     pushed_clip_path
                     pushed_transform
+                    has_persp_3d
+                    persp_cmd_start
+                    persp_depth
+                    persp_rx_deg
+                    persp_ry_deg
+                    persp_ox
+                    persp_oy
                     pushed_opacity
                     pushed_blend
                     filter_cmd_start
@@ -12133,6 +12367,13 @@ priv fn run_paint_stack(
                 clip_overflow,
                 pushed_clip_path,
                 pushed_transform,
+                has_persp_3d,
+                persp_cmd_start,
+                persp_depth,
+                persp_rx_deg,
+                persp_ry_deg,
+                persp_ox,
+                persp_oy,
                 pushed_opacity,
                 pushed_blend,
                 filter_cmd_start,
@@ -12212,6 +12453,9 @@ priv fn run_paint_stack(
                 }
                 if pushed_transform {
                     cmds.push(DrawCommand.RestoreState)
+                }
+                if has_persp_3d {
+                    apply_perspective_3d_to_cmds(mut cmds, persp_cmd_start, persp_depth, persp_rx_deg, persp_ry_deg, persp_ox, persp_oy)
                 }
                 if pushed_blend {
                     cmds.push(DrawCommand.EndBlendGroup)
