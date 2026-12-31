@@ -255,6 +255,13 @@ priv struct GridRows {
     total: f64
 }
 
+priv struct Measured {
+    // Its heights as an item of a column.
+    heights: Vec<ColumnItemHeight> = []
+    // The rows of a grid in an item that fits its content, from the first time it is laid out at a width.
+    rows: Option<GridRows> = .None
+}
+
 priv struct CounterEntry {
     name: str
     value: i32
@@ -306,11 +313,9 @@ priv struct LayoutState {
     in_fitted_item: bool = false
     // A flex or grid container that knows its height while percentages in it have nothing to count from.
     cut_off_item: u32 = DOM_NONE
-    // Heights of column items by node, kept while the outermost flex container is laid out.
+    // What was measured by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
-    column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
-    // Heights of the rows of grids in items that fit their content, from the first time each is laid out at a width.
-    grid_rows: Map<u32, GridRows> = Map.new<u32, GridRows>()
+    measured: Map<u32, Measured> = Map.new<u32, Measured>()
     line_clamp_remaining: i32 = -1i32
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
@@ -1485,43 +1490,24 @@ priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
     state.counter_depth = prev_depth
 }
 
-priv fn enter_container_if_needed(mut state: LayoutState, node_id: u32, s: ComputedStyle, cw: f64, ch_opt: Option<f64>) -> bool {
-    if s.container_type == ContainerType.Normal {
-        return false
-    }
-    if state.styled.container_sheet.is_none() {
-        return false
-    }
-    let is_size = s.container_type == ContainerType.Size
-    let ch = ch_opt ?? 0.0
-    if !state.has_height_readers {
-        state.has_height_readers = true
-        state.height_readers = find_container_height_readers(state)
-    }
-    state.active_containers.push(ActiveContainer {
-        node_id
-        name: s.container_name.clone()
-        width_pt: cw
-        height_pt: ch
-        is_size
-    })
-    restyle_subtree_for_containers(
-        state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
-    )
-    true
-}
-
 // Enter a box as a container, if it is one, and count its counters. Kept out of the callers, whose stack
-// frames every nested box repeats.
+// frames every nested box repeats. Restyling needs much of the stack, so no style is copied for it.
 @inline(never)
 priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_opt: Option<f64>) -> (bool, u32) {
-    let pushed_container = false
-    if state.styled.pool.styles[sid.to_u64()].container_type != ContainerType.Normal {
-        // Entering a container restyles its subtree and can grow the style pool.
-        let s = state.styled.pool.styles[sid.to_u64()].clone()
-        pushed_container = enter_container_if_needed(mut state, node_id, s, cw, ch_opt)
+    let kind = state.styled.pool.styles[sid.to_u64()].container_type
+    let is_container = kind != ContainerType.Normal && state.styled.container_sheet.is_some()
+    if is_container {
+        if !state.has_height_readers {
+            state.has_height_readers = true
+            state.height_readers = find_container_height_readers(state)
+        }
+        let name = state.styled.pool.styles[sid.to_u64()].container_name.clone()
+        state.active_containers.push(ActiveContainer { node_id, name, width_pt: cw, height_pt: ch_opt ?? 0.0, is_size: kind == ContainerType.Size })
+        restyle_subtree_for_containers(
+            state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
+        )
     }
-    (pushed_container, counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id))
+    (is_container, counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id))
 }
 
 priv fn exit_container_if_needed(mut state: LayoutState, pushed: bool) -> () {
@@ -15237,6 +15223,7 @@ priv fn has_container_height_unit(css: str) -> bool {
     v.contains("cqh") || v.contains("cqb") || v.contains("cqm")
 }
 
+@inline(never)
 priv fn find_container_height_readers(state: LayoutState) -> ContainerHeightReaders {
     let out = ContainerHeightReaders {}
     let .Some(sheet) = state.styled.container_sheet else { return move out }
@@ -15288,8 +15275,8 @@ priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], readers:
 
 @inline(never)
 priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool) -> Option<f64> {
-    let .Some(known) = state.column_heights.lookup(node_id) else { return .None }
-    for m in known {
+    let .Some(known) = state.measured.lookup(node_id) else { return .None }
+    for m in known.heights {
         if m.sid == sid && m.cw == cw && m.avail_h == avail_h && m.fits == fits && m.in_fitted_item == state.in_fitted_item && m.line_clamp == state.line_clamp_remaining
             && same_containers(m.containers.view_of(), state.active_containers.view_of(), state.height_readers)
         {
@@ -15301,9 +15288,9 @@ priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64,
 
 @inline(never)
 priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool, height: f64) {
-    let known = state.column_heights.remove(node_id) ?? []
-    known.push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height })
-    state.column_heights.insert(node_id, move known)
+    let known = state.measured.remove(node_id) ?? Measured {}
+    known.heights.push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height })
+    state.measured.insert(node_id, move known)
 }
 
 // Lays out a child again at the size it is stretched to. What it counts starts from what was counted before it.
@@ -15325,8 +15312,7 @@ priv fn layout_again(
 priv fn leave_flex_box(mut state: LayoutState) {
     state.flex_depth -= 1u32
     if state.flex_depth != 0u32 { return }
-    if !state.column_heights.is_empty() { state.column_heights = Map.new() }
-    if !state.grid_rows.is_empty() { state.grid_rows = Map.new() }
+    if !state.measured.is_empty() { state.measured = Map.new() }
 }
 
 priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool {
@@ -17089,7 +17075,7 @@ priv fn layout_grid_box_impl(
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
 
     // Rows from an earlier layout of the same content. The grid can be a container itself, so look before entering it.
-    let known_grid: Option<GridRows> = if state.in_fitted_item && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01
+    let known_grid: Option<GridRows> = if state.in_fitted_item && state.measured.lookup(node_id) is .Some(m) && m.rows is .Some(g) && std.f64.abs(g.width - cw) < 0.01
         && same_containers(g.containers.view_of(), state.active_containers.view_of(), state.height_readers) { .Some(g.clone()) } else { .None }
     let containers_around = if state.in_fitted_item { container_sizes(state) } else { [] }
     // A forced height (from inset: 0 / flex: 1), explicit CSS height, or aspect-ratio gives a definite content height.
@@ -18250,7 +18236,9 @@ priv fn layout_grid_box_impl(
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
     }
     if keeps_rows && !has_known_rows && definite_ch.is_none() {
-        state.grid_rows.insert(node_id, GridRows { width: cw, containers: move containers_around, heights: row_h.clone(), total: total_gh })
+        let known = state.measured.remove(node_id) ?? Measured {}
+        known.rows = .Some(GridRows { width: cw, containers: move containers_around, heights: row_h.clone(), total: total_gh })
+        state.measured.insert(node_id, move known)
     }
     let raw_free_gh = if definite_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)

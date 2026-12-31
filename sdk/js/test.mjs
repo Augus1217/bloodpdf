@@ -1191,15 +1191,18 @@ async function main() {
     assert.ok(res.pageCount >= 1);
   });
 
-  await test('Nested grids and columns with a min-height fit the Wasm stack', async () => {
+  await test('Nested grids and columns, and a container in a table, fit the Wasm stack', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
-      const { pdf } = engine.renderDetailed(`<!doctype html><style>
-        main,article{display:grid;grid-template-columns:1fr 1fr}
-        div{display:flex;flex-direction:column;min-height:20px}
-        </style><main><article><div><div><div><div><p>Text</p></div></div></div></div></article></main>`);
-      assertValidPdf(pdf, 'nested grids and columns');
-      assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Text')));
+      for (const html of [
+        `<style>main,article{display:grid;grid-template-columns:1fr 1fr}div{display:flex;flex-direction:column;min-height:20px}</style>
+          <main><article><div><div><div><div><p>Text</p></div></div></div></div></article></main>`,
+        '<style>div{container-type:inline-size}</style><table><tr><td><div>Text</div></td></tr></table>',
+      ]) {
+        const { pdf } = engine.renderDetailed(`<!doctype html>${html}`);
+        assertValidPdf(pdf, 'nested boxes');
+        assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Text')));
+      }
     } finally {
       engine.dispose();
     }
