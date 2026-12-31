@@ -1638,9 +1638,10 @@ test "a hidden span in a span takes up room without being drawn" {
     }
 }
 
-test "a mask that is hidden, translucent, without paint or alpha keeps its style to itself" {
+test "a mask that is hidden, translucent or without paint keeps its style to itself" {
     for (mask, passes) in [
-        ("", true), ("stroke='red'", true), ("fill='none' stroke='red'", true), ("mask-type='alpha'", false), ("visibility='hidden'", false),
+        ("", true), ("stroke='red'", true), ("fill='none' stroke='red'", true), ("mask-type='alpha'", true), ("visibility='hidden'", false),
+        ("mask-type='alpha' fill-opacity='.5'", true), ("mask-type='alpha' opacity='.5'", false), ("mask-type='alpha' visibility='hidden'", false),
         ("fill='none'", false), ("opacity='.5'", false), ("fill-opacity='.5'", false), ("stroke-opacity='.5'", false),
         ("<g visibility='hidden'>", false), ("<g fill-opacity='0'>", false),
     ] {
@@ -1799,6 +1800,35 @@ test "in a mask a translucent stroke is drawn after the fill" {
         }
         // The lines have no area to fill. Under another mask and outside the mask nothing changes.
         assert kinds == "f s s fs fs fs fs "
+    }
+}
+
+test "in a mask a translucent stroke of text is drawn after the fill" {
+    let texts = "<text y='8' stroke='red' stroke-opacity='.5'>A</text><text y='8' stroke='red'><tspan stroke-opacity='.5'>B</tspan></text><text y='8' stroke='red'>C</text>"
+    let reg = FontRegistry.new()
+    let kinds = ""
+    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' mask-type='alpha'>$texts</mask><g mask='url(#m)'>$texts</g></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        let runs: Vec<DrawCommand> = if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { mask_cmds.clone() } else { [cmd.clone()] }
+        for c in runs {
+            if c is DrawCommand.DrawText { run } { kinds = "$kinds${if run.color.is_transparent() { "" } else { "f" }}${if run.stroke_color.is_some() { "s" } else { "" }} " }
+        }
+    }
+    assert kinds == "f s f s fs fs fs fs "
+}
+
+test "a mask can inherit visibility and paint opacity" {
+    for (around, mask, count) in [
+        ("visibility='hidden'", "visibility='inherit'", 0u64), ("visibility='hidden'", "style='visibility:unset'", 0u64), ("visibility='hidden'", "visibility='visible'", 1u64)
+        ("fill-opacity='0'", "fill-opacity='inherit'", 0u64), ("fill-opacity='0'", "style='all:initial;fill:white'", 1u64), ("fill-opacity='0'", "style='all:unset;fill:white'", 0u64)
+    ] {
+        let reg = FontRegistry.new()
+        let whites: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><defs $around><mask id='m' fill='white' $mask><path d='M0 0H9V9z'/></mask></defs><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                for c in mask_cmds { if c is DrawCommand.DrawPath { path } { if path.fill_color is .Some(f) { whites += if f.r == 255u8 { 1u64 } else { 0u64 } } } }
+            }
+        }
+        assert whites == count
     }
 }
 

@@ -967,7 +967,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
     let is_reset = vl == "initial" || vl == "unset"
     match pid {
         0 => st.display_none = !is_reset && vl == "none"
-        1 => if vl == "initial" { st.visible = true } else if !is_reset { st.visible = !packed_str_has(";hidden;collapse;", vl) }
+        1 => if vl == "initial" { st.visible = true } else if !is_reset && vl != "inherit" { st.visible = !packed_str_has(";hidden;collapse;", vl) }
         2 => if vl == "initial" { st.color = Color.black() } else if !is_reset { if svg_parse_color(v, st.color) is .Some(c) { st.color = c } }
         3 => if vl == "initial" {
             st.fill = SvgPaint { has_color: true, is_current_color: false, color: Color.black(), gradient_id: "" }
@@ -1109,15 +1109,19 @@ priv fn svg_apply_pending_transform(mut st: SvgState, vb_w: f64, vb_h: f64) {
     st.pending_transform = ""
 }
 
-// A mask starts out with the initial styles and the color around it. A reset, or a value that
-// can't be read, goes back to those instead of keeping what was set before.
-priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
+// A mask starts out with the initial styles, and the color, visibility and paint opacity `around` it. A reset, or
+// a value that can't be read, goes back to those instead of keeping what was set before.
+priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, around: (bool, f64, f64), vb_diag: f64) {
     if prop == "all" {
         for p in split_ascii_byte(SVG_PROP_NAMES, ';') { if p != "color" { svg_apply_prop(mut st, p, "initial", vb_diag) } }
-        return
+    } else {
+        svg_apply_prop(mut st, prop, "initial", vb_diag)
     }
-    svg_apply_prop(mut st, prop, "initial", vb_diag)
-    svg_apply_prop(mut st, prop, val, vb_diag)
+    if svg_lower_ascii(val.trim()) == "initial" { return }
+    if prop == "all" || prop == "visibility" { st.visible = around.0 }
+    if prop == "all" || prop == "fill-opacity" { st.fill_opacity = around.1 }
+    if prop == "all" || prop == "stroke-opacity" { st.stroke_opacity = around.2 }
+    if prop != "all" { svg_apply_prop(mut st, prop, val, vb_diag) }
 }
 
 // The colour of a mask before a `color`, or after an `all`, where `initial` means black.
@@ -1149,6 +1153,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     let vb_diag = std.f64.sqrt((vb_w * vb_w + vb_h * vb_h) * 0.5)
     let idx = node_id.to_u64()
     let color = st.color
+    let around = (st.visible, st.fill_opacity, st.stroke_opacity)
     let is_mask = dom.node_tag_is(node_id, "mask")
     if is_mask { st.is_in_mask = true }
     let is_sized_by_css = st.is_in_mask && packed_str_has(";rect;circle;ellipse;path;", svg_lower_ascii(dom.node_tag(node_id)))
@@ -1170,7 +1175,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if p == "color" || (is_root && (p == "opacity" || p == "transform" || p == "transform-origin")) {
                     continue
                 }
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, around, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
         svg_apply_pending_transform(mut st, vb_w, vb_h)
@@ -1216,7 +1221,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         for i in 0..decls.len() {
             let (p, v) = decls[i]
             if p != "color" {
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, around, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
     }
@@ -2125,6 +2130,20 @@ priv fn svg_shape_text_chunk_item(
     (.Some(SvgTextChunkItem { run, ctm: st.ctm, simple, scale, ux, advance }), advance)
 }
 
+// Adds text to a chunk. As for shapes, a translucent stroke in a mask is drawn over the fill, and not with it.
+priv fn svg_push_text_item(mut chunk: Vec<SvgTextChunkItem>, move item: SvgTextChunkItem, st: SvgState) {
+    let is_stroke_translucent = if item.run.stroke_color is .Some(c) { c.a < 255u8 } else { false }
+    let is_translucent = is_stroke_translucent || item.run.color.a < 255u8
+    if st.is_mask_content && is_translucent && item.run.stroke_color.is_some() && !item.run.color.is_transparent() && !st.paint_order_stroke_first {
+        let fill = item.clone()
+        fill.run.stroke_color = .None
+        fill.run.stroke_width = 0.0
+        chunk.push(move fill)
+        item.run.color = Color.transparent()
+    }
+    chunk.push(move item)
+}
+
 // Adds pieces of text to a chunk, where `pen` is. `has_space` is whether a space is due before the next one.
 priv fn svg_add_text_pieces(
     pieces: [(str, bool)], st: SvgState, mut pen: Point, span_opacity: f64, has_explicit_xy: bool,
@@ -2142,7 +2161,7 @@ priv fn svg_add_text_pieces(
         let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, st, pen.x, pen.y, span_opacity, mut reg)
         if item_opt is .Some(item) {
             item.is_hidden = is_hidden
-            chunk.push(move item)
+            svg_push_text_item(mut chunk, move item, st)
         }
         pen.x += adv
         emitted_any = true
@@ -3222,17 +3241,17 @@ priv fn svg_render_element(
             mask_cmds.push(DrawCommand.SaveState)
             mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero })
             // What is in the mask inherits from it, and not from the element it is on. A mask that is hidden or
-            // translucent, that has no paint, or that only counts opacity doesn't pass on its style.
+            // translucent, or that has no paint, doesn't pass on its style. An alpha mask can have translucent paint.
             let color = svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color)
             let mask_st = svg_default_state(mask_ctm, color)
             svg_inherit_visibility(mut mask_st, dom, dom.nodes[mask_nid.to_u64()].parent, styled)
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
             let has_paint = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty() || mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
-            if is_alpha || !has_paint || !mask_st.visible || std.f64.min(mask_st.opacity, std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)) < 1.0 {
-                mask_st = svg_default_state(mask_ctm, st.color)
-            }
+            let paint_opacity = if is_alpha { 1.0 } else { std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity) }
+            let passes_style = has_paint && mask_st.visible && std.f64.min(mask_st.opacity, paint_opacity) >= 1.0
+            if !passes_style { mask_st = svg_default_state(mask_ctm, st.color) }
             mask_st.ctm = mask_ctm
-            mask_st.is_mask_content = true
+            mask_st.is_mask_content = is_alpha || passes_style
             let mc = dom.nodes[mask_nid.to_u64()].first_child
             while mc != DOM_NONE {
                 svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
@@ -3470,7 +3489,7 @@ priv fn svg_render_element(
                                 }
                                 let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, st, pen_x, pen_y, span_op, mut reg)
                                 if item_opt is .Some(item) {
-                                    chunk.push(move item)
+                                    svg_push_text_item(mut chunk, move item, st)
                                 }
                                 pen_x += adv
                                 emitted_any = true
