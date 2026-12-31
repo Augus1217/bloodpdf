@@ -2964,14 +2964,16 @@ priv fn css_resolve_var_core(
                 if budget.exhausted {
                     return .None
                 }
-                if resolved_opt.is_none() && inner_cycle.is_none() && node_id != DOM_NONE {
-                    resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name)
-                }
-                // The value can turn out to be a keyword, from a fallback.
-                if resolved_opt is .Some(val) && node_id != DOM_NONE
-                    && css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v)
-                {
-                    resolved_opt = v
+                if node_id != DOM_NONE && inner_cycle.is_none() {
+                    // The value can turn out to be a keyword, from a fallback, or not to fit the syntax.
+                    if resolved_opt is .Some(val) && css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v) {
+                        resolved_opt = v
+                    } else {
+                        let fits = if resolved_opt is .Some(val) {
+                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) } else { true }
+                        } else { false }
+                        if !fits { resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name) }
+                    }
                 }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
@@ -11512,7 +11514,10 @@ priv fn css_apply_pseudo_list(
     let no_svg: Vec<(str, str)> = []
     let sets_props = for d in matched { if d.property.starts_with("--") { break true } } else { false }
     let own = node_props.own_pairs(node_id)
-    let has_scope = sets_props || (!own.is_empty() && !node_props.prop_defs.is_empty())
+    // Without any of its own it only loses those that don't inherit.
+    let has_scope = sets_props || (!node_props.prop_defs.is_empty() && for i in 0..own.len() / 2 {
+        if node_props.prop_defs.lookup(own[i * 2]) is .Some(d) { if !d.inherits { break true } }
+    } else { false })
     if has_scope {
         let inherited: Vec<str> = []
         for i in 0..own.len() / 2 {
@@ -11586,7 +11591,8 @@ priv fn css_apply_matched_list(
 
     // Pass 1a: store ALL raw custom properties (`--*`) in cascade order first so
     // forward references (`--a: var(--b); --b: #ff0000;`) resolve lazily!
-    let raw_kv: Vec<str> = if node_props.pseudo_of.is_some() { node_props.own_pairs(node_id) } else { [] }
+    let inherited_kv: Vec<str> = if node_props.pseudo_of.is_some() { node_props.own_pairs(node_id) } else { [] }
+    let raw_kv = inherited_kv.clone()
     let has_revert = false
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
@@ -11612,6 +11618,13 @@ priv fn css_apply_matched_list(
         let ki: u64 = 0
         while ki + 1 < raw_kv.len() {
             let k = raw_kv[ki].clone()
+            if ki + 1 < inherited_kv.len() && raw_kv[ki + 1] == inherited_kv[ki + 1] {
+                // Already resolved for the element of this pseudo-element.
+                final_kv.push(k)
+                final_kv.push(raw_kv[ki + 1].clone())
+                ki += 2
+                continue
+            }
             let vis: Vec<str> = [k.clone()]
             let cyc: Option<str> = .None
             let budget = css_var_budget_new()
