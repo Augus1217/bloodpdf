@@ -16105,40 +16105,6 @@ priv fn sess_advance_table_page(
     did_rewind
 }
 
-// Whether the content of all cells fits in `avail_h`, so that only the height of the row goes over to the next page.
-priv fn row_text_fits(p: Paginator, row: LayoutBox, avail_h: f64, fonts: FontRegistry) -> bool {
-    if row.extra_id != BOX_EXTRA_NONE || p.style_pool.styles[row.style_id.to_u64()].break_inside == BreakValue.Avoid { return false }
-    for c in row.children {
-        if c.extra_id != BOX_EXTRA_NONE || c.rect.h > row.rect.h + 1.0 { return false }
-        let e = p.edge_pool.edges[c.edges_id.to_u64()]
-        let h = if !c.children.is_empty() {
-            cell_natural_h_children(p, c)
-        } else if c.run_len > 0u16 {
-            let r0 = p.run_pool.get(c.run_start.to_u64())
-            let fid = p.run_pool.get_run_style(r0.run_style_idx).font_id.to_u32()
-            e.border.top + e.padding.top + resolve_line_height_for_font(fonts, fid, p.style_pool.styles[c.style_id.to_u64()])
-                + e.padding.bottom + e.border.bottom
-        } else { 0.0 }
-        if h > avail_h + FIT_SLACK { return false }
-    }
-    avail_h > 0.0
-}
-
-// Cut the row off at `h`, with the content of its cells at the top. Returns the empty rest of it.
-priv fn split_row_height(mut p: Paginator, mut row: LayoutBox, h: f64, fonts: FontRegistry) -> Vec<LayoutBox> {
-    let rest_r = Rect { x: row.rect.x, y: row.rect.y, w: row.rect.w, h: row.rect.h - h }
-    let cells: Vec<LayoutBox> = []
-    for c in mut row.children {
-        let cell_r = Rect { x: c.rect.x, y: c.rect.y, w: c.rect.w, h: rest_r.h }
-        box_push(mut cells, make_layout_box(c.kind, cell_r, c.style_id, c.edges_id, 0u32, 0u16, []))
-        un_align_and_tighten_cell(mut p, mut c, fonts)
-        set_box_slice_edges(mut p, mut c, true, false, h)
-    }
-    let rest = make_layout_box(row.kind, rest_r, row.style_id, row.edges_id, 0u32, 0u16, move cells)
-    set_box_slice_edges(mut p, mut row, true, false, h)
-    [move rest]
-}
-
 priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     mut sess: StreamingPaginatorSession,
     // Rows that are laid out already
@@ -16148,7 +16114,6 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
 ) -> () {
     let n_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_count(lazy, sess.sec_idx) } else { 0u64 }
     let ri: u64 = 0u64
-    let group_end: u64 = 0u64
     while ri < n_rows {
         let batch_rows: Vec<LayoutBox> = if !first_rows.is_empty() {
             std.mem.take(mut first_rows)
@@ -16215,14 +16180,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 || (eff_keep_h - trim + sess.reserve_tfoot_h) <= sess.p.remaining_h() + FIT_SLACK
             let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
 
-            if grp_len > 1u64 { group_end = cur_ri + grp_len }
-            let here_h = sess.p.remaining_h() - sess.reserve_tfoot_h - (sess.spacing_v - trim)
-            let is_split = sess.p.pages_alike && !need_break_before && !fits_here && can_break_here && cur_ri >= group_end
-                && eff_keep_h <= row.rect.h + sess.spacing_v && sess.table_bdr_collapse != BorderCollapse.Collapse
-                && row_text_fits(sess.p, row, here_h, fonts)
-            let rest: Vec<LayoutBox> = if is_split { split_row_height(mut sess.p, mut row, here_h, fonts) } else { [] }
-
-            if (need_break_before || !fits_here) && can_break_here && !is_split {
+            if (need_break_before || !fits_here) && can_break_here {
                 let will_emit_tfoot = sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0)
                 propagate_collapsed_break_border(mut sess.p, row, sess.table_bdr_collapse, sess.rows_on_page, will_emit_tfoot)
                 let did_rewind = sess_advance_table_page(
@@ -16253,6 +16211,18 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 place_table_restore_cont_border(
                     mut sess.p, mut row, sess.is_first_table_page, sess.rows_on_page, sess.table_bdr_collapse, sess.thead_h,
                 )
+
+                // Text in the middle or at the bottom of a cell that goes past the page would be drawn below the page.
+                let cell_room = sess.p.remaining_h() - sess.reserve_tfoot_h
+                if sess.p.pages_alike {
+                    for c in mut row.children {
+                        if c.rect.h > cell_room + FIT_SLACK {
+                            let cell_r = c.rect
+                            un_align_and_tighten_cell(mut sess.p, mut c, fonts)
+                            c.rect = cell_r
+                        }
+                    }
+                }
 
                 let page_idx = sess.p.cur_page
                 let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
@@ -16289,31 +16259,14 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 sess.rows_on_page = sess.rows_on_page + 1u64
             }
 
-            let did_rw = false
-            for r in move rest {
-                did_rw = sess_advance_table_page(
-                    mut sess, BreakValue.Auto, sess.repeat_tfoot, .Some(cur_ri + 1u64), mut fonts, images.view_of(),
-                )
-                for c in mut r.children { set_box_slice_edges(mut sess.p, mut c, false, true, r.rect.h) }
-                set_box_slice_edges(mut sess.p, mut r, false, true, r.rect.h)
-                let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
-                let dy = sess.p.page_origin_y() + sess.p.cursor_y - r.rect.y
-                shift_box_tree_pools(mut r, dx, dy, mut sess.p.run_pool, mut sess.p.extras)
-                sess.p.cursor_y = sess.p.cursor_y + r.rect.h + sess.spacing_v
-                sess.emitted_table_h = sess.emitted_table_h + r.rect.h
-                sess.p.page_is_empty = false
-                sess.rows_on_page = 1u64
-                sess.p.push_page_box(sess.p.cur_page, move r)
-            }
-
             if is_forced_break(row_brk_after) {
-                did_rw = sess_advance_table_page(
+                let did_rw = sess_advance_table_page(
                     mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, .Some(cur_ri + 1u64), mut fonts, images.view_of(),
                 )
-            }
-            if did_rw && bi + 1u64 < batch_n {
-                next_ri = cur_ri + 1u64
-                break
+                if did_rw && bi + 1u64 < batch_n {
+                    next_ri = cur_ri + 1u64
+                    break
+                }
             }
             bi += 1u64
         }
