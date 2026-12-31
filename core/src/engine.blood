@@ -280,7 +280,7 @@ priv fn render_dom_impl(
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
-    let to_measure = collect_measured(dom, options.measure)
+    let measured = MeasuredBoxes.of(dom, options.measure_attr)
     let tags = TagTree { nodes: [], lang: "" }
     if options.tagged {
         tags = TagTree.new()
@@ -374,6 +374,7 @@ priv fn render_dom_impl(
         move layout_out.footnotes,
         move layout_out.running_elements,
         move layout_out.running_pages,
+        if has_ptc { measured.clone() } else { std.mem.take(mut measured) },
     )
     // Fixed-point Pass 3 convergence if TOC pagination shifted any anchor's page number between Pass 1 & Pass 2
     if has_ptc && !anchor_maps_equal(target_pages, paged.anchor_pages) {
@@ -416,6 +417,7 @@ priv fn render_dom_impl(
                 move layout_out.footnotes,
                 move layout_out.running_elements,
                 move layout_out.running_pages,
+                move measured,
             )
         }
     }
@@ -456,7 +458,7 @@ priv fn render_dom_impl(
         pdf_bytes: move pdf_bytes
         page_count
         warnings: move warnings
-        measurements: build_measurements(to_measure.view_of(), paged.measured)
+        measurements: paged.measured.results()
     }
 }
 
@@ -487,7 +489,7 @@ pub struct StreamingRenderer {
     priv block_mode: bool = false
     priv fallback_bytes: Vec<u8>
     priv fallback_page_count: u32
-    priv measurements: Vec<Measurement> = []
+    priv measurements: Vec<ElementMeasurement> = []
     priv finish_stage: u8
     priv templates: PageTemplates
 }
@@ -538,10 +540,6 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if !r.options.measure.is_empty() {
-        r.parser.disable_streaming()
-        return
-    }
     let more_rows = if is_table_rows { r.parser.rows_after_batch() } else { 1u32 }
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
@@ -582,6 +580,7 @@ priv fn sr_process_batch(
             r.tags = TagTree.new()
             r.tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
         }
+        let measured = MeasuredBoxes.of(dom, r.options.measure_attr)
         let layout_out = if is_table_rows {
             layout_document_with_pages_streaming_and_cache(
                 move dom,
@@ -649,6 +648,7 @@ priv fn sr_process_batch(
                     move layout_out.footnotes,
                     move layout_out.running_elements,
                     move layout_out.running_pages,
+                    move measured,
                 )
             } else {
                 StreamingPaginatorSession.begin_blocks_with_registries(
@@ -667,6 +667,7 @@ priv fn sr_process_batch(
                     move layout_out.footnotes,
                     move layout_out.running_elements,
                     move layout_out.running_pages,
+                    move measured,
                 )
             }
             if move sess_opt is .Some(sess) {
@@ -705,6 +706,7 @@ priv fn sr_process_batch(
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
             css.more_rows_parent = DOM_NONE
             sess.tag_batch(mut r.tags, mut dom, batch_node_start, css)
+            sess.measure_batch(dom, container_id, batch_node_start)
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -844,6 +846,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     let blk_off = r.parser.streamed_block_offset()
                     sess.style_trailing(mut css, dom, min_nid, r.tbody_id, blk_off)
                     sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    sess.measure_batch(dom, 0u32, min_nid)
                     let ns = std.mem.take(mut css.node_style)
                     let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -859,6 +862,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     let row_off = r.parser.streamed_row_offset()
                     sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
                     sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    sess.measure_batch(dom, 0u32, min_nid)
                     let ns = std.mem.take(mut css.node_style)
                     let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -891,6 +895,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     sess.drain_layout_warnings(mut r.warnings)
                     sess.close_table_and_body_wrapped(move extra_footers, move trailing_levels, mut fonts, mut r.images)
                 }
+                r.measurements = sess.measurements()
                 r.sess = .Some(move sess)
             }
         }

@@ -161,10 +161,9 @@ export interface RenderOptions {
   footerTemplate?: string;
   /**
    * Name of an attribute, for example `'data-measure'`. Every element that has it is measured, and
-   * the result has `measurements`. The pages look the same, but the bytes of the file can differ, as
-   * a measured document isn't streamed.
+   * the result of `renderDetailed` has `measurements`. The PDF stays the same.
    */
-  measure?: string;
+  measureAttr?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
   maxMemoryBytes?: number;
   /** Optional per-render decoder hook for AVIF / lossy WebP data URIs. */
@@ -182,8 +181,8 @@ export interface TopLevelRenderOptions extends RenderOptions {
  * decimals, and don't include CSS transforms on the element or around it. Sizes are those before the print `scale`,
  * so a box is `width * scale` wide on paper. Content is too tall for its box when `scrollHeight` exceeds `clientHeight`.
  */
-export interface Measurement {
-  /** The value of the attribute named by `measure`. */
+export interface ElementMeasurement {
+  /** The value of the attribute named by `measureAttr`. */
   value: string;
   /**
    * The page the element starts on, from 1. `null`, with every length 0, for an element that has no
@@ -215,8 +214,8 @@ export interface RenderDetailedResult {
   renderMs: number;
   bytes: number;
   warnings: string[];
-  /** The elements with the attribute named by `measure`, in document order. Only set with `measure`. */
-  measurements?: Measurement[];
+  /** The elements with the attribute named by `measureAttr`, in document order. Only set with `measureAttr`. */
+  measurements?: ElementMeasurement[];
 }
 
 export const PAGE_SIZES: Readonly<{

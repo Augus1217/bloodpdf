@@ -1203,7 +1203,7 @@ async function main() {
       <div data-m='none "\\ å' style="display:none">x</div>
       <div data-m="next" style="break-before:page;width:10.5px;height:20.25px"></div>`;
     const plain = engine.renderDetailed(html);
-    const { pdf, measurements } = engine.renderDetailed(html, { measure: 'DATA-M' });
+    const { pdf, measurements } = engine.renderDetailed(html, { measureAttr: 'DATA-M' });
     assert.deepEqual(pdf, plain.pdf, 'measuring must not change the PDF');
     assert.ok(!('measurements' in plain) && !('measurements' in engine.renderDetailed(html)), 'measure is per render');
     const row = (value, page, x, y, width, height, clientWidth, clientHeight, scrollWidth, scrollHeight) =>
@@ -1218,15 +1218,22 @@ async function main() {
       row('next', 2, 20, 20, 10.5, 20.25, 10.5, 20.25, 10.5, 20.25),
     ]);
     // The sizes stay those of the layout, which the scale doesn't change.
-    const half = engine.renderDetailed(html, { measure: 'data-m', scale: 0.5 }).measurements;
+    const half = engine.renderDetailed(html, { measureAttr: 'data-m', scale: 0.5 }).measurements;
     assert.deepEqual(half[1], row('cut', 1, 20, 47, 110, 50, 110, 50, 110, 70));
     // A fixed box is on the page as it is in the end, and a box moved out of a table comes before it.
     const moved = `<!DOCTYPE html><style>@page{size:600px 400px;margin:10px}@page wide{margin:30px}body{margin:0}</style>
       <div data-m="fixed" style="position:fixed;top:0;left:0;width:10px;height:10px"></div>
       <section style="page:wide"><table data-m="table"><div data-m="before">x</div><tr><td>y</td></tr></table></section>`;
-    const inOrder = engine.renderDetailed(moved, { measure: 'data-m' }).measurements;
+    const inOrder = engine.renderDetailed(moved, { measureAttr: 'data-m' }).measurements;
     assert.deepEqual(inOrder.map((m) => m.value), ['fixed', 'before', 'table']);
     assert.deepEqual(inOrder[0], row('fixed', 1, 30, 30, 10, 10, 10, 10, 10, 10));
+    // A long document is streamed, also when it is measured.
+    const long = `<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style><body data-m="body">${
+      Array.from({ length: 200 }, (_, i) => `<div data-m="${i}" style="height:20px;overflow:hidden">${box(9, 30)}</div>`).join('')}`;
+    const streamed = engine.renderDetailed(long, { measureAttr: 'data-m' });
+    assert.deepEqual(streamed.pdf, engine.renderDetailed(long).pdf);
+    assert.deepEqual(streamed.measurements[0], row('body', 1, 20, 20, 560, 4000, 560, 4000, 560, 4000));
+    assert.deepEqual(streamed.measurements[200], row('199', 12, 20, 40, 560, 20, 560, 20, 560, 30));
     engine.dispose();
   });
 

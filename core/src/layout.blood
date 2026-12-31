@@ -124,6 +124,7 @@ pub struct LazyTableContext {
     pub late_footnotes: Vec<FootnoteBoxEntry> = []
     pub late_running_elements: Vec<RunningElementEntry> = []
     pub collect_anchor_texts: bool = false
+    measure_attr: str = ""
     pub anchor_texts: Map<str, str> = Map.new()
 }
 
@@ -136,7 +137,7 @@ pub struct RelayoutContext {
     viewport_h: f64
     initial_cb: Rect
     named_page_dims: Vec<(str, f64, f64)>
-    measure: str
+    measure_attr: str
 }
 
 // A running element whose text holds counter(page) or counter(pages), with the
@@ -287,7 +288,7 @@ priv struct LayoutState {
     last_dec_style: Option<(u32, u32)> = .None
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
-    measure: str = ""
+    measure_attr: str = ""
     // Size of the lines of the current block that a clamp leaves out.
     clamped_w: f64 = 0.0
     clamped_h: f64 = 0.0
@@ -1213,28 +1214,28 @@ priv fn resolve_block_final_ch(
 }
 
 @derive(Copy)
-priv struct MarginStrut {
+pub struct MarginStrut {
     pos: f64
     neg: f64
 }
 
-priv fn MarginStrut.zero() -> MarginStrut {
+pub fn MarginStrut.zero() -> MarginStrut {
     MarginStrut { pos: 0.0, neg: 0.0 }
 }
 
-priv fn MarginStrut.from(m: f64) -> MarginStrut {
+pub fn MarginStrut.from(m: f64) -> MarginStrut {
     MarginStrut { pos: std.f64.max(0.0, m), neg: std.f64.min(0.0, m) }
 }
 
-priv fn MarginStrut.append(a: MarginStrut, m: f64) -> MarginStrut {
+pub fn MarginStrut.append(a: MarginStrut, m: f64) -> MarginStrut {
     MarginStrut { pos: std.f64.max(a.pos, m), neg: std.f64.min(a.neg, m) }
 }
 
-priv fn MarginStrut.merge(a: MarginStrut, b: MarginStrut) -> MarginStrut {
+pub fn MarginStrut.merge(a: MarginStrut, b: MarginStrut) -> MarginStrut {
     MarginStrut { pos: std.f64.max(a.pos, b.pos), neg: std.f64.min(a.neg, b.neg) }
 }
 
-priv fn MarginStrut.sum(a: MarginStrut) -> f64 {
+pub fn MarginStrut.sum(a: MarginStrut) -> f64 {
     a.pos + a.neg
 }
 
@@ -2482,9 +2483,9 @@ priv fn string_set_needs_pseudo_text(ops: [StringSetOp]) -> (bool, bool) {
 
 // Notes which element the box belongs to, if it is one to measure.
 priv fn mark_measured(mut state: LayoutState, mut b: LayoutBox, node_id: u32) -> () {
-    if state.measure.is_empty() || node_id == DOM_NONE || state.dom.node_get_attr(node_id, state.measure).is_none() { return }
+    if state.measure_attr.is_empty() || node_id == DOM_NONE || state.dom.node_get_attr(node_id, state.measure_attr).is_none() { return }
     let eidx = box_extra_ensure(mut b, mut state.extras)
-    state.extras[eidx].measured_node = node_id
+    state.extras[eidx].measured = node_id
 }
 
 priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: u32, inherited_href: str) -> () {
@@ -8517,7 +8518,7 @@ priv fn layout_inline_atoms_with_mut_floats(
     let (strut_asc_lead, strut_desc_lead) = blink_leading_space(block_is_ttf, block_lh, block_ascent, block_descent)
     let strut_top = block_ascent + strut_asc_lead
     let strut_bot = block_descent + strut_desc_lead
-    if clamp_truncated && !state.measure.is_empty() {
+    if clamp_truncated && !state.measure_attr.is_empty() {
         for li in total_lines..total_lines_all {
             let (ls, le, hard_brk, line_l, band_w, _, hard_brk_lh) = line_ranges[li]
             let band_l = line_l - container_x
@@ -10734,7 +10735,7 @@ priv fn drain_pending_list(
         }
         if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
             children_boxes.push(move ab)
-        } else if !state.measure.is_empty() {
+        } else if !state.measure_attr.is_empty() {
             state.culled = join_child_bounds(
                 state.culled, ab, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts,
             )
@@ -18238,7 +18239,7 @@ priv fn layout_grid_box_impl(
         mut state, mut fonts, BoxKind.Grid, node_id, sid, pad, border, margin,
         box_w, auto_ch, definite_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
-    if !state.measure.is_empty() && num_cols > 0u64 {
+    if !state.measure_attr.is_empty() && num_cols > 0u64 {
         let eidx = box_extra_ensure(mut res_grid, mut state.extras)
         state.extras[eidx].measured_content = .Some(Rect {
             x: col_x[0]
@@ -22247,6 +22248,7 @@ priv fn lazy_ctx_into_layout_state(
         footnote_counter: lazy.footnote_counter
         footnote_w_inset: lazy.footnote_w_inset
         run_id_offset: lazy.run_id_base
+        measure_attr: std.mem.replace(mut lazy.measure_attr, "")
     }
 }
 
@@ -22299,6 +22301,7 @@ priv fn layout_state_back_to_lazy_ctx(
         drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
     }
     lazy.unresolved = state.unresolved
+    lazy.measure_attr = move state.measure_attr
     lazy.dom = move state.dom
     lazy.warnings = move state.warnings
     lazy.node_style = move state.styled.node_style
@@ -24303,7 +24306,7 @@ priv fn layout_document_impl(
     move target_pages: Map<str, u32> = Map.new(),
     always_return_lazy_ctx: bool = false,
     record_toc_nodes: bool = false,
-    measure: str = "",
+    measure_attr: str = "",
 ) -> LayoutOutput {
     let base_scale = normalize_print_scale(user_scale)
     let body_id = dom_find_body(dom)
@@ -24349,7 +24352,7 @@ priv fn layout_document_impl(
     state.record_toc_nodes = record_toc_nodes
     state.footnote_w_inset = footnote_w_inset
     state.target_pages = move target_pages
-    state.measure = measure.clone()
+    state.measure_attr = std.text.ascii_lower_str(measure_attr)
 
     let root_box = layout_block_box_inner(
         mut state,
@@ -24384,7 +24387,7 @@ priv fn layout_document_impl(
             next.image_cache = move state.image_cache
             next.warnings = move state.warnings
             next.target_pages = move state.target_pages
-            next.measure = move state.measure
+            next.measure_attr = move state.measure_attr
             next.footnote_w_inset = state.footnote_w_inset
             state = move next
             root_box = layout_block_box_inner(
@@ -24510,6 +24513,7 @@ priv fn layout_document_impl(
             footnote_counter: state.footnote_counter
             footnote_w_inset
             collect_anchor_texts: record_toc_nodes
+            measure_attr: move state.measure_attr
         })
     } else if state.record_relayout_nodes {
         relayout_ctx = .Some(RelayoutContext {
@@ -24521,7 +24525,7 @@ priv fn layout_document_impl(
             viewport_h
             initial_cb: state.initial_cb
             named_page_dims: move state.named_page_dims
-            measure: move state.measure
+            measure_attr: move state.measure_attr
         })
     }
 
@@ -24645,7 +24649,7 @@ pub fn relayout_box_at_width(
     state.initial_cb = ctx.initial_cb
     state.named_page_dims = std.mem.take(mut ctx.named_page_dims)
     state.record_relayout_nodes = true
-    state.measure = ctx.measure.clone()
+    state.measure_attr = ctx.measure_attr.clone()
     for i in 0..images.len() {
         state.images.push(images[i].clone())
     }
@@ -24794,7 +24798,7 @@ pub fn layout_document_with_pages_and_cache(
         move target_pages,
         false,
         false,
-        options.measure,
+        options.measure_attr,
     )
 }
 
@@ -24882,6 +24886,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         move target_pages,
         false,
         record_toc_nodes,
+        options.measure_attr,
     )
 }
 
@@ -24919,6 +24924,7 @@ pub fn layout_document_blocks_streaming_and_cache(
         move target_pages,
         true,
         record_toc_nodes,
+        options.measure_attr,
     )
 }
 

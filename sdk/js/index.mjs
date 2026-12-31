@@ -1060,6 +1060,7 @@ export class BloodPdfEngine {
    */
   _readMeasurements(handle) {
     const len = Number(this._e.bloodpdf_measurements_len(handle)) >>> 0;
+    if (len === 0) return [];
     const ptr = this._e.blood_alloc(len, 16) >>> 0;
     if (ptr === 0) throw new BloodPdfError(`Wasm blood_alloc(${len}) failed for measurements`);
     try {
@@ -1521,7 +1522,7 @@ export class BloodPdfEngine {
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
    *   headerTemplate?: string,
    *   footerTemplate?: string,
-   *   measure?: string,
+   *   measureAttr?: string,
    * }} [options]
    * @returns {{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[], measurements?: ReturnType<BloodPdfEngine['_readMeasurements']> }}
    */
@@ -1576,7 +1577,7 @@ export class BloodPdfEngine {
       : [];
     const creationDate = typeof options.creationDate === 'string' ? options.creationDate.trim() : '';
     const lang = typeof options.lang === 'string' ? options.lang.trim() : '';
-    const measure = typeof options.measure === 'string' ? options.measure.trim() : '';
+    const measureAttr = typeof options.measureAttr === 'string' ? options.measureAttr.trim() : '';
 
     // If per-call `options.fonts` are passed, use a dedicated ephemeral handle so
     // persistent fonts registered via `engine.registerFont()` are never clobbered.
@@ -1677,13 +1678,13 @@ export class BloodPdfEngine {
         }
       }
 
-      if (measure) {
-        if (typeof this._e.bloodpdf_set_measure !== 'function') {
-          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure');
+      if (measureAttr) {
+        if (typeof this._e.bloodpdf_set_measure_attr !== 'function') {
+          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr');
         }
-        measureSlice = this._writeString(measure);
+        measureSlice = this._writeString(measureAttr);
         setMeasure = true;
-        this._e.bloodpdf_set_measure(handle, measureSlice.ptr, measureSlice.len);
+        this._e.bloodpdf_set_measure_attr(handle, measureSlice.ptr, measureSlice.len);
       }
 
       let rc;
@@ -1751,7 +1752,7 @@ export class BloodPdfEngine {
       const outLen = Number(this._e.bloodpdf_output_len(handle)) >>> 0;
       const pageCount = Number(this._e.bloodpdf_page_count(handle)) >>> 0;
       const warnings = this._readWarnings(handle);
-      const measurements = measure ? this._readMeasurements(handle) : undefined;
+      const measurements = measureAttr ? this._readMeasurements(handle) : undefined;
 
       let pdf = new Uint8Array(0);
       const OUT_CHUNK = 1 << 20;
@@ -1855,7 +1856,7 @@ export class BloodPdfEngine {
               if (setScale && typeof this._e.bloodpdf_set_scale === 'function') {
                 this._e.bloodpdf_set_scale(handle, 1.0);
               }
-              if (setMeasure) this._e.bloodpdf_set_measure(handle, 0, 0);
+              if (setMeasure) this._e.bloodpdf_set_measure_attr(handle, 0, 0);
             }
             if (addedPerCallAttachments) {
               this._e.bloodpdf_clear_attachments(handle);
