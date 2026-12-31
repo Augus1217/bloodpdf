@@ -37,7 +37,7 @@ pub struct MeasuredBoxes {
 
 // Bounds in layout coordinates.
 @derive(Copy)
-pub struct Extent {
+priv struct Extent {
     left: f64
     top: f64
     right: f64
@@ -60,18 +60,27 @@ priv fn Extent.join(a: Extent, b: Extent) -> Extent {
 /// The elements of the document that have the attribute.
 pub fn MeasuredBoxes.of(dom: DomTree, attr: str) -> MeasuredBoxes {
     let out = MeasuredBoxes {}
-    out.add(dom, attr, 0u32, 0u32)
+    if !attr.is_empty() { out.add_subtree(dom, std.text.ascii_lower_str(attr), 0u32) }
     out
 }
 
-// Adds the elements from `min_id` on that are in `root`, in document order. That isn't the order of
-// the nodes when the parser moves one out of a table.
-pub fn MeasuredBoxes.add(mut m: MeasuredBoxes, dom: DomTree, attr: str, root: u32, min_id: u32) -> () {
+// Adds the elements of a new batch: the nodes from `min_id` on. Older nodes can still link to nodes
+// of an earlier batch, so this starts at every new node with an older parent.
+@inline(never)
+pub fn MeasuredBoxes.add_batch(mut m: MeasuredBoxes, dom: DomTree, attr: str, min_id: u32) -> () {
     if attr.is_empty() { return }
     let name = std.text.ascii_lower_str(attr)
+    for i in min_id..dom.nodes.len().to_u32() {
+        let parent = dom.nodes[i.to_u64()].parent
+        if parent != DOM_NONE && parent < min_id { m.add_subtree(dom, name, i) }
+    }
+}
+
+// In document order, which isn't the order of the nodes when the parser moves one out of a table.
+priv fn MeasuredBoxes.add_subtree(mut m: MeasuredBoxes, dom: DomTree, name: str, root: u32) -> () {
     let id = root
     while id != DOM_NONE {
-        if id >= min_id && dom.nodes[id.to_u64()].kind == NodeKind.Element {
+        if dom.nodes[id.to_u64()].kind == NodeKind.Element {
             if dom.node_get_attr(id, name) is .Some(value) {
                 m.index.insert(id, m.all.len())
                 m.all.push(MeasuredBox { value: value.clone() })
@@ -164,11 +173,14 @@ priv fn measure_boxes(
     fonts: FontRegistry, mut out: MeasuredBoxes, depth: u32, fixed: bool = false,
 ) -> () {
     if depth >= MAX_PAGINATE_DEPTH { return }
-    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured != DOM_NONE {
-        let eidx = b.extra_id.to_u64()
-        if out.index.lookup(extras[eidx].measured) is .Some(i) {
-            // The box can be placed in a later batch, when its node has gone.
-            extras[eidx].measured = i.to_u32()
+    if b.measure_id != BOX_EXTRA_NONE && extras[b.measure_id.to_u64()].measured_node != DOM_NONE {
+        let eidx = b.measure_id.to_u64()
+        // The box can be placed in a later batch, when its node has gone.
+        if extras[eidx].measured == DOM_NONE {
+            if out.index.lookup(extras[eidx].measured_node) is .Some(i) { extras[eidx].measured = i.to_u32() }
+        }
+        let i = extras[eidx].measured.to_u64()
+        if i < out.all.len() {
             // A box that is laid out again for a page of another width gets its new sizes.
             if out.all[i].page.is_none() {
                 out.all[i].fixed = fixed
@@ -250,11 +262,11 @@ priv fn content_extent(
         }
     }
     if depth >= MAX_PAGINATE_DEPTH { return area }
-    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_content is .Some(r) {
+    if b.measure_id != BOX_EXTRA_NONE && extras[b.measure_id.to_u64()].measured_content is .Some(r) {
         let content = Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h })
         if scrolls { area = Extent.join(area, content.grow(pad)) } else if b.kind != BoxKind.Grid { area = Extent.join(area, content) }
     }
-    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_culled is .Some(r) {
+    if b.measure_id != BOX_EXTRA_NONE && extras[b.measure_id.to_u64()].measured_culled is .Some(r) {
         area = Extent.join(area, Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h }))
     }
     let has_lines = b.run_len > 0u16 || has_text_line(b)
@@ -372,26 +384,30 @@ priv fn Extent.shift(e: Extent, dx: f64, dy: f64) -> Extent {
 
 // A box that is still open when its page is written: `<body>`, a table that is streamed, and the boxes
 // around that table. Its size and the reach of its content are added up from the parts that go by.
-pub struct GrowingBox {
+priv struct GrowingBox {
     // As the first batch laid it out, without its children.
     shell: LayoutBox
     has_lines: bool
     avail_h: f64
+    // Its own bottom margin. The one in its edges can hold that of the child that was last so far.
+    margin_bottom: f64
     content: Extent
     // Where the last child in the flow ends, and the margins that follow it.
     end_y: f64
-    strut: MarginStrut
+    margin_pos: f64
+    margin_neg: f64
 }
 
 // `open_child` is the child that is still growing too.
-pub fn GrowingBox.start(
-    b: LayoutBox, open_child: Option<u64>, avail_h: f64,
+priv fn growing_start(
+    b: LayoutBox, open_child: Option<u64>, avail_w: f64, avail_h: f64,
     styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra], fonts: FontRegistry,
 ) -> GrowingBox {
     let shell = empty_box_sid(b.kind, b.style_id)
     shell.rect = Rect { x: b.rect.x, y: b.rect.y, w: b.rect.w, h: 0.0 }
     shell.edges_id = b.edges_id
     shell.extra_id = b.extra_id
+    shell.measure_id = b.measure_id
     shell.run_start = b.run_start
     shell.run_len = b.run_len
     let content = content_extent(shell, styles, edges, runs, extras, fonts, 0u32)
@@ -400,15 +416,17 @@ pub fn GrowingBox.start(
         shell: move shell
         has_lines: b.run_len > 0u16 || has_text_line(b)
         avail_h
+        margin_bottom: resolve_margin(styles.styles[b.style_id.to_u64()], avail_w).bottom
         content
         end_y: b.rect.y + e.border.top + e.padding.top
-        strut: MarginStrut.zero()
+        margin_pos: 0.0
+        margin_neg: 0.0
     }
     for i in 0..b.children.len() {
         let ch = b.children[i]
         // What follows the rows of a table moves with them.
         if open_child is .Some(o) { if i == o || (b.kind == BoxKind.Table && i > o) { continue } }
-        g.join(ch, 0.0, 0.0, styles, edges, runs, extras, fonts)
+        growing_join(mut g, ch, 0.0, 0.0, styles, edges, runs, extras, fonts)
         if child_in_flow(ch, styles) {
             g.flow(ch, ch.rect.y - relative_dy(ch, styles), edges)
         }
@@ -426,7 +444,7 @@ priv fn relative_dy(ch: LayoutBox, styles: StylePool) -> f64 {
     dy
 }
 
-pub fn GrowingBox.join(
+priv fn growing_join(
     mut g: GrowingBox, ch: LayoutBox, dx: f64, dy: f64,
     styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra], fonts: FontRegistry,
 ) -> () {
@@ -436,41 +454,54 @@ pub fn GrowingBox.join(
     }
 }
 
+priv fn GrowingBox.end_at(mut g: GrowingBox, y: f64) -> () {
+    g.end_y = y
+    g.margin_pos = 0.0
+    g.margin_neg = 0.0
+}
+
+// One more margin that collapses with those since `end_y`.
+priv fn GrowingBox.follow_margin(mut g: GrowingBox, m: f64) -> () {
+    g.margin_pos = std.f64.max(g.margin_pos, m)
+    g.margin_neg = std.f64.min(g.margin_neg, m)
+}
+
 // Goes on after a child in the flow whose border box starts at `y`.
 priv fn GrowingBox.flow(mut g: GrowingBox, ch: LayoutBox, y: f64, edges: EdgePool) -> () {
     let m = if ch.kind == BoxKind.TextLine || ch.kind == BoxKind.Anonymous { EdgeValues.zero() } else { box_margin(ch, edges) }
     if ch.rect.h <= 0.0001 && ch.children.is_empty() && ch.run_len == 0u16 {
-        g.strut = g.strut.append(m.top).append(m.bottom)
+        g.follow_margin(m.top)
+        g.follow_margin(m.bottom)
     } else {
-        g.end_y = y + ch.rect.h
-        g.strut = MarginStrut.from(m.bottom)
+        g.end_at(y + ch.rect.h)
+        g.follow_margin(m.bottom)
     }
 }
 
 // Adds the next child of a block container. It is laid out from the left edge of the content.
-pub fn GrowingBox.add(
+priv fn growing_add(
     mut g: GrowingBox, ch: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra], fonts: FontRegistry,
 ) -> () {
     if !child_in_flow(ch, styles) {
-        g.join(ch, 0.0, 0.0, styles, edges, runs, extras, fonts)
+        growing_join(mut g, ch, 0.0, 0.0, styles, edges, runs, extras, fonts)
         return
     }
-    let y = g.end_y + g.strut.append(box_margin(ch, edges).top).sum()
+    let top = box_margin(ch, edges).top
+    let y = g.end_y + std.f64.max(g.margin_pos, top) + std.f64.min(g.margin_neg, top)
     let e = edges.edges[g.shell.edges_id.to_u64()]
     let x = g.shell.rect.x + e.border.left + e.padding.left
-    g.join(ch, x, y - ch.rect.y + relative_dy(ch, styles), styles, edges, runs, extras, fonts)
+    growing_join(mut g, ch, x, y - ch.rect.y + relative_dy(ch, styles), styles, edges, runs, extras, fonts)
     g.flow(ch, y, edges)
 }
 
 // The end of a block container: its height follows from its content.
-pub fn GrowingBox.finish_block(mut g: GrowingBox, is_body: bool, styles: StylePool, edges: EdgePool) -> () {
+priv fn growing_finish_block(mut g: GrowingBox, is_body: bool, styles: StylePool, edges: EdgePool) -> () {
     let st = styles.styles[g.shell.style_id.to_u64()]
     let e = edges.edges[g.shell.edges_id.to_u64()]
     let keeps_margin = is_body || e.padding.bottom > 0.0 || e.border.bottom > 0.0 || st.display == Display.FlowRoot
         || st.overflow != Overflow.Visible || st.float != FloatKind.None
-    let own = MarginStrut.from(e.margin.bottom)
-    if keeps_margin { g.end_y += g.strut.sum() }
-    g.strut = if keeps_margin { own } else { MarginStrut.merge(g.strut, own) }
+    if keeps_margin { g.end_at(g.end_y + g.margin_pos + g.margin_neg) }
+    g.follow_margin(g.margin_bottom)
     let above = e.border.top + e.padding.top
     let insets = above + e.border.bottom + e.padding.bottom
     let cw = g.shell.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right
@@ -479,28 +510,29 @@ pub fn GrowingBox.finish_block(mut g: GrowingBox, is_body: bool, styles: StylePo
 }
 
 // What the content reaches, once all of it is added.
-pub fn GrowingBox.reach(g: GrowingBox, edges: EdgePool) -> Extent {
+priv fn growing_reach(g: GrowingBox, edges: EdgePool) -> Extent {
     Extent.join(g.content, Extent.of(measured_padding_box(g.shell, edges)))
 }
 
 // Goes on after `g`, an open child that has its final height now.
-pub fn GrowingBox.add_closed(mut p: GrowingBox, g: GrowingBox, styles: StylePool, edges: EdgePool, extras: [LayoutExtra]) -> () {
+priv fn growing_add_closed(mut p: GrowingBox, g: GrowingBox, styles: StylePool, edges: EdgePool, extras: [LayoutExtra]) -> () {
     let shown = styles.styles[g.shell.style_id.to_u64()].overflow == Overflow.Visible
-    let reach = extent_with_content(g.shell, if shown { .Some(g.reach(edges)) } else { .None }, styles, edges, extras)
+    let reach = extent_with_content(g.shell, if shown { .Some(growing_reach(g, edges)) } else { .None }, styles, edges, extras)
     if child_area(p.shell, g.shell, reach, p.has_lines, styles, edges, extras) is .Some(r) { p.content = Extent.join(p.content, r) }
     p.end_y = g.shell.rect.y - relative_dy(g.shell, styles) + g.shell.rect.h
-    p.strut = g.strut
+    p.margin_pos = g.margin_pos
+    p.margin_neg = g.margin_neg
 }
 
 priv fn grow_open_boxes(
-    b: LayoutBox, avail_h: f64, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
+    b: LayoutBox, avail_w: f64, avail_h: f64, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
     fonts: FontRegistry, mut out: Vec<GrowingBox>,
 ) -> () {
     let open_child: Option<u64> = for i in 0..b.children.len() {
         let ch = b.children[i]
         if ch.flags == BOX_FLAG_LAZY_TABLE || box_subtree_has_lazy_table(ch, 0u32) { break .Some(i) }
     } else { .None }
-    out.push(GrowingBox.start(b, open_child, avail_h, styles, edges, runs, extras, fonts))
+    out.push(growing_start(b, open_child, avail_w, avail_h, styles, edges, runs, extras, fonts))
     let .Some(i) = open_child else { return }
     if b.kind == BoxKind.Table { return }
     let st = styles.styles[b.style_id.to_u64()]
@@ -508,5 +540,6 @@ priv fn grow_open_boxes(
     let inner_h = if st.height.resolve_opt(avail_h) is .Some(h) {
         clamp_content_height(st, to_content_h(st, h, e.padding, e.border), avail_h, e.padding, e.border)
     } else { -1.0 }
-    grow_open_boxes(b.children[i], inner_h, styles, edges, runs, extras, fonts, mut out)
+    let inner_w = b.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right
+    grow_open_boxes(b.children[i], inner_w, inner_h, styles, edges, runs, extras, fonts, mut out)
 }

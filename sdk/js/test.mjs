@@ -1234,6 +1234,14 @@ async function main() {
     assert.deepEqual(streamed.pdf, engine.renderDetailed(long).pdf);
     assert.deepEqual(streamed.measurements[0], row('body', 1, 20, 20, 560, 4000, 560, 4000, 560, 4000));
     assert.deepEqual(streamed.measurements[200], row('199', 12, 20, 40, 560, 20, 560, 20, 560, 30));
+    // Around the end of a batch, where streaming starts and takes the most stack.
+    for (const n of [127, 128, 129, 256, 257]) {
+      for (const doc of [`<body>${'<div data-m="x">a</div>'.repeat(n)}`, `<body><table>${'<tr data-m="x"><td>a</td><td>b</td></tr>'.repeat(n)}</table>`]) {
+        const { pdf: same, measurements: all } = engine.renderDetailed(doc, { measureAttr: 'data-m' });
+        assert.deepEqual(same, engine.renderDetailed(doc).pdf);
+        assert.ok(all.length === n && all.every((m) => m.page > 0), `${n} elements`);
+      }
+    }
     engine.dispose();
   });
 

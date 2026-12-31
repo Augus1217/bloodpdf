@@ -3308,13 +3308,21 @@ test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embe
 
 test "a streamed document has the measurements and the PDF of one that isn't streamed" {
     let css = "<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:8px}td{padding:3px}</style>"
-    let (blocks, rows): (str, str) = ("", "")
+    let (blocks, rows, plain_rows): (str, str, str) = ("", "", "")
     for i in 0..200u64 {
+        plain_rows.push("<tr><td>a<td>b")
         blocks.push("<div data-m=\"b$i\" style=\"margin:${i % 5u64}px 0;height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>")
         rows.push("<tr data-m=\"r$i\"><td>a<td><div data-m=\"d$i\" style=\"height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>")
     }
     for html in [
         "$css<body data-m=\"body\">$blocks<p data-m=\"none\" hidden>x</p>",
+        // Only one row to measure: the other rows are painted together.
+        "$css<style>table{border-collapse:collapse}td{border:1px solid}</style><body><table><tr data-m=\"one\"><td>a<td>b$plain_rows</table>",
+        // The table was the last child of its wrapper so far, so its margin was the wrapper's too.
+        "$css<body data-m=\"body\"><main data-m=\"main\"><table data-m=\"table\" style=\"margin-bottom:7px\">$plain_rows</table><div>x</div></main>",
+        // What stands between the rows is printed before the table, also when it comes after the first batch.
+        "$css<body><table data-m=\"table\"><tbody><div data-m=\"before\">x</div>$plain_rows</table>",
+        "$css<body><table data-m=\"table\"><tbody>$plain_rows<div data-m=\"before\">x</div>$plain_rows</table>",
         "$css<body data-m=\"body\"><main data-m=\"main\" style=\"padding:9px\"><h1 data-m=\"h\">x</h1><table data-m=\"table\"><thead><tr><th data-m=\"th\">a<th>b<tbody>$rows</table><p data-m=\"after\">x</p></main>",
     ] {
         let opts = RenderOptions.default()
@@ -3324,7 +3332,7 @@ test "a streamed document has the measurements and the PDF of one that isn't str
         assert got.page_count > 5u32 && got.pdf_bytes == plain.pdf_bytes
         let (fonts, images) = (FontRegistry.new(), ImageCache.new())
         let whole = render_dom_impl(parse_html(html), opts.clone(), mut fonts, mut images, true)
-        assert got.measurements.len() > 200u64
+        assert got.measurements.len() > 0u64
         assert measurements_to_json(got.measurements.view_of()) == measurements_to_json(whole.measurements.view_of())
     }
 }
@@ -3346,4 +3354,16 @@ test "a layout can be measured without writing a PDF" {
     let got = measure_layout(move out, move measured, sheet, opts, mut fonts)
     assert got.len() == 2 && got[0].scroll_h == 310.0 && got[1].page == 2u32
     assert measurements_to_json(got.view_of()) == measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
+}
+
+test "a table row that is split between pages is measured as a whole" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:10px}body{margin:0}table{border-spacing:0}td{padding:0}b{display:block;height:60px}</style>
+    <table><tr data-m="row"><td data-m="cell"><div data-m="in"><b>a</b><b>a</b><b>a</b><b>a</b></div></td><td>b</td></tr></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got.len() == 3
+    for m in got { assert m.page == 1u32 && m.rect.y == 10.0 && m.rect.h == 240.0 && m.scroll_h == 240.0 }
 }
