@@ -11740,6 +11740,38 @@ priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched
     w
 }
 
+// A custom property's specified value with the CSS-wide keywords applied (CSS Variables 1 §2.1,
+// CSS Cascade 4 §7.3): `initial` is the guaranteed-invalid value (so var() takes its fallback; the
+// initial value of a registered @property), `inherit` takes the parent's value, and `unset` /
+// `revert` act as `inherit` (custom properties inherit unless registered with inherits: false, then
+// they act as `initial`). Tailwind v4 writes `--tw-gradient-via-stops: initial` and reads it as
+// `var(--tw-gradient-via-stops, <fallback>)`.
+priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: CssNodePropStore, name: str, value: str) -> str {
+    let v = value.trim()
+    let is_initial = std.text.eq_ignore_ascii_case(v, "initial")
+    let is_inherit = std.text.eq_ignore_ascii_case(v, "inherit")
+    let is_unset = std.text.eq_ignore_ascii_case(v, "unset") || std.text.eq_ignore_ascii_case(v, "revert")
+    if !is_initial && !is_inherit && !is_unset {
+        return value.clone()
+    }
+    let def_opt = node_props.prop_defs.lookup(name)
+    let non_inherited = if def_opt is .Some(d) { !d.inherits } else { false }
+    if is_initial || (is_unset && non_inherited) {
+        if def_opt is .Some(d) {
+            if d.has_initial { return d.initial_value.clone() }
+        }
+        return "__css_invalid_var__"
+    }
+    let par = if node_id.to_u64() < tree.nodes.len() { tree.nodes[node_id.to_u64()].parent } else { DOM_NONE }
+    if par == DOM_NONE {
+        if def_opt is .Some(d) {
+            if d.has_initial { return d.initial_value.clone() }
+        }
+        return "__css_invalid_var__"
+    }
+    css_lookup_var_in_chain(tree.nodes, par, node_props, name) ?? "__css_invalid_var__"
+}
+
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -11801,7 +11833,7 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), matched[i].value.clone())
+            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree, node_id, node_props, matched[i].property, matched[i].value))
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
