@@ -2816,3 +2816,168 @@ test "phase1c bordered multi-page container streams pages incrementally with act
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Paragraph 0) Tj")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Paragraph 159) Tj")
 }
+
+test "phase2 nested table inside streamed tbody cells never disables streaming" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 8pt; } table { border-collapse: collapse; width: 100%; } td { border: 0.5pt solid #94a3b8; padding: 2pt; }</style></head><body><table><tbody>")
+    for i in 0..200u64 {
+        b.push_str("<tr><td>Outer ")
+        b.push_u64(i)
+        b.push_str("</td><td><table><tbody><tr><td>InnerA ")
+        b.push_u64(i)
+        b.push_str("</td><td>InnerB</td></tr></tbody></table></td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(Outer 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(InnerA 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Outer 199) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(InnerA 199) Tj")
+}
+
+test "phase2 rowspan groups stream cleanly across batch boundaries with zero fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 8pt; } table { border-collapse: collapse; width: 100%; } td { border: 0.5pt solid #475569; padding: 2pt; }</style></head><body><table><tbody>")
+    // 70 groups x 3 rows = 210 rows (crosses the 128-row batch boundary at row 129!)
+    for g in 0..70u64 {
+        b.push_str("<tr><td rowspan='3'>GRP-")
+        b.push_u64(g)
+        b.push_str("</td><td>SubA</td></tr>")
+        b.push_str("<tr><td>SubB</td></tr>")
+        b.push_str("<tr><td>SubC</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(GRP-0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(GRP-42) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(GRP-69) Tj")
+}
+
+test "phase2 colgroup col tr tbody collapsed borders and visibility collapse stream cleanly" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: 400pt 260pt; margin: 20pt; }
+          body { margin: 0; font-size: 8pt; }
+          table { border-collapse: collapse; width: 100%; position: relative; min-height: 50pt; break-inside: avoid; }
+          tbody { border: 2pt solid #1e293b; }
+          tr { border-bottom: 1pt solid #64748b; }
+          tr.keep { break-after: avoid; }
+          tr.hid { visibility: collapse; }
+          td { padding: 2pt; }
+        </style></head><body><table>
+        <colgroup><col style="background:#e0f2fe; border-right: 1.5pt solid #0284c7"><col></colgroup>
+        <tbody>
+    """)
+    for i in 0..200u64 {
+        if i == 10u64 {
+            b.push_str("<tr class='hid'><td>HIDDEN-ROW</td><td>SKIP</td></tr>")
+        } else if i % 10u64 == 0u64 {
+            b.push_str("<tr class='keep'><td>Keep ")
+            b.push_u64(i)
+            b.push_str("</td><td>Val</td></tr>")
+        } else {
+            b.push_str("<tr><td>Row ")
+            b.push_u64(i)
+            b.push_str("</td><td>Val</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(Keep 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Row 199) Tj")
+    // Collapsed row paints nothing!
+    assert !engine_test_bytes_contains_ascii(pdf, "(HIDDEN-ROW) Tj")
+}
+
+test "phase2 varying @page width rescales streamed percentage-width table without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page :first { size: 400pt 260pt; margin: 20pt 80pt; }
+          @page { size: 400pt 260pt; margin: 20pt 20pt; }
+          body { margin: 0; font-size: 8pt; }
+          table { width: 100%; border-collapse: collapse; }
+          td { border: 0.5pt solid #333; padding: 2pt; }
+        </style></head><body><table><tbody>
+    """)
+    for i in 0..200u64 {
+        b.push_str("<tr><td>Col1-")
+        b.push_u64(i)
+        b.push_str("</td><td>Col2-")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(Col1-0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Col2-199) Tj")
+}
