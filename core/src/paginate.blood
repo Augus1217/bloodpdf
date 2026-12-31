@@ -139,6 +139,12 @@ pub fn cmd_begin_soft_mask(mut cmds: Vec<DrawCommand>, is_alpha: bool, move mask
     cmd_push(mut cmds, DrawCommand.BeginSoftMask { is_alpha, mask_cmds: move mask_cmds })
 }
 
+// SVG masks, and the shadows of text in them, start by saving the state. The other soft masks only hold the lines
+// of text with a clipped background.
+pub fn is_svg_mask(mask_cmds: [DrawCommand]) -> bool {
+    !mask_cmds.is_empty() && mask_cmds[0] is DrawCommand.SaveState
+}
+
 pub fn cmd_end_soft_mask(mut cmds: Vec<DrawCommand>) -> () {
     cmd_push(mut cmds, DrawCommand.EndSoftMask)
 }
@@ -12233,6 +12239,14 @@ priv fn count_shadow_cmds(cmds: [DrawCommand]) -> u64 {
     n
 }
 
+// The shadow of text in a mask: an area that shows through the letters, so that the text isn't there twice.
+priv fn cmd_masked_text_shadow(mut out: Vec<DrawCommand>, run: TextRun, color: Color) -> () {
+    let fs = run.font_size
+    cmd_begin_soft_mask(mut out, true, [DrawCommand.SaveState, DrawCommand.DrawText { run: run.clone() }, DrawCommand.RestoreState])
+    cmd_fill_rect_sharp(mut out, Rect { x: run.x - fs, y: run.y - fs * 2.0, w: run.width + fs * 2.0, h: fs * 3.0 }, color)
+    cmd_end_soft_mask(mut out)
+}
+
 priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, sh_color: Color, max_out: u64) -> Vec<DrawCommand> {
     let out: Vec<DrawCommand> = []
     if sh_color.is_transparent() || max_out < 4u64 { return out }
@@ -12240,8 +12254,19 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
     cmd_save_transform(mut out, Matrix2D.translate(ox, oy))
     let blend_skip_depth: u32 = 0u32
     let text_fill_depth: u32 = 0u32
+    let mask_depth: u32 = 0u32
+    let is_text_clip = false
     for i in 0..src.len() {
+        let was_in_fill = text_fill_depth > 0u32
         text_fill_depth = next_text_fill_depth(src[i], text_fill_depth)
+        if !was_in_fill && text_fill_depth > 0u32 {
+            if mask_depth > 0u32 {
+                if src[i] is DrawCommand.ClipText { runs, .. } {
+                    for run in runs { if out.len() + 3u64 <= limit { cmd_masked_text_shadow(mut out, run, sh_color) } }
+                }
+            }
+            continue
+        }
         if text_fill_depth > 0u32 { continue }
         if blend_skip_depth > 0u32 {
             match src[i] {
@@ -12262,7 +12287,28 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 }
             }
             DrawCommand.SaveState => cmd_save(mut out)
-            DrawCommand.RestoreState => cmd_restore(mut out)
+            DrawCommand.RestoreState => {
+                is_text_clip = false
+                cmd_restore(mut out)
+            }
+            DrawCommand.ClipText { runs, .. } => {
+                if mask_depth > 0u32 {
+                    is_text_clip = true
+                    for run in runs { if out.len() + 3u64 <= limit { cmd_masked_text_shadow(mut out, run, sh_color) } }
+                }
+            }
+            DrawCommand.BeginSoftMask { is_alpha, mask_cmds } => {
+                if mask_depth > 0u32 || is_svg_mask(mask_cmds.view_of()) {
+                    mask_depth += 1u32
+                    cmd_begin_soft_mask(mut out, is_alpha, mask_cmds.clone())
+                }
+            }
+            DrawCommand.EndSoftMask => {
+                if mask_depth > 0u32 {
+                    mask_depth -= 1u32
+                    cmd_end_soft_mask(mut out)
+                }
+            }
             DrawCommand.Transform { matrix } => { if out.len() < limit { cmd_transform(mut out, matrix) } }
             DrawCommand.ClipRect { rect, radii } => {
                 if out.len() < limit {
@@ -12290,6 +12336,7 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
             DrawCommand.FillLinearGradient { rect, radii, .. }
             | DrawCommand.FillRadialGradient { rect, radii, .. }
             | DrawCommand.FillConicGradient { rect, radii, .. } => {
+                if is_text_clip { continue }
                 if out.len() + 18u64 <= limit {
                     emit_gaussian_blur_rect(mut out, rect, radii, sh_color, blur)
                 } else if out.len() < limit {
@@ -12327,7 +12374,9 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 }
             }
             DrawCommand.DrawText { run } => {
-                if out.len() < limit {
+                if mask_depth > 0u32 {
+                    if out.len() + 3u64 <= limit { cmd_masked_text_shadow(mut out, run, sh_color) }
+                } else if out.len() < limit {
                     let r = run.clone()
                     let a = ((r.color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
                     r.color = Color.rgba(sh_color.r, sh_color.g, sh_color.b, a)
