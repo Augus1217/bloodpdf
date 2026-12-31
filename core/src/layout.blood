@@ -16955,6 +16955,7 @@ priv fn layout_grid_box_impl(
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
 
     // A forced height (from inset: 0 / flex: 1), explicit CSS height, or aspect-ratio gives a definite content height.
+    let counts_from_measured = false
     let definite_ch: Option<f64> = if forced_outer_h is .Some(fh) {
         .Some(std.f64.max(0.0, fh - v_chrome))
     } else if s.height.resolve_opt(avail_h) is .Some(hh) {
@@ -16963,6 +16964,7 @@ priv fn layout_grid_box_impl(
         .Some(clamp_content_height(s, to_content_h(s, arh, pad, border), avail_h, pad, border))
     } else if state.in_fitted_item && has_percentage_rows(s) && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 {
         // Rows and gaps that are a percentage count from the height the grid had without them.
+        counts_from_measured = true
         .Some(clamp_content_height(s, g.total, avail_h, pad, border))
     } else {
         .None
@@ -17707,9 +17709,18 @@ priv fn layout_grid_box_impl(
     }
 
     // Percentages in an item count from its rows, once they are known.
-    let keeps_rows = state.in_fitted_item && child_avail_h < 0.0
+    let keeps_rows = state.in_fitted_item && (child_avail_h < 0.0 || counts_from_measured)
     let known_rows: Vec<f64> = if keeps_rows && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 && g.heights.len() == num_rows { g.heights.clone() } else { [] }
     let has_known_rows = !known_rows.is_empty()
+    if has_known_rows && definite_ch.is_some() {
+        for r in 0..num_rows {
+            if grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of()) is .Some(tr) {
+                let (min_k, min_v, min_pct, max_k, max_v, max_pct, _) = grid_track_minmax_spec(tr)
+                if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(most) { known_rows[r] = std.f64.min(known_rows[r], most) }
+                if grid_eval_breadth(min_k, min_v, min_pct, definite_ch) is .Some(least) { known_rows[r] = std.f64.max(known_rows[r], least) }
+            }
+        }
+    }
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let counted_before: Vec<Counted> = []
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
@@ -18060,6 +18071,13 @@ priv fn layout_grid_box_impl(
             if !row_collapsed[r] && !row_is_fr[r] && !row_gl_inf[r] && row_gl[r] > row_h[r] {
                 row_h[r] = row_gl[r]
             }
+        }
+    }
+
+    // The heights of the items can count from these rows, so the rows don't count from the items again.
+    if counts_from_measured && has_known_rows {
+        for r in 0..num_rows {
+            if !row_is_fr[r] && !row_collapsed[r] { row_h[r] = known_rows[r] }
         }
     }
 
