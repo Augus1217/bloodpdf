@@ -748,6 +748,26 @@ priv fn end_page_content(mut cmds: Vec<DrawCommand>, pb: PageBuilder) {
     cmds.push(DrawCommand.RestoreState)
 }
 
+// The left and right sides of the page area, in the coordinates the page
+// content is painted in (before the print scale): text past them is culled.
+// Chrome clips to the page area itself, not to the layout width that is
+// rounded up to whole CSS px. On a page shrunk to fit, the layout is wider
+// than the page area by 1 / print_scale, and content past even that is cut
+// at the page edge. Content above and below the page area belongs to other
+// pages, so the clip is not used vertically.
+priv fn page_side_clip(pb: PageBuilder) -> Rect {
+    if pb.is_blank || pb.print_scale <= 0.0 {
+        return paint_clip_unbounded()
+    }
+    let inset_l = page_bdr_w(pb.spec.border_left) + pb.spec.padding_left
+    let inset_r = page_bdr_w(pb.spec.border_right) + pb.spec.padding_right
+    let x0 = std.f64.max(pb.content_x, pb.margin_left_lu + inset_l)
+    let x1 = std.f64.max(x0, std.f64.min(pb.content_x + pb.content_w, pb.raw_right_x - inset_r))
+    let s = pb.print_scale
+    let far: f64 = 1.0e9
+    Rect { x: pb.content_x + (x0 - pb.content_x) / s, y: -far, w: (x1 - x0) / s, h: 2.0 * far }
+}
+
 // Fixed boxes use page-area coordinates. Include each page's copy in the
 // normal stacking order so positive z-index content can cover it.
 priv fn append_fixed_boxes(
@@ -907,6 +927,7 @@ priv fn emit_box_runs_fast(
     pw: f64,
     ph: f64,
     fonts: FontRegistry,
+    page_clip: Rect,
 ) -> () {
     let rl = b.run_len.to_u64()
     if rl == 0u64 {
@@ -923,9 +944,15 @@ priv fn emit_box_runs_fast(
         } else {
             rc.y
         }
-        if can_paint_color(fonts, rst.font_id.to_u32()) || !enc_pool_run_fast(mut p, r_idx, ph, y_eff) {
+        // Runs that may pass a side of the page area are culled like the painter's runs.
+        let fs = rst.font_size.to_f64()
+        let inside = paint_clip_contains_box(
+            page_clip, rc.x.to_f64() - fs, page_clip.y, rc.x.to_f64() + rc.width.to_f64() + fs, page_clip.y,
+        )
+        if !inside || can_paint_color(fonts, rst.font_id.to_u32()) || !enc_pool_run_fast(mut p, r_idx, ph, y_eff) {
             let run = p.run_pool.materialize(r_idx)
             run.y = y_eff
+            let .Some(run) = cull_run_to_clip(move run, page_clip, fonts) else { continue }
             paint_color_glyphs(fonts, mut run)
             p.stream_cmds.push(DrawCommand.DrawText { run: move run })
             enc_append_cmds(mut p, pw, ph)
@@ -988,6 +1015,7 @@ priv fn paint_plain_table_rows_batch(
     pw: f64,
     ph: f64,
     fonts: FontRegistry,
+    page_clip: Rect,
 ) -> () {
     if !p.stream_cmds.is_empty() {
         enc_append_cmds(mut p, pw, ph)
@@ -1019,7 +1047,7 @@ priv fn paint_plain_table_rows_batch(
         for ri in start_i..end_i {
             let row = boxes[ri]
             if ci >= row.children.len() { continue }
-            emit_box_runs_fast(mut p, row.children[ci], pw, ph, fonts)
+            emit_box_runs_fast(mut p, row.children[ci], pw, ph, fonts, page_clip)
         }
     }
 
@@ -1074,10 +1102,11 @@ priv fn flush_paint_one_box(
     ph: f64,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     paint_box(
         mut p.stream_cmds, move top_b, p.style_pool, p.edge_pool,
-        p.run_pool, mut p.extras, fonts, images,
+        p.run_pool, mut p.extras, fonts, images, page_clip,
     )
     if p.stream_cmds.len() >= 64u64 {
         enc_append_cmds(mut p, pw, ph)
@@ -1182,6 +1211,7 @@ priv fn flush_ready_pages(
         let pw = p.pages[pg_u].spec.width
         let ph = p.pages[pg_u].spec.height
         emit_active_chromes_for_page(mut p, pg_u)
+        let page_clip = page_side_clip(p.pages[pg_u])
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
         let fn_renums = std.mem.take(mut p.pages[pg_u].footnote_renumbers)
         if !fn_renums.is_empty() {
@@ -1213,7 +1243,7 @@ priv fn flush_ready_pages(
             begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg, p.canvas_bg_style_id, p.canvas_bg_extra_id, p.style_pool, p.extras.view_of())
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
-                p.run_pool, mut p.extras, fonts, images,
+                p.run_pool, mut p.extras, fonts, images, page_clip,
             )
             if !fn_boxes.is_empty() {
                 paint_page_footnotes(
@@ -1263,7 +1293,7 @@ priv fn flush_ready_pages(
                             prev_bot = boxes[run_end].rect.y + boxes[run_end].rect.h
                             run_end += 1u64
                         }
-                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts)
+                        paint_plain_table_rows_batch(mut p, boxes.view_of(), bi, run_end, pw, ph, fonts, page_clip)
                         for clr_i in bi..run_end {
                             boxes[clr_i].children = []
                         }
@@ -1272,9 +1302,9 @@ priv fn flush_ready_pages(
                         if !p.stream_cmds.is_empty() {
                             enc_append_cmds(mut p, pw, ph)
                         }
-                        emit_box_runs_fast(mut p, boxes[bi], pw, ph, fonts)
+                        emit_box_runs_fast(mut p, boxes[bi], pw, ph, fonts, page_clip)
                         for ci in 0..boxes[bi].children.len() {
-                            emit_box_runs_fast(mut p, boxes[bi].children[ci], pw, ph, fonts)
+                            emit_box_runs_fast(mut p, boxes[bi].children[ci], pw, ph, fonts, page_clip)
                         }
                         boxes[bi].children = []
                         bi += 1u64
@@ -1289,7 +1319,7 @@ priv fn flush_ready_pages(
                         }
                         paint_children_z_ordered(
                             mut p.stream_cmds, move batch, p.style_pool, p.edge_pool,
-                            p.run_pool, mut p.extras, fonts, images,
+                            p.run_pool, mut p.extras, fonts, images, page_clip,
                         )
                         if p.stream_cmds.len() >= 64u64 {
                             enc_append_cmds(mut p, pw, ph)
@@ -1297,14 +1327,14 @@ priv fn flush_ready_pages(
                         bi = run_end
                     } else {
                         let top_b = std.mem.replace(mut boxes[bi], empty_box_sid(BoxKind.Block, 0u32))
-                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images)
+                        flush_paint_one_box(mut p, move top_b, pw, ph, fonts, images, page_clip)
                         bi += 1u64
                     }
                 }
             } else {
                 paint_children_z_ordered(
                     mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
-                    p.run_pool, mut p.extras, fonts, images,
+                    p.run_pool, mut p.extras, fonts, images, page_clip,
                 )
             }
             if !fn_boxes.is_empty() {
@@ -1848,7 +1878,7 @@ priv fn paint_page_footnotes(
         let dx = tx - fb.rect.x
         let dy = (content_top_y + ty_rel) - fb.rect.y
         shift_box_tree_pools(mut fb, dx, dy, mut run_pool, mut extras)
-        paint_box(mut cmds, fb, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+        paint_box(mut cmds, fb, style_pool, edge_pool, run_pool, mut extras, fonts, images, paint_clip_unbounded())
         pi += 1u64
     }
 }
@@ -3103,7 +3133,7 @@ priv fn Paginator.place_abs_slot(
                 let saved_extras = p.extras.len()
                 paint_box(
                     mut p.stream_cmds, move box, p.style_pool, p.edge_pool,
-                    p.run_pool, mut p.extras, fonts, images,
+                    p.run_pool, mut p.extras, fonts, images, page_side_clip(p.pages[pg_u]),
                 )
                 let fm_idx = p.stream_enc.emit_reusable_form_xobj(
                     mut sw, pw, ph, mut p.stream_cmds, fonts, p.stream_compress,
@@ -11206,6 +11236,7 @@ priv fn run_paint_stack(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let deferred_collapsed: Vec<(Rect, BorderSide, BorderSide, BorderSide, BorderSide)> = []
     let deferred_collapsed_rows: Vec<DeferredCollapsedRow> = []
@@ -11246,7 +11277,7 @@ priv fn run_paint_stack(
                 let clipped_away = for c in hoisted_clips { if is_empty_clip(c) { break true } } else { false }
                 if clipped_away { continue }
                 let hoisted_clip_count: u32 = hoisted_clips.len().to_u32()
-                let box_clip = if clip_stack.is_empty() { paint_clip_unbounded() } else { clip_stack[clip_stack.len() - 1u64] }
+                let box_clip = if clip_stack.is_empty() { page_clip } else { clip_stack[clip_stack.len() - 1u64] }
                 for hci in 0..hoisted_clips.len() {
                     cmds.push(DrawCommand.SaveState)
                     cmds.push(DrawCommand.ClipRect { rect: hoisted_clips[hci].0, radii: hoisted_clips[hci].1 })
@@ -11836,10 +11867,11 @@ priv fn paint_box(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect,
 ) -> () {
     let stack: Vec<PaintTask> = []
     push_stacking_context_tasks(mut stack, [move b], style_pool, edge_pool, extras.view_of(), run_pool, fonts, 0u32)
-    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
 }
 
 priv fn paint_children_z_ordered(
@@ -11851,10 +11883,11 @@ priv fn paint_children_z_ordered(
     mut extras: Vec<LayoutExtra>,
     fonts: FontRegistry,
     images: [DecodedImage],
+    page_clip: Rect = paint_clip_unbounded(),
 ) -> () {
     let stack: Vec<PaintTask> = []
     push_stacking_context_tasks(mut stack, move children, style_pool, edge_pool, extras.view_of(), run_pool, fonts, 0u32)
-    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
 }
 
 // ============================================================================
@@ -12287,7 +12320,7 @@ priv fn paint_margin_boxes_with_running(
                 _ => free_h * 0.5
             }
             shift_box_tree_pools(mut rbox, tx - rbox.rect.x, ty - rbox.rect.y, mut run_pool, mut extras)
-            paint_box(mut cmds, rbox, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+            paint_box(mut cmds, rbox, style_pool, edge_pool, run_pool, mut extras, fonts, images, paint_clip_unbounded())
             run_pool.truncate(saved_runs)
             extras.truncate(saved_extras)
             continue
@@ -12724,7 +12757,8 @@ priv fn paint_single_page_builder(
     if !pb.is_blank {
         append_fixed_boxes(mut pb.boxes, fixed_boxes, pb.content_x, pb.content_y, mut run_pool, mut extras, false)
     }
-    paint_children_z_ordered(mut cmds, std.mem.take(mut pb.boxes), style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    let page_clip = page_side_clip(pb)
+    paint_children_z_ordered(mut cmds, std.mem.take(mut pb.boxes), style_pool, edge_pool, run_pool, mut extras, fonts, images, page_clip)
     if !fn_boxes.is_empty() {
         paint_page_footnotes(
             mut cmds, pb, move fn_boxes, fn_disps.view_of(),
@@ -12936,7 +12970,7 @@ pub fn paginate_document_compressed(
                 let late_abs = std.mem.take(mut built.late_abs_pages[pg_u])
                 paint_children_z_ordered(
                     mut built.stream_cmds, move late_abs, built.style_pool, built.edge_pool,
-                    built.run_pool, mut built.extras, fonts, images,
+                    built.run_pool, mut built.extras, fonts, images, page_side_clip(pb),
                 )
             }
             let eff_str_start = if pb.string_start_override.is_empty() {
@@ -14020,9 +14054,14 @@ priv fn sess_emit_deferred_tocs(
                 sess.p.stream_cmds.truncate(0u64)
                 let saved_runs = sess.p.run_pool.len()
                 let saved_extras = sess.p.extras.len()
+                let toc_clip = if pg_u < sess.p.pages.len() {
+                    page_side_clip(sess.p.pages[pg_u])
+                } else {
+                    paint_clip_unbounded()
+                }
                 paint_box(
                     mut sess.p.stream_cmds, move tb, sess.p.style_pool, sess.p.edge_pool,
-                    sess.p.run_pool, mut sess.p.extras, fonts, images.view_of(),
+                    sess.p.run_pool, mut sess.p.extras, fonts, images.view_of(), toc_clip,
                 )
                 if std.mem.take(mut sess.p.sw) is .Some(sw) {
                     let fm_idx = sess.p.stream_enc.emit_reusable_form_xobj(
@@ -14082,7 +14121,7 @@ priv fn sess_flush_late_positioned(
             let saved_extras = sess.p.extras.len()
             paint_box(
                 mut sess.p.stream_cmds, move fb, sess.p.style_pool, sess.p.edge_pool,
-                sess.p.run_pool, mut sess.p.extras, fonts, images,
+                sess.p.run_pool, mut sess.p.extras, fonts, images, paint_clip_unbounded(),
             )
             if std.mem.take(mut sess.p.sw) is .Some(sw) {
                 let fm_idx = sess.p.stream_enc.emit_reusable_form_xobj(
