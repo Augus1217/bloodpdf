@@ -2270,18 +2270,28 @@ priv fn svg_matrix_inverse(m: Matrix2D) -> Option<Matrix2D> {
     })
 }
 
-// Whether a tile holds only fills that stay inside it, so that it can do without the clip at `cmds[first]`.
-// With many tiles, the clips take most of the memory and of the file.
+// Whether the commands from `first` on are only fills that stay inside their tile.
 priv fn svg_fits_tile(cmds: [DrawCommand], first: u64, m: Matrix2D, w: f64, h: f64) -> bool {
     if m.b != 0.0 || m.c != 0.0 { return false }
     let tile = svg_ops_bbox(svg_transform_ops(svg_build_rect_ops(0.0, 0.0, w, h, 0.0, 0.0).view_of(), m).view_of())
-    for i in (first + 2)..cmds.len() {
+    for i in first..cmds.len() {
         let DrawCommand.DrawPath { path } = cmds[i] else { return false }
         if path.stroke_color.is_some() || path.stroke_gradient.is_some() || path.stroke_radial_gradient.is_some() { return false }
         let b = svg_ops_bbox(path.ops.view_of())
         if b.x < tile.x - 1.0e-6 || b.y < tile.y - 1.0e-6 || b.x + b.w > tile.x + tile.w + 1.0e-6 || b.y + b.h > tile.y + tile.h + 1.0e-6 { return false }
     }
     true
+}
+
+// Ends the clip around a tile, or drops it when nothing reaches out of the tile. With many tiles, the clips take
+// most of the memory. Not inlined, since patterns inside each other need the stack.
+@inline(never)
+priv fn svg_end_tile_clip(mut cmds: Vec<DrawCommand>, first: u64, m: Matrix2D, w: f64, h: f64) {
+    if svg_fits_tile(cmds.view_of(), first + 2, m, w, h) {
+        for _ in 0..2 { let _ = cmds.remove(first) ?? DrawCommand.SaveState }
+    } else {
+        cmds.push(DrawCommand.RestoreState)
+    }
 }
 
 priv fn svg_render_pattern_fill(
@@ -2467,12 +2477,7 @@ priv fn svg_render_pattern_fill(
                 child = dom.nodes[child.to_u64()].next_sibling
             }
             if clip_tile {
-                if svg_fits_tile(cmds.view_of(), first, tile_ctm, pw, ph) {
-                    let _ = cmds.remove(first) ?? DrawCommand.SaveState
-                    let _ = cmds.remove(first) ?? DrawCommand.SaveState
-                } else {
-                    cmds.push(DrawCommand.RestoreState)
-                }
+                svg_end_tile_clip(mut cmds, first, tile_ctm, pw, ph)
             }
             ix += 1
         }
