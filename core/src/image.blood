@@ -123,20 +123,6 @@ priv fn img_percent_decode_bytes_lenient(s: str) -> Vec<u8> {
     out.into_vec()
 }
 
-priv fn img_ascii_lower_str(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    for i in 0..n {
-        let b = s.byte(i)
-        if b >= 65 && b <= 90 {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.into_str_lossy()
-}
-
 // ============================================================================
 // Data-URI Parser
 // ============================================================================
@@ -154,8 +140,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     if trimmed.len() < 5 {
         fail PdfError { message: "invalid data URI: too short" }
     }
-    let prefix = img_ascii_lower_str(trimmed[0..5])
-    if prefix != "data:" {
+    if !std.text.eq_ignore_ascii_case(trimmed[0..5], "data:") {
         fail PdfError { message: "URI does not start with data:" }
     }
     let comma_idx: u64 = 0
@@ -171,7 +156,7 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
         fail PdfError { message: "invalid data URI: missing comma separator" }
     }
 
-    let meta_raw = img_ascii_lower_str(trimmed[5..comma_idx])
+    let meta_raw = std.text.ascii_lower_str(trimmed[5..comma_idx].clone())
     let payload_str = trimmed[comma_idx + 1..trimmed.len()]
 
     let is_base64 = false
@@ -228,21 +213,27 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
     DataUriPayload.Raw { mime, bytes: raw_bytes }
 }
 
+priv fn img_sniff_format(b: [u8]) -> u8 {
+    let n = b.len()
+    if n >= 8 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 { 1u8 }
+    else if n >= 3 && b[0] == 0xFF && b[1] == 0xD8 { 2u8 }
+    else if n >= 54 && b[0] == 66 && b[1] == 77 { 3u8 }
+    else if n >= 14 && b[0] == 71 && b[1] == 73 && b[2] == 70 && b[3] == 56 { 4u8 }
+    else { 0u8 }
+}
+
 priv fn img_sniff_is_raster(b: [u8]) -> bool {
-    (b.len() >= 8 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71)
-        || (b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8)
-        || (b.len() >= 54 && b[0] == 66 && b[1] == 77)
-        || (b.len() >= 14 && b[0] == 71 && b[1] == 73 && b[2] == 70 && b[3] == 56)
+    img_sniff_format(b) != 0u8
 }
 
 // `decode_image_bytes` for bytes the caller gives up: a PNG's zlib stream or a JPEG then stays in
 // their buffer instead of a copy.
 priv fn decode_image_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
-    let n = bytes.len()
-    if n >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 {
+    let fmt = img_sniff_format(bytes.view_of())
+    if fmt == 1u8 {
         return decode_png_owned(id, move bytes, allow_passthrough)?
     }
-    if n >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+    if fmt == 2u8 {
         let img = decode_jpeg_impl(id, bytes.view_of(), false)?
         img.data = move bytes
         return img
@@ -251,19 +242,13 @@ priv fn decode_image_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool
 }
 
 pub fn decode_image_bytes(id: u32, bytes: [u8], allow_passthrough: bool) -> DecodedImage fails { PdfError } {
-    if bytes.len() >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 {
-        return decode_png_impl(id, bytes, allow_passthrough)?
+    match img_sniff_format(bytes) {
+        1u8 => decode_png_impl(id, bytes, allow_passthrough)?
+        2u8 => decode_jpeg(id, bytes)?
+        3u8 => decode_bmp(id, bytes)?
+        4u8 => decode_gif(id, bytes)?
+        _ => fail PdfError { message: "unsupported image format" }
     }
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        return decode_jpeg(id, bytes)?
-    }
-    if bytes.len() >= 54 && bytes[0] == 66 && bytes[1] == 77 {
-        return decode_bmp(id, bytes)?
-    }
-    if bytes.len() >= 14 && bytes[0] == 71 && bytes[1] == 73 && bytes[2] == 70 && bytes[3] == 56 {
-        return decode_gif(id, bytes)?
-    }
-    fail PdfError { message: "unsupported image format" }
 }
 
 pub fn decode_image_data_uri(id: u32, uri: str) -> DecodedImage fails { PdfError } {
@@ -504,25 +489,15 @@ priv fn png_write_pixel(
     }
 }
 
-priv fn adam7_x_start(pass: u64) -> u64 {
-    if pass == 0 { 0 } else if pass == 1 { 4 } else if pass == 2 { 0 }
-    else if pass == 3 { 2 } else if pass == 4 { 0 } else if pass == 5 { 1 } else { 0 }
-}
+priv const ADAM7_X0: [u8; 7] = [0, 4, 0, 2, 0, 1, 0]
+priv const ADAM7_Y0: [u8; 7] = [0, 0, 4, 0, 2, 0, 1]
+priv const ADAM7_XS: [u8; 7] = [8, 8, 4, 4, 2, 2, 1]
+priv const ADAM7_YS: [u8; 7] = [8, 8, 8, 4, 4, 2, 2]
 
-priv fn adam7_y_start(pass: u64) -> u64 {
-    if pass == 0 { 0 } else if pass == 1 { 0 } else if pass == 2 { 4 }
-    else if pass == 3 { 0 } else if pass == 4 { 2 } else if pass == 5 { 0 } else { 1 }
-}
-
-priv fn adam7_x_step(pass: u64) -> u64 {
-    if pass == 0 { 8 } else if pass == 1 { 8 } else if pass == 2 { 4 }
-    else if pass == 3 { 4 } else if pass == 4 { 2 } else if pass == 5 { 2 } else { 1 }
-}
-
-priv fn adam7_y_step(pass: u64) -> u64 {
-    if pass == 0 { 8 } else if pass == 1 { 8 } else if pass == 2 { 8 }
-    else if pass == 3 { 4 } else if pass == 4 { 4 } else if pass == 5 { 2 } else { 2 }
-}
+priv fn adam7_x_start(pass: u64) -> u64 { ADAM7_X0[pass].to_u64() }
+priv fn adam7_y_start(pass: u64) -> u64 { ADAM7_Y0[pass].to_u64() }
+priv fn adam7_x_step(pass: u64) -> u64 { ADAM7_XS[pass].to_u64() }
+priv fn adam7_y_step(pass: u64) -> u64 { ADAM7_YS[pass].to_u64() }
 
 priv fn img_pow_01(x: f64, exp: f64) -> f64 {
     if x <= 0.0 {
@@ -1228,6 +1203,9 @@ pub fn decode_bmp(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
 // Compact Pure-Blood Static GIF Decoder (GIF87a/89a + LZW + Transparency)
 // ============================================================================
 
+priv const GIF_P_STARTS: [u8; 4] = [0, 4, 2, 1]
+priv const GIF_P_STEPS: [u8; 4] = [8, 8, 4, 2]
+
 pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
     if bytes.len() < 14 || bytes[0] != 71 || bytes[1] != 73 || bytes[2] != 70 || bytes[3] != 56 {
         fail PdfError { message: "invalid GIF header" }
@@ -1370,11 +1348,9 @@ pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
         let any_trans = false
         let src_y: u64 = 0
         let passes: u64 = if interlaced { 4 } else { 1 }
-        let p_starts: [u64; 4] = [0, 4, 2, 1]
-        let p_steps: [u64; 4] = [8, 8, 4, 2]
         for pass in 0..passes {
-            let dy = if interlaced { p_starts[pass] } else { 0 }
-            let step = if interlaced { p_steps[pass] } else { 1 }
+            let dy = if interlaced { GIF_P_STARTS[pass].to_u64() } else { 0 }
+            let step = if interlaced { GIF_P_STEPS[pass].to_u64() } else { 1 }
             while dy < h64 && src_y < h64 {
                 for x in 0..w64 {
                     let ci = idx_out[src_y * w64 + x]
@@ -1732,7 +1708,7 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     }
     let trimmed = src.trim()
     if trimmed.len() < 5 { return .None }
-    if img_ascii_lower_str(trimmed[0..5]) != "data:" { return .None }
+    if !std.text.eq_ignore_ascii_case(trimmed[0..5], "data:") { return .None }
 
     let uri_h = img_fnv1a_str(trimmed)
     let uri_len = trimmed.len()
@@ -1765,7 +1741,7 @@ pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayloa
     }
     let trimmed = src.trim()
     if trimmed.len() < 5 { return .None }
-    if img_ascii_lower_str(trimmed[0..5]) != "data:" { return .None }
+    if !std.text.eq_ignore_ascii_case(trimmed[0..5], "data:") { return .None }
 
     let uri_h = img_fnv1a_str(trimmed)
     if img_cache_lookup_uri(c, uri_h, trimmed, 0u32) is .Some(hit) {
@@ -1921,6 +1897,17 @@ priv fn jpeg_idct_8x8(coeff: [i32; 64], cos_tab: [f64; 64]) -> [f64; 64] {
     out
 }
 
+priv const JPEG_ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+]
+
 /// Pure-Blood baseline SOF0/SOF1 8-bit JPEG decoder returning (width, height, rgb_bytes).
 /// Returns `.None` for progressive/CMYK/non-8-bit JPEGs or oversized dimensions.
 pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -1928,9 +1915,9 @@ pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
     if n < 16u64 || raw[0] != 0xFFu8 || raw[1] != 0xD8u8 {
         return .None
     }
-    let qt: Vec<[i32; 64]> = [[0i32; 64], [0i32; 64], [0i32; 64], [0i32; 64]]
-    let dc_tabs: Vec<JpegHuffTable> = [jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty()]
-    let ac_tabs: Vec<JpegHuffTable> = [jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty()]
+    let qt: [i32; 256] = [0i32; 256]
+    let dc_tabs: [JpegHuffTable; 4] = [jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty()]
+    let ac_tabs: [JpegHuffTable; 4] = [jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty(), jpeg_huff_empty()]
 
     let img_w: u32 = 0u32
     let img_h: u32 = 0u32
@@ -1998,24 +1985,18 @@ pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
                 p += 1u64
                 let pq = pq_tq >> 4u8
                 let tq = (pq_tq & 0x0Fu8).to_u64()
-                if tq >= 4u64 { return .None }
-                if pq == 0u8 {
-                    if p + 64u64 > seg_end { return .None }
-                    let qarr: [i32; 64] = [0i32; 64]
-                    for k in 0u64..64u64 { qarr[k] = raw[p + k].to_i32() }
-                    qt[tq] = qarr
-                    p += 64u64
-                } else if pq == 1u8 {
-                    if p + 128u64 > seg_end { return .None }
-                    let qarr: [i32; 64] = [0i32; 64]
-                    for k in 0u64..64u64 {
-                        qarr[k] = ((raw[p + k * 2u64].to_i32() << 8i32) | raw[p + k * 2u64 + 1u64].to_i32())
+                if tq >= 4u64 || pq > 1u8 { return .None }
+                let step = if pq == 0u8 { 1u64 } else { 2u64 }
+                if p + 64u64 * step > seg_end { return .None }
+                let qbase = tq * 64u64
+                for k in 0u64..64u64 {
+                    qt[qbase + k] = if pq == 0u8 {
+                        raw[p + k].to_i32()
+                    } else {
+                        ((raw[p + k * 2u64].to_i32() << 8i32) | raw[p + k * 2u64 + 1u64].to_i32())
                     }
-                    qt[tq] = qarr
-                    p += 128u64
-                } else {
-                    return .None
                 }
+                p += 64u64 * step
             }
         } else if marker == 0xC4u8 {
             let p = seg_start
@@ -2095,33 +2076,19 @@ pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mcus_x = (img_w.to_u64() + mcu_w - 1u64) / mcu_w
     let mcus_y = (img_h.to_u64() + mcu_h - 1u64) / mcu_h
 
-    let zigzag: [u64; 64] = [
-        0, 1, 8, 16, 9, 2, 3, 10,
-        17, 24, 32, 25, 18, 11, 4, 5,
-        12, 19, 26, 33, 40, 48, 41, 34,
-        27, 20, 13, 6, 7, 14, 21, 28,
-        35, 42, 49, 56, 57, 50, 43, 36,
-        29, 22, 15, 23, 30, 37, 44, 51,
-        58, 59, 52, 45, 38, 31, 39, 46,
-        53, 60, 61, 54, 47, 55, 62, 63
-    ]
     let cos_tab = jpeg_build_idct_cos()
-    let rgb = Vec.with_capacity<u8>(img_w.to_u64() * img_h.to_u64() * 3u64)
-    for _ in 0u64..(img_w.to_u64() * img_h.to_u64() * 3u64) { rgb.push(0u8) }
+    let rgb = Vec.filled<u8>(img_w.to_u64() * img_h.to_u64() * 3u64, 0u8)
 
     let br = JpegBitReader { pos: sos_pos, bit_buf: 0u32, bit_cnt: 0u32, eof: false }
     let dc_pred: [i32; 4] = [0i32; 4]
     let mcu_count: u32 = 0u32
 
     // Pre-allocate component plane buffers for one MCU (up to 4x4 = 16 blocks per component)
-    let c0_buf: Vec<f64> = Vec.with_capacity<f64>(comp_hs[0] * comp_vs[0] * 64u64)
-    for _ in 0u64..(comp_hs[0] * comp_vs[0] * 64u64) { c0_buf.push(0.0) }
+    let c0_buf = Vec.filled<f64>(comp_hs[0] * comp_vs[0] * 64u64, 0.0)
     let c1_len = if ncomp > 1u64 { comp_hs[1] * comp_vs[1] * 64u64 } else { 1u64 }
-    let c1_buf: Vec<f64> = Vec.with_capacity<f64>(c1_len)
-    for _ in 0u64..c1_len { c1_buf.push(128.0) }
+    let c1_buf = Vec.filled<f64>(c1_len, 128.0)
     let c2_len = if ncomp > 2u64 { comp_hs[2] * comp_vs[2] * 64u64 } else { 1u64 }
-    let c2_buf: Vec<f64> = Vec.with_capacity<f64>(c2_len)
-    for _ in 0u64..c2_len { c2_buf.push(128.0) }
+    let c2_buf = Vec.filled<f64>(c2_len, 128.0)
 
     for my in 0u64..mcus_y {
         for mx in 0u64..mcus_x {
@@ -2139,7 +2106,7 @@ pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
             for ci in 0u64..ncomp {
                 let hs = comp_hs[ci]
                 let vs = comp_vs[ci]
-                let qtab = qt[comp_qt[ci]]
+                let qbase = comp_qt[ci] * 64u64
                 for bv in 0u64..vs {
                     for bh in 0u64..hs {
                         let coeff: [i32; 64] = [0i32; 64]
@@ -2148,7 +2115,7 @@ pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
                             jpeg_extend(jpeg_read_bits(raw, mut br, dc_s), dc_s)
                         } else { 0i32 }
                         dc_pred[ci] += dc_diff
-                        coeff[0] = dc_pred[ci] * qtab[0]
+                        coeff[0] = dc_pred[ci] * qt[qbase]
                         let k: u64 = 1u64
                         while k < 64u64 {
                             let rs = jpeg_huff_decode(raw, mut br, ac_tabs[comp_ac[ci]])
@@ -2164,7 +2131,7 @@ pub fn decode_baseline_jpeg_rgb(raw: [u8]) -> Option<(u32, u32, Vec<u8>)> {
                                 k += r
                                 if k >= 64u64 { break }
                                 let ac_val = jpeg_extend(jpeg_read_bits(raw, mut br, s), s)
-                                coeff[zigzag[k]] = ac_val * qtab[k]
+                                coeff[JPEG_ZIGZAG[k].to_u64()] = ac_val * qt[qbase + k]
                                 k += 1u64
                             }
                         }
@@ -2239,64 +2206,97 @@ pub fn has_css_color_filter(filters: [FilterOp]) -> bool {
     false
 }
 
-priv fn img_apply_filter_rgb_f64(r: f64, g: f64, b: f64, op: FilterOp) -> (f64, f64, f64) {
-    match op {
-        FilterOp.Grayscale { amount } => {
-            let s = 1.0 - std.f64.clamp(amount, 0.0, 1.0)
-            (
-                std.f64.clamp((0.2126 + 0.7874 * s) * r + (0.7152 - 0.7152 * s) * g + (0.0722 - 0.0722 * s) * b, 0.0, 1.0),
-                std.f64.clamp((0.2126 - 0.2126 * s) * r + (0.7152 + 0.2848 * s) * g + (0.0722 - 0.0722 * s) * b, 0.0, 1.0),
-                std.f64.clamp((0.2126 - 0.2126 * s) * r + (0.7152 - 0.7152 * s) * g + (0.0722 + 0.9278 * s) * b, 0.0, 1.0),
-            )
+priv fn img_push_filter_mat(
+    mut out: Vec<f64>,
+    m00: f64, m01: f64, m02: f64, b0: f64,
+    m10: f64, m11: f64, m12: f64, b1: f64,
+    m20: f64, m21: f64, m22: f64, b2: f64,
+) {
+    out.push(m00); out.push(m01); out.push(m02); out.push(b0)
+    out.push(m10); out.push(m11); out.push(m12); out.push(b1)
+    out.push(m20); out.push(m21); out.push(m22); out.push(b2)
+}
+
+priv fn img_push_sat_mat(mut out: Vec<f64>, s: f64) {
+    img_push_filter_mat(mut out,
+        0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0.0,
+        0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0.0,
+        0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0.0)
+}
+
+priv fn img_push_diag_mat(mut out: Vec<f64>, k: f64, t: f64) {
+    img_push_filter_mat(mut out, k, 0.0, 0.0, t, 0.0, k, 0.0, t, 0.0, 0.0, k, t)
+}
+
+priv fn img_build_color_filter_mats(filters: [FilterOp]) -> Vec<f64> {
+    let mats: Vec<f64> = []
+    for i in 0..filters.len() {
+        match filters[i] {
+            FilterOp.Grayscale { amount } => img_push_sat_mat(mut mats, 1.0 - std.f64.clamp(amount, 0.0, 1.0))
+            FilterOp.Saturate { amount } => img_push_sat_mat(mut mats, std.f64.max(0.0, amount))
+            FilterOp.Sepia { amount } => {
+                let s = 1.0 - std.f64.clamp(amount, 0.0, 1.0)
+                img_push_filter_mat(mut mats,
+                    0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0.0,
+                    0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0.0,
+                    0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0.0)
+            }
+            FilterOp.Invert { amount } => {
+                let a = std.f64.clamp(amount, 0.0, 1.0)
+                img_push_diag_mat(mut mats, 1.0 - 2.0 * a, a)
+            }
+            FilterOp.Brightness { amount } => img_push_diag_mat(mut mats, std.f64.max(0.0, amount), 0.0)
+            FilterOp.Contrast { amount } => {
+                let a = std.f64.max(0.0, amount)
+                img_push_diag_mat(mut mats, a, 0.5 - 0.5 * a)
+            }
+            FilterOp.HueRotate { deg } => {
+                let rad = deg * (std.f64.PI / 180.0)
+                let cs = std.f64.cos(rad)
+                let sn = std.f64.sin(rad)
+                img_push_filter_mat(mut mats,
+                    0.213 + cs * 0.787 - sn * 0.213, 0.715 - cs * 0.715 - sn * 0.715, 0.072 - cs * 0.072 + sn * 0.928, 0.0,
+                    0.213 - cs * 0.213 + sn * 0.143, 0.715 + cs * 0.285 + sn * 0.140, 0.072 - cs * 0.072 - sn * 0.283, 0.0,
+                    0.213 - cs * 0.213 - sn * 0.787, 0.715 - cs * 0.715 + sn * 0.715, 0.072 + cs * 0.928 + sn * 0.072, 0.0)
+            }
+            _ => {}
         }
-        FilterOp.Saturate { amount } => {
-            let s = std.f64.max(0.0, amount)
-            (
-                std.f64.clamp((0.2126 + 0.7874 * s) * r + (0.7152 - 0.7152 * s) * g + (0.0722 - 0.0722 * s) * b, 0.0, 1.0),
-                std.f64.clamp((0.2126 - 0.2126 * s) * r + (0.7152 + 0.2848 * s) * g + (0.0722 - 0.0722 * s) * b, 0.0, 1.0),
-                std.f64.clamp((0.2126 - 0.2126 * s) * r + (0.7152 - 0.7152 * s) * g + (0.0722 + 0.9278 * s) * b, 0.0, 1.0),
-            )
-        }
-        FilterOp.Sepia { amount } => {
-            let s = 1.0 - std.f64.clamp(amount, 0.0, 1.0)
-            (
-                std.f64.clamp((0.393 + 0.607 * s) * r + (0.769 - 0.769 * s) * g + (0.189 - 0.189 * s) * b, 0.0, 1.0),
-                std.f64.clamp((0.349 - 0.349 * s) * r + (0.686 + 0.314 * s) * g + (0.168 - 0.168 * s) * b, 0.0, 1.0),
-                std.f64.clamp((0.272 - 0.272 * s) * r + (0.534 - 0.534 * s) * g + (0.131 + 0.869 * s) * b, 0.0, 1.0),
-            )
-        }
-        FilterOp.Invert { amount } => {
-            let a = std.f64.clamp(amount, 0.0, 1.0)
-            (
-                std.f64.clamp(r * (1.0 - 2.0 * a) + a, 0.0, 1.0),
-                std.f64.clamp(g * (1.0 - 2.0 * a) + a, 0.0, 1.0),
-                std.f64.clamp(b * (1.0 - 2.0 * a) + a, 0.0, 1.0),
-            )
-        }
-        FilterOp.Brightness { amount } => {
-            let a = std.f64.max(0.0, amount)
-            (std.f64.clamp(r * a, 0.0, 1.0), std.f64.clamp(g * a, 0.0, 1.0), std.f64.clamp(b * a, 0.0, 1.0))
-        }
-        FilterOp.Contrast { amount } => {
-            let a = std.f64.max(0.0, amount)
-            (
-                std.f64.clamp((r - 0.5) * a + 0.5, 0.0, 1.0),
-                std.f64.clamp((g - 0.5) * a + 0.5, 0.0, 1.0),
-                std.f64.clamp((b - 0.5) * a + 0.5, 0.0, 1.0),
-            )
-        }
-        FilterOp.HueRotate { deg } => {
-            let rad = deg * (std.f64.PI / 180.0)
-            let cs = std.f64.cos(rad)
-            let sn = std.f64.sin(rad)
-            (
-                std.f64.clamp((0.213 + cs * 0.787 - sn * 0.213) * r + (0.715 - cs * 0.715 - sn * 0.715) * g + (0.072 - cs * 0.072 + sn * 0.928) * b, 0.0, 1.0),
-                std.f64.clamp((0.213 - cs * 0.213 + sn * 0.143) * r + (0.715 + cs * 0.285 + sn * 0.140) * g + (0.072 - cs * 0.072 - sn * 0.283) * b, 0.0, 1.0),
-                std.f64.clamp((0.213 - cs * 0.213 - sn * 0.787) * r + (0.715 - cs * 0.715 + sn * 0.715) * g + (0.072 + cs * 0.928 + sn * 0.072) * b, 0.0, 1.0),
-            )
-        }
-        _ => (r, g, b)
     }
+    mats
+}
+
+priv fn img_unpack_8bit_png(src: DecodedImage, npix: u64, bpp: u64) -> Option<Vec<u8>> {
+    let row_bytes = src.width.to_u64() * bpp
+    let raw_opt: Option<Vec<u8>> = if src.data_is_flate {
+        try { .Some(zlib_decompress_bounded(src.data.view_of(), npix * bpp + src.height.to_u64() + 64u64)?) }
+        catch { PdfError { .. } => .None }
+    } else {
+        .Some(src.data.clone())
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let unpacked: Vec<u8> = if src.png_predictor >= 10u8 {
+        if raw.len() < src.height.to_u64() * (row_bytes + 1u64) {
+            return .None
+        }
+        let flat = Vec.with_capacity<u8>(src.height.to_u64() * row_bytes)
+        let prev = Vec.filled<u8>(row_bytes, 0u8)
+        let cur = Vec.filled<u8>(row_bytes, 0u8)
+        for y in 0u64..src.height.to_u64() {
+            let row_start = y * (row_bytes + 1u64)
+            let ok = try {
+                png_unfilter_scanline(raw[row_start], raw.view_of(), row_start + 1u64, prev.view_of(), y > 0u64, row_bytes, bpp, mut cur)?
+                true
+            } catch { PdfError { .. } => false }
+            if !ok { return .None }
+            flat.push_bytes(cur.view_of())
+            cur = std.mem.replace(mut prev, move cur)
+        }
+        flat
+    } else {
+        raw
+    }
+    if unpacked.len() < npix * bpp { return .None }
+    .Some(move unpacked)
 }
 
 /// Apply W3C/Skia Rec.709 sRGB CSS color filter matrices directly to decoded raster RGB pixels.
@@ -2306,9 +2306,9 @@ pub fn apply_css_color_filters_to_decoded_image(
     filters: [FilterOp],
     new_id: u32,
 ) -> Option<DecodedImage> {
-    if !has_css_color_filter(filters) || src.width == 0u32 || src.height == 0u32 {
-        return .None
-    }
+    if src.width == 0u32 || src.height == 0u32 { return .None }
+    let mats = img_build_color_filter_mats(filters)
+    if mats.is_empty() { return .None }
     let npix = src.width.to_u64() * src.height.to_u64()
     if npix == 0u64 || npix > 4194304u64 { return .None }
     let rgb_opt: Option<Vec<u8>> = if src.format == ImageFormat.Jpeg {
@@ -2320,42 +2320,8 @@ pub fn apply_css_color_filters_to_decoded_image(
     } else if src.format == ImageFormat.Png && src.bits_per_component == 8u8 && src.palette.is_empty()
         && (src.color_space == ImageColorSpace.DeviceRGB || src.color_space == ImageColorSpace.DeviceGray)
     {
-        let raw_opt: Option<Vec<u8>> = if src.data_is_flate {
-            try { .Some(zlib_decompress_bounded(src.data.view_of(), npix * 4u64 + src.height.to_u64() + 64u64)?) }
-            catch { PdfError { .. } => .None }
-        } else {
-            .Some(src.data.clone())
-        }
-        if raw_opt is .Some(raw) {
-            let bpp: u64 = if src.color_space == ImageColorSpace.DeviceRGB { 3u64 } else { 1u64 }
-            let row_bytes = src.width.to_u64() * bpp
-            let unpacked: Vec<u8> = if src.png_predictor >= 10u8 {
-                if raw.len() < src.height.to_u64() * (row_bytes + 1u64) {
-                    return .None
-                }
-                let flat = Vec.with_capacity<u8>(src.height.to_u64() * row_bytes)
-                let prev = Vec.with_capacity<u8>(row_bytes)
-                let cur = Vec.with_capacity<u8>(row_bytes)
-                for _ in 0u64..row_bytes { prev.push(0u8); cur.push(0u8) }
-                for y in 0u64..src.height.to_u64() {
-                    let row_start = y * (row_bytes + 1u64)
-                    let ftype = raw[row_start]
-                    let ok = try {
-                        png_unfilter_scanline(ftype, raw.view_of(), row_start + 1u64, prev.view_of(), y > 0u64, row_bytes, bpp, mut cur)?
-                        true
-                    } catch { PdfError { .. } => false }
-                    if !ok { return .None }
-                    for bi in 0u64..row_bytes {
-                        let v = cur[bi]
-                        flat.push(v)
-                        prev[bi] = v
-                    }
-                }
-                flat
-            } else {
-                raw
-            }
-            if unpacked.len() < npix * bpp { return .None }
+        let bpp: u64 = if src.color_space == ImageColorSpace.DeviceRGB { 3u64 } else { 1u64 }
+        if img_unpack_8bit_png(src, npix, bpp) is .Some(unpacked) {
             if bpp == 3u64 {
                 .Some(move unpacked)
             } else {
@@ -2374,13 +2340,17 @@ pub fn apply_css_color_filters_to_decoded_image(
     }
     let .Some(rgb) = move rgb_opt else { return .None }
     if rgb.len() < npix * 3u64 { return .None }
+    let nmats = mats.len() / 12u64
     for pi in 0u64..npix {
         let off = pi * 3u64
         let rf = rgb[off].to_f64() / 255.0
         let gf = rgb[off + 1u64].to_f64() / 255.0
         let bf = rgb[off + 2u64].to_f64() / 255.0
-        for fi in 0..filters.len() {
-            let (nr, ng, nb) = img_apply_filter_rgb_f64(rf, gf, bf, filters[fi])
+        for mi in 0u64..nmats {
+            let m = mi * 12u64
+            let nr = std.f64.clamp(mats[m] * rf + mats[m + 1u64] * gf + mats[m + 2u64] * bf + mats[m + 3u64], 0.0, 1.0)
+            let ng = std.f64.clamp(mats[m + 4u64] * rf + mats[m + 5u64] * gf + mats[m + 6u64] * bf + mats[m + 7u64], 0.0, 1.0)
+            let nb = std.f64.clamp(mats[m + 8u64] * rf + mats[m + 9u64] * gf + mats[m + 10u64] * bf + mats[m + 11u64], 0.0, 1.0)
             rf = nr; gf = ng; bf = nb
         }
         rgb[off] = jpeg_clamp_u8(rf * 255.0)
@@ -2442,50 +2412,13 @@ pub fn crop_decoded_image_subrect(
     }
     let bpp: u64 = if src.color_space == ImageColorSpace.DeviceRGB { 3u64 } else { 1u64 }
     let row_bytes = src.width.to_u64() * bpp
-    let raw_opt: Option<Vec<u8>> = if src.data_is_flate {
-        try { .Some(zlib_decompress_bounded(src.data.view_of(), npix * bpp + src.height.to_u64() + 64u64)?) }
-        catch { PdfError { .. } => .None }
-    } else {
-        .Some(src.data.clone())
-    }
-    let .Some(raw) = move raw_opt else { return .None }
-    let unpacked: Vec<u8> = if src.png_predictor >= 10u8 {
-        if raw.len() < src.height.to_u64() * (row_bytes + 1u64) {
-            return .None
-        }
-        let flat = Vec.with_capacity<u8>(src.height.to_u64() * row_bytes)
-        let prev = Vec.with_capacity<u8>(row_bytes)
-        let cur = Vec.with_capacity<u8>(row_bytes)
-        for _ in 0u64..row_bytes { prev.push(0u8); cur.push(0u8) }
-        for y in 0u64..src.height.to_u64() {
-            let row_start = y * (row_bytes + 1u64)
-            let ftype = raw[row_start]
-            let ok = try {
-                png_unfilter_scanline(ftype, raw.view_of(), row_start + 1u64, prev.view_of(), y > 0u64, row_bytes, bpp, mut cur)?
-                true
-            } catch { PdfError { .. } => false }
-            if !ok { return .None }
-            for bi in 0u64..row_bytes {
-                let v = cur[bi]
-                flat.push(v)
-                prev[bi] = v
-            }
-        }
-        flat
-    } else {
-        raw
-    }
-    if unpacked.len() < npix * bpp {
-        return .None
-    }
+    let .Some(unpacked) = img_unpack_8bit_png(src, npix, bpp) else { return .None }
     let out_row_bytes = cw.to_u64() * bpp
     let out = Vec.with_capacity<u8>(ch.to_u64() * out_row_bytes)
     let x_off = x0.to_u64() * bpp
     for ry in 0u64..ch.to_u64() {
         let src_off = (y0.to_u64() + ry) * row_bytes + x_off
-        for bi in 0u64..out_row_bytes {
-            out.push(unpacked[src_off + bi])
-        }
+        out.push_bytes(unpacked[src_off..src_off + out_row_bytes])
     }
     let compressed = zlib_compress_fast(out.view_of())
     .Some(DecodedImage {
