@@ -2490,6 +2490,14 @@ priv fn svg_parse_ref_pos(raw: str, ref_len: f64, font_size: f64, kw_zero: str, 
     else { svg_parse_length(raw, ref_len, font_size, rem) ?? 0.0 }
 }
 
+// An attribute of a pattern, or of the first one it refers to that has it. Empty if none has.
+priv fn svg_pat_attr(dom: DomTree, chain: [u32], name: str) -> str {
+    for nid in chain {
+        if svg_get_attr_ci(dom, nid, name) is .Some(v) { return v }
+    }
+    ""
+}
+
 priv fn svg_pat_coord(s: str, is_user: bool, vb_dim: f64, base: f64, span: f64, font_size: f64, rem: f64) -> f64 {
     if is_user {
         svg_parse_length(s, vb_dim, font_size, rem) ?? 0.0
@@ -2534,49 +2542,24 @@ priv fn svg_render_pattern_fill(
         }
         break
     }
-    let pat_units = "objectboundingbox"
-    let content_units = "userspaceonuse"
-    let x_str = "0"
-    let y_str = "0"
-    let w_str = "0"
-    let h_str = "0"
-    let has_w = false; let has_h = false
-    let pat_tx_str = ""
-    let par_str = "xMidYMid meet"
+    let ch = chain.view_of()
     let vb_opt: Option<(f64, f64, f64, f64)> = .None
-    let content_nid = pat_nid
-    let found_content = false
-
-    let ci = chain.len()
-    while ci > 0 {
-        ci -= 1
-        let nid = chain[ci]
-        if svg_get_attr_ci(dom, nid, "patternunits") is .Some(u) { pat_units = svg_lower_ascii(u.trim()) }
-        if svg_get_attr_ci(dom, nid, "patterncontentunits") is .Some(u) { content_units = svg_lower_ascii(u.trim()) }
-        if svg_get_attr_ci(dom, nid, "x") is .Some(v) { x_str = v }
-        if svg_get_attr_ci(dom, nid, "y") is .Some(v) { y_str = v }
-        if svg_get_attr_ci(dom, nid, "width") is .Some(v) { w_str = v; has_w = true }
-        if svg_get_attr_ci(dom, nid, "height") is .Some(v) { h_str = v; has_h = true }
-        if svg_get_attr_ci(dom, nid, "patterntransform") is .Some(v) { pat_tx_str = v }
-        if svg_get_attr_ci(dom, nid, "preserveaspectratio") is .Some(v) { par_str = v }
-        if svg_parse_viewbox(dom, nid) is .Some(vb) { vb_opt = .Some(vb) }
+    let content = DOM_NONE
+    for nid in ch {
+        if vb_opt.is_none() { vb_opt = svg_parse_viewbox(dom, nid) }
+        if content == DOM_NONE && dom.first_child(nid) != DOM_NONE { content = nid }
     }
-    for k in 0..chain.len() {
-        if dom.nodes[chain[k].to_u64()].first_child != DOM_NONE {
-            content_nid = chain[k]
-            found_content = true
-            break
-        }
-    }
-    if !found_content || !has_w || !has_h { return true }
+    if content == DOM_NONE { return true }
 
-    let is_user_units = pat_units == "userspaceonuse"
-    let px = svg_pat_coord(x_str, is_user_units, vb_w, ubbox.x, ubbox.w, st.font_size, dom.root_font_size)
-    let py = svg_pat_coord(y_str, is_user_units, vb_h, ubbox.y, ubbox.h, st.font_size, dom.root_font_size)
-    let pw = svg_pat_coord(w_str, is_user_units, vb_w, 0.0, ubbox.w, st.font_size, dom.root_font_size)
-    let ph = svg_pat_coord(h_str, is_user_units, vb_h, 0.0, ubbox.h, st.font_size, dom.root_font_size)
+    let is_user_units = svg_lower_ascii(svg_pat_attr(dom, ch, "patternunits").trim()) == "userspaceonuse"
+    let (em, rem) = (st.font_size, dom.root_font_size)
+    let px = svg_pat_coord(svg_pat_attr(dom, ch, "x"), is_user_units, vb_w, ubbox.x, ubbox.w, em, rem)
+    let py = svg_pat_coord(svg_pat_attr(dom, ch, "y"), is_user_units, vb_h, ubbox.y, ubbox.h, em, rem)
+    let pw = svg_pat_coord(svg_pat_attr(dom, ch, "width"), is_user_units, vb_w, 0.0, ubbox.w, em, rem)
+    let ph = svg_pat_coord(svg_pat_attr(dom, ch, "height"), is_user_units, vb_h, 0.0, ubbox.h, em, rem)
     if pw <= 1.0e-6 || ph <= 1.0e-6 { return true }
 
+    let pat_tx_str = svg_pat_attr(dom, ch, "patterntransform")
     let pat_tx = if !pat_tx_str.is_empty() { parse_svg_transform(pat_tx_str) } else { Matrix2D.identity() }
     // Where tiles are needed, in the space of the pattern.
     let area = cover
@@ -2602,8 +2585,8 @@ priv fn svg_render_pattern_fill(
     let iy1 = iy1_f.to_i64()
 
     let (content_m, tile_vb_w, tile_vb_h): (Matrix2D, f64, f64) = if vb_opt is .Some((vx, vy, vw, vh)) {
-        (svg_viewbox_matrix(vx, vy, vw, vh, Rect { x: 0.0, y: 0.0, w: pw, h: ph }, par_str), vw, vh)
-    } else if content_units == "objectboundingbox" {
+        (svg_viewbox_matrix(vx, vy, vw, vh, Rect { x: 0.0, y: 0.0, w: pw, h: ph }, svg_pat_attr(dom, ch, "preserveaspectratio")), vw, vh)
+    } else if svg_lower_ascii(svg_pat_attr(dom, ch, "patterncontentunits").trim()) == "objectboundingbox" {
         (Matrix2D.scale(ubbox.w, ubbox.h), 1.0, 1.0)
     } else {
         (Matrix2D.identity(), pw, ph)
@@ -2636,7 +2619,7 @@ priv fn svg_render_pattern_fill(
                 cmd_save_clip_path(mut cmds, svg_clip_rect_ops(0.0, 0.0, pw, ph, tile_ctm), FillRule.NonZero)
             }
             let tile_st = svg_default_state(Matrix2D.mul(tile_ctm, content_m), st.color)
-            svg_render_children(dom, content_nid, tile_st, tile_vb_w, tile_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+            svg_render_children(dom, content, tile_st, tile_vb_w, tile_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
             if clip_tile {
                 cmd_restore(mut cmds)
             }
