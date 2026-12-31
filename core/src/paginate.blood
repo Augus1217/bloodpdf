@@ -548,8 +548,8 @@ priv struct Paginator {
     deferred_overlays: Vec<DeferredPageOverlay>
     deferred_annots: Vec<DeferredPageAnnot>
     active_chromes: Vec<ActiveChromeSlice> = []
-    late_abs_pages: Vec<Vec<LayoutBox>> = []
-    has_root_abs_stream: bool = false
+    // Tall absolute boxes being placed; those inside another one are drawn with it
+    tall_abs_depth: u32 = 0u32
     footnotes: Vec<Option<FootnoteBoxEntry>> = []
     deferred_footnotes: Vec<u32> = []
     running_footnote_num: u32 = 0u32
@@ -1883,7 +1883,7 @@ priv fn flush_ready_pages(
                     p.pages[pg_u].spec.margin_boxes = []
                 }
             } else {
-                let cp = if !p.pages[pg_u].spec.margin_boxes.is_empty() || p.options.has_page_templates() || p.has_root_abs_stream {
+                let cp = if !p.pages[pg_u].spec.margin_boxes.is_empty() || p.options.has_page_templates() {
                     p.stream_enc.finish_page_open(pw, ph, move empty_links, p.stream_compress)
                 } else {
                     p.stream_enc.finish_page(pw, ph, move empty_links, p.stream_compress)
@@ -3619,6 +3619,7 @@ priv fn Paginator.place_abs_slot(
             let saved_lf = p.last_break_was_forced
             let saved_cut = p.cut_margins
 
+            let z = box_z_index(box, p.extras.view_of())
             let st_rel = p.style_pool.get(box.style_id)
             st_rel.position = Position.Relative
             box.style_id = p.style_pool.intern(move st_rel)
@@ -3631,9 +3632,15 @@ priv fn Paginator.place_abs_slot(
             p.continuation_top = 0.0
             p.reserved_bottom = 0.0
             p.last_break_was_forced = false
+            // The pages the box runs over still wait for their flow content.
+            p.stream_defer_depth += 1u32
+            p.tall_abs_depth += 1u32
             p.depth += 1u32
             p.place_box(move box, x_offset, fixed_boxes, mut fonts, images)
             p.depth -= 1u32
+            p.tall_abs_depth -= 1u32
+            p.stream_defer_depth -= 1u32
+            p.paint_late_boxes(pg_u, z, fonts, images)
 
             p.cur_page = saved_page
             p.cur_page_name = saved_name
@@ -3652,45 +3659,38 @@ priv fn Paginator.place_abs_slot(
         let dx = p.pages[pg_u].content_x + x_offset
         shift_box_tree_pools(mut box, dx, dy, mut p.run_pool, mut p.extras)
         record_subtree_metadata(mut p, box, page_idx)
-        if p.stream_active && pg_u < p.stream_flushed_up_to {
-            if std.mem.take(mut p.sw) is .Some(sw) {
-                let z = box_z_index(box, p.extras.view_of())
-                let is_under = z != Z_INDEX_AUTO && z < 0i32
-                let pw = p.pages[pg_u].spec.width
-                let ph = p.pages[pg_u].spec.height
-                p.stream_cmds.truncate(0u64)
-                let saved_runs = p.run_pool.len()
-                let saved_extras = p.extras.len()
-                paint_box(
-                    mut p.stream_cmds, move box, p.style_pool, p.edge_pool,
-                    p.run_pool, mut p.extras, fonts, images, page_side_clip(p.pages[pg_u]),
-                )
-                let fm_idx = p.stream_enc.emit_reusable_form_xobj(
-                    mut sw, pw, ph, mut p.stream_cmds, fonts, p.stream_compress,
-                )
-                p.run_pool.truncate(saved_runs)
-                p.extras.truncate(saved_extras)
-                p.sw = .Some(move sw)
-                if pg_u < p.deferred_overlays.len() {
-                    if is_under {
-                        p.deferred_overlays[pg_u].extra_under_forms.push((fm_idx, 0.0, 0.0))
-                    } else {
-                        p.deferred_overlays[pg_u].extra_over_forms.push((fm_idx, 0.0, 0.0))
-                    }
-                }
-                return
-            }
-            let need = pg_u + 1u64
-            if p.late_abs_pages.len() < need {
-                p.late_abs_pages.reserve(need - p.late_abs_pages.len())
-                while p.late_abs_pages.len() < need {
-                    p.late_abs_pages.push([])
-                }
-            }
-            p.late_abs_pages[pg_u].push(move box)
-            return
-        }
+        let z = box_z_index(box, p.extras.view_of())
         box_push(mut p.pages[pg_u].boxes, move box)
+        p.paint_late_boxes(pg_u, z, fonts, images)
+    }
+}
+
+// Draws the boxes of an absolute box on the pages from `pg_u` on that are already written, as
+// forms over them (or under them with a negative z-index).
+priv fn Paginator.paint_late_boxes(mut p: Paginator, pg_u: u64, z: i32, fonts: FontRegistry, images: [DecodedImage]) -> () {
+    if p.sw.is_none() || p.tall_abs_depth > 0u32 { return }
+    let is_under = z != Z_INDEX_AUTO && z < 0i32
+    for pi in pg_u..std.num.min(p.stream_flushed_up_to, p.deferred_overlays.len()) {
+        if p.pages[pi].boxes.is_empty() { continue }
+        let late = std.mem.take(mut p.pages[pi].boxes)
+        let saved_extras = p.extras.len()
+        p.stream_cmds.truncate(0u64)
+        paint_children_z_ordered(
+            mut p.stream_cmds, move late, p.style_pool, p.edge_pool,
+            p.run_pool, mut p.extras, fonts, images, page_side_clip(p.pages[pi]),
+        )
+        if std.mem.take(mut p.sw) is .Some(sw) {
+            let fm_idx = p.stream_enc.emit_reusable_form_xobj(
+                mut sw, p.pages[pi].spec.width, p.pages[pi].spec.height, mut p.stream_cmds, fonts, p.stream_compress,
+            )
+            p.sw = .Some(move sw)
+            if is_under {
+                p.deferred_overlays[pi].extra_under_forms.push((fm_idx, 0.0, 0.0))
+            } else {
+                p.deferred_overlays[pi].extra_over_forms.push((fm_idx, 0.0, 0.0))
+            }
+        }
+        p.extras.truncate(saved_extras)
     }
 }
 
@@ -14100,7 +14100,6 @@ priv struct BuiltPagination {
     stream_pages: Vec<Option<CompressedPage>>
     stream_enc: PageStreamEncoder
     stream_cmds: Vec<DrawCommand>
-    late_abs_pages: Vec<Vec<LayoutBox>> = []
     running_elements: Vec<RunningElementEntry> = []
     anchor_pages: Map<str, u32> = Map.new()
     cropped_images: Vec<DecodedImage> = []
@@ -14158,10 +14157,12 @@ priv fn paginate_into_builders_impl(
         p.stream_compress = options.compress
         p.stream_fixed_needs_writer = overlay_needs_writer
             || box_tree_needs_writer_objects(fixed_boxes, p.style_pool, p.extras.view_of(), 0u32)
-        // Keep pages open for overlay append if root has direct position:absolute children (zero flush stall!).
+        // Absolute boxes that no other box contains are children of the root here, however deep they
+        // are in the document (drain_root_positioned). They come after the flow content and can
+        // belong to any page, so no page is finished before they are placed.
         for ci in 0..root_box.children.len() {
             if p.style_pool.styles[root_box.children[ci].style_id.to_u64()].position == Position.Absolute {
-                p.has_root_abs_stream = true
+                p.stream_defer_depth = 1u32
                 break
             }
         }
@@ -14353,7 +14354,6 @@ priv fn paginate_into_builders_impl(
         stream_pages: move p.stream_pages
         stream_enc: move p.stream_enc
         stream_cmds: move p.stream_cmds
-        late_abs_pages: move p.late_abs_pages
         running_elements: move p.running_elements
         anchor_pages: move anchor_pages
         cropped_images: move p.cropped_images
@@ -14392,6 +14392,13 @@ priv fn box_tree_has_synth_bold(
     false
 }
 
+priv fn has_blurred_shadow(shadows: [BoxShadow]) -> bool {
+    for s in shadows {
+        if s.blur > 0.25 { return true }
+    }
+    false
+}
+
 priv fn box_tree_needs_writer_objects(
     boxes: [LayoutBox],
     style_pool: StylePool,
@@ -14408,6 +14415,8 @@ priv fn box_tree_needs_writer_objects(
             || style_pool.styles[sid].isolation_isolate
             || !style_pool.styles[sid].filters.is_empty()
             || style_needs_writer_bg(style_pool.styles[sid])
+            || has_blurred_shadow(style_pool.styles[sid].box_shadows.view_of())
+            || has_blurred_shadow(style_pool.styles[sid].text_shadows.view_of())
         {
             return true
         }
@@ -14733,16 +14742,8 @@ pub fn paginate_document_compressed(
             }
         }
         cp.links = move links
-        let has_late_abs = pg_u < built.late_abs_pages.len() && !built.late_abs_pages[pg_u].is_empty()
-        if !pb.spec.margin_boxes.is_empty() || options.has_page_templates() || has_late_abs {
+        if !pb.spec.margin_boxes.is_empty() || options.has_page_templates() {
             built.stream_cmds.truncate(0u64)
-            if has_late_abs {
-                let late_abs = std.mem.take(mut built.late_abs_pages[pg_u])
-                paint_children_z_ordered(
-                    mut built.stream_cmds, move late_abs, built.style_pool, built.edge_pool,
-                    built.run_pool, mut built.extras, fonts, images, page_side_clip(pb),
-                )
-            }
             let eff_str_start = if pb.string_start_override.is_empty() {
                 []
             } else {
