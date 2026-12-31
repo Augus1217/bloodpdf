@@ -3586,6 +3586,7 @@ priv fn Paginator.place_abs_slot(
             let saved_lf = p.last_break_was_forced
             let saved_cut = p.cut_margins
 
+            let z = box_z_index(box, p.extras.view_of())
             let st_rel = p.style_pool.get(box.style_id)
             st_rel.position = Position.Relative
             box.style_id = p.style_pool.intern(move st_rel)
@@ -3604,6 +3605,7 @@ priv fn Paginator.place_abs_slot(
             p.place_box(move box, x_offset, fixed_boxes, mut fonts, images)
             p.depth -= 1u32
             p.stream_defer_depth -= 1u32
+            p.paint_late_boxes(pg_u, z, fonts, images)
 
             p.cur_page = saved_page
             p.cur_page_name = saved_name
@@ -3622,36 +3624,38 @@ priv fn Paginator.place_abs_slot(
         let dx = p.pages[pg_u].content_x + x_offset
         shift_box_tree_pools(mut box, dx, dy, mut p.run_pool, mut p.extras)
         record_subtree_metadata(mut p, box, page_idx)
-        if p.stream_active && pg_u < p.stream_flushed_up_to {
-            if std.mem.take(mut p.sw) is .Some(sw) {
-                let z = box_z_index(box, p.extras.view_of())
-                let is_under = z != Z_INDEX_AUTO && z < 0i32
-                let pw = p.pages[pg_u].spec.width
-                let ph = p.pages[pg_u].spec.height
-                p.stream_cmds.truncate(0u64)
-                let saved_runs = p.run_pool.len()
-                let saved_extras = p.extras.len()
-                paint_box(
-                    mut p.stream_cmds, move box, p.style_pool, p.edge_pool,
-                    p.run_pool, mut p.extras, fonts, images, page_side_clip(p.pages[pg_u]),
-                )
-                let fm_idx = p.stream_enc.emit_reusable_form_xobj(
-                    mut sw, pw, ph, mut p.stream_cmds, fonts, p.stream_compress,
-                )
-                p.run_pool.truncate(saved_runs)
-                p.extras.truncate(saved_extras)
-                p.sw = .Some(move sw)
-                if pg_u < p.deferred_overlays.len() {
-                    if is_under {
-                        p.deferred_overlays[pg_u].extra_under_forms.push((fm_idx, 0.0, 0.0))
-                    } else {
-                        p.deferred_overlays[pg_u].extra_over_forms.push((fm_idx, 0.0, 0.0))
-                    }
-                }
-                return
+        let z = box_z_index(box, p.extras.view_of())
+        box_push(mut p.pages[pg_u].boxes, move box)
+        p.paint_late_boxes(pg_u, z, fonts, images)
+    }
+}
+
+// Draws the boxes of an absolute box on the pages from `pg_u` on that are already written, as
+// forms over them (or under them with a negative z-index).
+priv fn Paginator.paint_late_boxes(mut p: Paginator, pg_u: u64, z: i32, fonts: FontRegistry, images: [DecodedImage]) -> () {
+    if p.sw.is_none() { return }
+    let is_under = z != Z_INDEX_AUTO && z < 0i32
+    for pi in pg_u..std.num.min(p.stream_flushed_up_to, p.deferred_overlays.len()) {
+        if p.pages[pi].boxes.is_empty() { continue }
+        let late = std.mem.take(mut p.pages[pi].boxes)
+        let saved_extras = p.extras.len()
+        p.stream_cmds.truncate(0u64)
+        paint_children_z_ordered(
+            mut p.stream_cmds, move late, p.style_pool, p.edge_pool,
+            p.run_pool, mut p.extras, fonts, images, page_side_clip(p.pages[pi]),
+        )
+        if std.mem.take(mut p.sw) is .Some(sw) {
+            let fm_idx = p.stream_enc.emit_reusable_form_xobj(
+                mut sw, p.pages[pi].spec.width, p.pages[pi].spec.height, mut p.stream_cmds, fonts, p.stream_compress,
+            )
+            p.sw = .Some(move sw)
+            if is_under {
+                p.deferred_overlays[pi].extra_under_forms.push((fm_idx, 0.0, 0.0))
+            } else {
+                p.deferred_overlays[pi].extra_over_forms.push((fm_idx, 0.0, 0.0))
             }
         }
-        box_push(mut p.pages[pg_u].boxes, move box)
+        p.extras.truncate(saved_extras)
     }
 }
 
