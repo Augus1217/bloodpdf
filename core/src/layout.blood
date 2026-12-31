@@ -17128,11 +17128,11 @@ priv fn layout_with_height(
 }
 
 // Lay out a column's item whose height comes from a limit, and not from its content. Percentages in it have
-// nothing to count from, unless it is a grid or flex container with room to spare, a table or multi-column text.
+// nothing to count from, unless it is a table or multi-column text.
 @inline(never)
 priv fn layout_with_limit(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
-    cw: f64, avail_h: f64, href: str, forced_w: Option<f64>, height: Length, cuts_content: bool,
+    cw: f64, avail_h: f64, href: str, forced_w: Option<f64>, height: Length,
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
@@ -17140,9 +17140,7 @@ priv fn layout_with_limit(
         || s.display == Display.Inline || s.display == Display.InlineBlock)
         && (s.column_count <= 1u32 && s.column_width.is_auto() || children_read_height(state, node_id, s)) && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
     let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
-    let is_grid = s.display == Display.Grid || s.display == Display.InlineGrid
-    let is_column = is_container && !is_grid && is_flex_column(s)
-    if !is_plain && !(is_container && (cuts_content || is_grid || is_column)) {
+    if !is_plain && !is_container {
         return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
     let st = state.styled.pool.get(style_with_height(mut state, sid, if is_plain { Length.auto() } else { height }))
@@ -17152,7 +17150,7 @@ priv fn layout_with_limit(
     let saved_in_fitted = state.in_fitted_item
     let saved_cut_off = state.cut_off_item
     state.in_fitted_item = true
-    if is_container && (cuts_content || is_column) { state.cut_off_item = node_id }
+    if is_container { state.cut_off_item = node_id }
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.in_fitted_item = saved_in_fitted
     state.cut_off_item = saved_cut_off
@@ -17478,7 +17476,7 @@ priv fn measure_column_item(
         let content_w = std.f64.max(0.0, w - pad.left - pad.right - border.left - border.right)
         if aspect_ratio_raw_h(own, content_w, pad, border) is .Some(h) {
             let from_ratio = to_content_h(own, h, pad, border) + pad.top + pad.bottom + border.top + border.bottom
-            height = if style_is_scroll_container(own) { from_ratio } else { std.f64.max(height, from_ratio) }
+            height = if style_is_scroll_container(own) || children_read_height(state, node_id, own) { from_ratio } else { std.f64.max(height, from_ratio) }
         }
     }
     keep_column_height(mut state, node_id, sid, cw, avail_h, fits, height, probe.rect.h)
@@ -17503,6 +17501,18 @@ priv fn layout_flex_box_impl(
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let href = effective_href(state.dom, node_id, inherited_href)
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
+
+    if state.in_fitted_item && forced_outer_h.is_none() && s.height.is_auto() && s.min_height.is_auto() && !style_is_scroll_container(s)
+        && !children_read_height(state, node_id, s) && aspect_ratio_raw_h(s, cw, pad, border) is .Some(h) {
+        // The content can exceed the height that a ratio gives.
+        let st = state.styled.pool.get(sid)
+        st.aspect_ratio = 0.0
+        st.min_height = Length.pt(h)
+        state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+        let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, .Some(box_w), .None)
+        state.styled.node_style[node_id.to_u64()] = sid
+        return b
+    }
 
     // A forced height (from flex: 1 / inset: 0), explicit CSS height, or aspect-ratio gives a definite content height.
     let definite_ch: Option<f64> = if forced_outer_h is .Some(fh) {
@@ -18234,7 +18244,7 @@ priv fn layout_flex_box_impl(
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
                     if has_limit_height && its.aspect_ratio <= 0.001 {
-                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < content - 0.001)
+                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                     }
