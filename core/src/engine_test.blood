@@ -2873,12 +2873,31 @@ test "a streamed table keeps its rows on the page and the height of its body" {
     let a = engine_test_text_pos(plain.pdf_bytes.view_of(), "AFTER")
     let b = engine_test_text_pos(high.pdf_bytes.view_of(), "AFTER")
     assert std.f64.abs(a[0].1 - b[0].1 - 50.0) < 1.0
-    // The page name doesn't apply to a streamed table, so its rows keep to the width of the unnamed page.
-    let named = render_html_to_pdf("<html><head><style>$css @page wide{size:400pt 240pt}main{padding:15pt}table{page:wide;width:100%}td{text-align:right}</style></head><body><main><table><tbody>$rows</tbody></table></main></body></html>", opts)
-    for name in ["ROW0A", "ROW100A"] {
-        let pos = engine_test_text_pos(named.pdf_bytes.view_of(), name)
-        assert pos.len() == 1u64
-        assert pos[0].0 > 200.0 && pos[0].0 < 265.0
+}
+
+test "only streamed documents with equal pages get the padding of body" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..128u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    // The added @page rule, and whether it leaves all pages equal
+    let cases = [
+        ("", true),
+        ("@page :first{margin:20pt}", true),
+        ("@page x:left{size:300pt 240pt}", true),
+        ("@page :nth(3){@top-left{content:'A'}}", true),
+        ("@page :left{margin-left:30pt}", false),
+        ("@page x{size:240pt 300pt}", false),
+        ("@page :blank{padding:5pt}", false),
+        ("@page :nth(3){margin-bottom:9pt}", false),
+    ]
+    let first_y: f64 = 0.0
+    for c in cases {
+        let css = "@page{size:300pt 240pt;margin:20pt}${c.0} body{margin:0;padding-top:30pt;font:8pt/10pt sans-serif}"
+        let res = render_html_to_pdf("<html><head><style>$css</style></head><body><table><tbody>$rows</tbody></table></body></html>", opts)
+        let y = engine_test_text_pos(res.pdf_bytes.view_of(), "ROW0A")[0].1
+        if first_y == 0.0 { first_y = y }
+        assert std.f64.abs(y - first_y - (if c.1 { 0.0 } else { 30.0 })) < 0.01
     }
 }
 
@@ -2895,9 +2914,6 @@ test "a streamed document prints all its text without an extra page" {
         ("body{padding-top:20pt}table{border-spacing:0 5pt}.first td{height:165pt;vertical-align:bottom}", true, 12u64),
         // The shadow keeps the pages back until the table ends.
         ("main{box-shadow:1pt 2pt 3pt gray}", true, 7u64),
-        ("main{box-shadow:1pt 2pt 3pt gray}@page :first{margin:20pt 5pt}table{width:100%}td{text-align:right}", true, 7u64),
-        // The page name of the text after the table must not shrink the page of the last rows.
-        ("body{padding-top:60pt}@page short{size:300pt 145pt;margin:20pt}p{page:short}", true, 9u64),
         // A margin is no content before a forced break.
         ("body{margin:8pt}.first{break-before:page}", true, 7u64),
     ]
