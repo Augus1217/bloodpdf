@@ -690,8 +690,8 @@ priv struct SvgState {
     transform_origin: str = ""
     pending_transform: str = ""
     is_in_mask: bool = false
-    // What is in a mask of any kind and has no mask of its own.
-    is_mask_content: bool = false
+    // Only text is drawn, to find where it ends up, also if it is hidden or has no paint.
+    is_measuring: bool = false
 }
 
 priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
@@ -772,7 +772,7 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         transform_origin: ""
         pending_transform: ""
         is_in_mask: s.is_in_mask
-        is_mask_content: s.is_mask_content
+        is_measuring: s.is_measuring
     }
 }
 
@@ -959,6 +959,7 @@ priv fn svg_parse_dashes(value: str, ref_size: f64, font_size: f64) -> Vec<f64> 
 priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
     let pid = packed_str_idx(SVG_PROP_NAMES, prop)
     if pid < 0 { return }
+    if st.is_measuring && packed_str_has(";visibility;fill;opacity;fill-opacity;", prop) { return }
     // The document cascade handles text properties on styled instances.
     if st.use_inheritance && ((pid >= 14 && pid <= 17) || pid == 21 || pid == 22) { return }
     let v = val.trim()
@@ -967,7 +968,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
     let is_reset = vl == "initial" || vl == "unset"
     match pid {
         0 => st.display_none = !is_reset && vl == "none"
-        1 => if vl == "initial" { st.visible = true } else if !is_reset { st.visible = !packed_str_has(";hidden;collapse;", vl) }
+        1 => if vl == "initial" { st.visible = true } else if !is_reset { if packed_str_has(";visible;hidden;collapse;", vl) { st.visible = vl == "visible" } }
         2 => if vl == "initial" { st.color = Color.black() } else if !is_reset { if svg_parse_color(v, st.color) is .Some(c) { st.color = c } }
         3 => if vl == "initial" {
             st.fill = SvgPaint { has_color: true, is_current_color: false, color: Color.black(), gradient_id: "" }
@@ -983,13 +984,13 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
             if svg_parse_length(v, vb_diag, st.font_size) is .Some(w) { st.stroke_width = std.f64.max(0.0, w) }
         }
         6 => if vl == "initial" { st.line_cap = LineCap.Butt } else if !is_reset {
-            st.line_cap = match packed_str_idx(";round;square;", vl) { 0 => LineCap.Round, 1 => LineCap.Square, _ => LineCap.Butt }
+            st.line_cap = match packed_str_idx(";round;square;butt;", vl) { 0 => LineCap.Round, 1 => LineCap.Square, 2 => LineCap.Butt, _ => st.line_cap }
         }
         7 => if vl == "initial" { st.line_join = LineJoin.Miter } else if !is_reset {
-            st.line_join = match packed_str_idx(";round;bevel;", vl) { 0 => LineJoin.Round, 1 => LineJoin.Bevel, _ => LineJoin.Miter }
+            st.line_join = match packed_str_idx(";round;bevel;miter;", vl) { 0 => LineJoin.Round, 1 => LineJoin.Bevel, 2 => LineJoin.Miter, _ => st.line_join }
         }
         8 => if vl == "initial" { st.fill_rule = FillRule.NonZero } else if !is_reset {
-            st.fill_rule = if vl == "evenodd" { FillRule.EvenOdd } else { FillRule.NonZero }
+            st.fill_rule = match packed_str_idx(";evenodd;nonzero;", vl) { 0 => FillRule.EvenOdd, 1 => FillRule.NonZero, _ => st.fill_rule }
         }
         9 => if vl == "initial" || vl == "none" { st.dash_array = [] } else if !is_reset {
             st.dash_array = svg_parse_dashes(v, vb_diag, st.font_size)
@@ -1109,90 +1110,83 @@ priv fn svg_apply_pending_transform(mut st: SvgState, vb_w: f64, vb_h: f64) {
     st.pending_transform = ""
 }
 
-// A mask starts out with the initial styles and what it inherits from `around` it. A reset, or a value that can't be
-// read, goes back to those instead of keeping what was set before.
-priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, around: Option<SvgState>, vb_diag: f64) {
-    if prop == "all" {
-        for p in split_ascii_byte(SVG_PROP_NAMES, ';') { if p != "color" { svg_apply_prop(mut st, p, "initial", vb_diag) } }
-    } else {
-        svg_apply_prop(mut st, prop, "initial", vb_diag)
-    }
-    if svg_lower_ascii(val.trim()) == "initial" { return }
-    if around is .Some(a) {
-        let inherited = svg_clone_child_state(a)
-        if prop == "all" {
-            inherited.color = st.color
-            st = move inherited
-            return
-        }
-        match prop {
-            "visibility" => st.visible = inherited.visible
-            "fill" => st.fill = inherited.fill
-            "stroke" => st.stroke = inherited.stroke
-            "fill-opacity" => st.fill_opacity = inherited.fill_opacity
-            "stroke-opacity" => st.stroke_opacity = inherited.stroke_opacity
-            "stroke-width" => st.stroke_width = inherited.stroke_width
-            _ => {}
-        }
-    }
-    if prop != "all" { svg_apply_prop(mut st, prop, val, vb_diag) }
-}
-
-// The colour of a mask before a `color`, or after an `all`, where `initial` means black.
-priv fn svg_mask_reset_color(prop: str, val: str, around: Color) -> Color {
-    if prop == "all" && svg_lower_ascii(val.trim()) == "initial" { Color.black() } else { around }
-}
-
-// Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask. So do
-// the other keywords on a shape whose size they would reset, which leaves nothing of it to draw.
-priv fn svg_resets_all(st: SvgState, is_mask: bool, is_sized_by_css: bool, val: str) -> bool {
-    is_mask || (st.is_in_mask && packed_str_has(if is_sized_by_css { ";initial;inherit;unset;revert;" } else { ";initial;" }, svg_lower_ascii(val.trim())))
-}
-
 priv fn svg_is_description(dom: DomTree, node_id: u32) -> bool {
     dom.node_tag_is(node_id, "title") || dom.node_tag_is(node_id, "desc")
 }
 
-// The inline style of a mask, with what is `!important` last.
-priv fn svg_mask_inline_style(style_str: str) -> Vec<(str, str)> {
-    let decls = parse_inline_declarations(style_str)
-    let out: Vec<(str, str)> = []
-    for important in [false, true] {
-        for d in decls { if d.important == important { out.push((d.property.clone(), d.value.clone())) } }
+// The styles of an element in a document without a cascade, the winning ones last.
+priv fn svg_own_decls(dom: DomTree, node_id: u32) -> Vec<(str, str)> {
+    let decls: Vec<(str, str)> = []
+    let node = dom.nodes[node_id.to_u64()]
+    if node.kind != NodeKind.Element { return decls }
+    for i in node.data_start.to_u64()..(node.data_start + node.data_len).to_u64() {
+        let name = svg_lower_ascii(dom.attr_name(i))
+        if name == "mask-type" || packed_str_has(SVG_PROP_NAMES, name) { decls.push((name, dom.attr_value(i))) }
     }
-    out
+    if svg_get_attr_ci(dom, node_id, "style") is .Some(style) {
+        let inline = parse_inline_declarations(style)
+        for important in [false, true] {
+            for d in inline { if d.important == important { decls.push((d.property.clone(), d.value.clone())) } }
+        }
+    }
+    decls
+}
+
+priv fn svg_node_decls(dom: DomTree, node_id: u32, styled: StyledTree) -> Vec<(str, str)> {
+    if node_id.to_u64() < styled.node_style.len() { styled.pool.svg_node_decls.lookup(node_id) ?? [] } else { svg_own_decls(dom, node_id) }
+}
+
+priv fn svg_is_reset(value: str) -> bool {
+    packed_str_has(";initial;inherit;unset;revert;", svg_lower_ascii(value.trim()))
+}
+
+// Leaves out the declarations that a later reset such as `inherit` takes back.
+priv fn svg_apply_resets(mut st: SvgState, decls: [(str, str)]) -> Vec<(str, str)> {
+    let kept: Vec<(str, str)> = []
+    let reset = ";"
+    let i = decls.len()
+    while i > 0 {
+        i -= 1
+        let (p, v) = decls[i]
+        let is_initial = svg_lower_ascii(v.trim()) == "initial"
+        if p == "all" && svg_is_reset(v) {
+            if is_initial {
+                let fresh = svg_default_state(st.ctm, Color.black())
+                fresh.font_size = 16.0
+                fresh.is_in_mask = st.is_in_mask
+                fresh.is_measuring = st.is_measuring
+                fresh.use_inheritance = st.use_inheritance
+                st = move fresh
+            }
+            break
+        }
+        if packed_str_has(reset, p) || !packed_str_has(SVG_PROP_NAMES, p) { continue }
+        if svg_is_reset(v) { reset = "$reset$p;" }
+        if is_initial || !svg_is_reset(v) { kept.push((p.clone(), v.clone())) }
+    }
+    kept.reverse()
+    kept
 }
 
 priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, is_root: bool) {
     let vb_diag = std.f64.sqrt((vb_w * vb_w + vb_h * vb_h) * 0.5)
     let idx = node_id.to_u64()
-    let color = st.color
-    let is_mask = dom.node_tag_is(node_id, "mask")
-    if is_mask { st.is_in_mask = true }
-    let around: Option<SvgState> = if is_mask { .Some(svg_clone_child_state(st)) } else { .None }
-    let is_sized_by_css = st.is_in_mask && packed_str_has(";rect;circle;ellipse;path;", svg_lower_ascii(dom.node_tag(node_id)))
-    if idx < styled.node_style.len() {
-        // Inline SVG participates in the full document CSS cascade: presentation attrs
-        // (specificity 0) < author rules < inline style < !important, with var() resolved.
-        if styled.pool.svg_node_decls.lookup(node_id) is .Some(decls) {
-            // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
-            for i in 0..decls.len() {
-                let (p, v) = decls[i]
-                if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { st.color = svg_mask_reset_color(p, v, color) }
-                if p == "color" {
-                    svg_apply_prop(mut st, p, v, vb_w)
-                }
-            }
-            for i in 0..decls.len() {
-                let (p, v) = decls[i]
-                // HTML box layout/pagination already applies root <svg> opacity and CSS transform.
-                if p == "color" || (is_root && (p == "opacity" || p == "transform" || p == "transform-origin")) {
-                    continue
-                }
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, around, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
-            }
+    // Inline SVG participates in the full document CSS cascade: presentation attrs
+    // (specificity 0) < author rules < inline style < !important, with var() resolved.
+    let is_styled = idx < styled.node_style.len()
+    let decls = svg_node_decls(dom, node_id, styled)
+    if st.is_in_mask { decls = svg_apply_resets(mut st, decls.view_of()) }
+    // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
+    for (p, v) in decls { if p == "color" { svg_apply_prop(mut st, p, v, vb_diag) } }
+    for (p, v) in decls {
+        // HTML box layout/pagination already applies root <svg> opacity and CSS transform.
+        if p == "color" || (is_styled && is_root && (p == "opacity" || p == "transform" || p == "transform-origin")) {
+            continue
         }
-        svg_apply_pending_transform(mut st, vb_w, vb_h)
+        svg_apply_prop(mut st, p, v, vb_diag)
+    }
+    svg_apply_pending_transform(mut st, vb_w, vb_h)
+    if is_styled {
         // Convert computed text lengths from points to CSS pixels before applying the SVG transform.
         let s = styled.pool.styles[styled.node_style[idx].to_u64()]
         let props = if st.use_inheritance { s.svg_text_props } else { 0xFFu8 }
@@ -1204,42 +1198,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         if (props & 32u8) != 0 { st.font_style = s.font_style }
         if (props & 64u8) != 0 { st.ligatures = s.ligatures }
         if (props & 128u8) != 0 { st.numeric = s.numeric }
-        return
     }
-    // Standalone SVG (render_svg_str / render_svg_node without StyledTree)
-    if svg_get_attr_ci(dom, node_id, "color") is .Some(cv) {
-        svg_apply_prop(mut st, "color", cv, vb_diag)
-    }
-    if idx < dom.nodes.len() && dom.nodes[idx].kind == NodeKind.Element && dom.nodes[idx].data_len > 0 {
-        let start = dom.nodes[idx].data_start.to_u64()
-        let end = start + dom.nodes[idx].data_len.to_u64()
-        let i = start
-        while i < end && i < dom.attrs.len() {
-            let k = svg_lower_ascii(dom.attr_name(i))
-            let v = dom.attr_value(i)
-            if k != "style" && k != "color" {
-                svg_apply_prop(mut st, k, v, vb_diag)
-            }
-            i += 1
-        }
-    }
-    if svg_get_attr_ci(dom, node_id, "style") is .Some(style_str) {
-        let decls = if is_mask { svg_mask_inline_style(style_str) } else { svg_parse_inline_style(style_str) }
-        for i in 0..decls.len() {
-            let (p, v) = decls[i]
-            if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { st.color = svg_mask_reset_color(p, v, color) }
-            if p == "color" {
-                svg_apply_prop(mut st, p, v, vb_diag)
-            }
-        }
-        for i in 0..decls.len() {
-            let (p, v) = decls[i]
-            if p != "color" {
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, around, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
-            }
-        }
-    }
-    svg_apply_pending_transform(mut st, vb_w, vb_h)
 }
 
 @derive(Copy)
@@ -1267,8 +1226,7 @@ priv struct SvgDefs {
     bbox_visits: u32
     // The colour around the SVG.
     root_color: Color
-    // While the text of an element with a mask is measured, nothing else is drawn. It has counters of its own.
-    is_measuring: bool = false
+    // Measuring the text of elements with a mask has counters of its own.
     measure_visits: u32 = 0u32
     measure_uses: u32 = 0u32
 }
@@ -1290,39 +1248,38 @@ priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
     }
 }
 
-// Takes over whether the elements around a mask, from `node_id` and out, are hidden or have translucent paint. An
-// alpha mask takes over everything else it inherits too.
-priv fn svg_inherit_from_around(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, is_alpha: bool) {
+// What the content of a mask inherits: the style of the mask and of the elements around it, and not that of the
+// element it is on.
+priv fn svg_mask_state(dom: DomTree, mask_nid: u32, ctm: Matrix2D, root_color: Color, vb_w: f64, vb_h: f64, styled: StyledTree) -> SvgState {
     let chain: Vec<u32> = []
-    let cur = node_id
-    while cur != DOM_NONE && cur.to_u64() < dom.nodes.len() && chain.len() < SVG_MAX_DEPTH.to_u64() {
-        if dom.nodes[cur.to_u64()].kind == NodeKind.Element { chain.push(cur) }
+    let cur = mask_nid
+    while cur != DOM_NONE && dom.nodes[cur.to_u64()].is_svg && chain.len() < SVG_MAX_DEPTH.to_u64() {
+        chain.push(cur)
         cur = dom.nodes[cur.to_u64()].parent
     }
-    let around = svg_default_state(st.ctm, st.color)
-    let i = chain.len()
-    while i > 0 {
-        i -= 1
-        svg_apply_node_attrs(mut around, dom, chain[i], vb_w, vb_h, styled, false)
+    let st = svg_default_state(ctm, root_color)
+    if cur.to_u64() < styled.node_style.len() && dom.nodes[cur.to_u64()].kind == NodeKind.Element {
+        let around = styled.pool.styles[styled.node_style[cur.to_u64()].to_u64()]
+        st.color = around.color
+        st.visible = around.visibility == Visibility.Visible
     }
-    let is_hidden = node_id.to_u64() < styled.node_style.len() && styled.pool.styles[styled.node_style[node_id.to_u64()].to_u64()].visibility != Visibility.Visible
-    if is_alpha {
-        let color = st.color
-        around.ctm = st.ctm
-        st = svg_clone_child_state(around)
-        st.color = color
+    st.is_in_mask = true
+    chain.reverse()
+    for nid in chain {
+        svg_apply_node_attrs(mut st, dom, nid, vb_w, vb_h, styled, false)
+        // The opacity and the transforms aren't inherited.
+        st = svg_clone_child_state(st)
+        st.ctm = ctm
     }
-    st.visible = around.visible && !is_hidden
-    st.fill_opacity = around.fill_opacity
-    st.stroke_opacity = around.stroke_opacity
+    st
 }
 
-priv fn svg_inherited_color(dom: DomTree, node_id: u32, styled: StyledTree, fallback_color: Color) -> Color {
-    let sidx = node_id.to_u64()
+priv fn svg_stop_inherited_color(dom: DomTree, stop_id: u32, styled: StyledTree, fallback_color: Color) -> Color {
+    let sidx = stop_id.to_u64()
     if sidx < styled.node_style.len() {
         return styled.pool.styles[styled.node_style[sidx].to_u64()].color
     }
-    let cur = node_id
+    let cur = stop_id
     let steps: u32 = 0
     while cur != DOM_NONE && cur.to_u64() < dom.nodes.len() && steps < 32 {
         steps += 1
@@ -1367,7 +1324,7 @@ priv fn svg_collect_gradient_stops(dom: DomTree, node_id: u32, styled: StyledTre
             } else {
                 svg_parse_f64(off_raw, 0.0)
             }
-            let stop_cc = svg_inherited_color(dom, cid, styled, fallback_color)
+            let stop_cc = svg_stop_inherited_color(dom, cid, styled, fallback_color)
             let col_str = "black"
             let op_str = "1"
             let cidx = cid.to_u64()
@@ -1927,22 +1884,24 @@ priv fn svg_can_have_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
     false
 }
 
-// The box that a mask on an element is relative to. An element with only text has no shapes to size it by, so its
-// text is drawn to find where it ends up. Next to shapes, text doesn't count.
+// The box that a mask on an element is relative to. The text in the element is drawn to find where it ends up.
 priv fn svg_masked_bbox(
     dom: DomTree, node_id: u32, tag: str, parent_st: SvgState, st: SvgState, vb_w: f64, vb_h: f64,
     mut defs: SvgDefs, styled: StyledTree, depth: u32, mut reg: FontRegistry,
 ) -> Rect {
     let bbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-    if (bbox.w > 0.0 && bbox.h > 0.0) || !svg_can_have_text(dom, node_id, 0) { return bbox }
+    if !svg_can_have_text(dom, node_id, 0) { return bbox }
     let .Some(to_local) = svg_matrix_inverse(st.ctm) else { return bbox }
     let (visits, uses) = (defs.render_visits, defs.use_expansions)
     defs.render_visits = defs.measure_visits
     defs.use_expansions = defs.measure_uses
-    defs.is_measuring = true
+    let measure_st = svg_clone_child_state(parent_st)
+    svg_apply_prop(mut measure_st, "fill", "initial", 0.0)
+    svg_apply_prop(mut measure_st, "fill-opacity", "initial", 0.0)
+    measure_st.visible = true
+    measure_st.is_measuring = true
     let drawn: Vec<DrawCommand> = []
-    svg_render_element(dom, node_id, parent_st, vb_w, vb_h, mut defs, styled, depth, mut reg, mut drawn)
-    defs.is_measuring = false
+    svg_render_element(dom, node_id, measure_st, vb_w, vb_h, mut defs, styled, depth, mut reg, mut drawn)
     defs.measure_visits = defs.render_visits
     defs.measure_uses = defs.use_expansions
     defs.render_visits = visits
@@ -1967,100 +1926,27 @@ priv fn svg_masked_bbox(
     bbox
 }
 
-// Whether a mask uses the opacity of what is in it, and not its brightness.
-priv fn svg_mask_is_alpha(dom: DomTree, mask_nid: u32, styled: StyledTree) -> bool {
-    let nid = mask_nid
-    while nid != DOM_NONE {
-        let value = svg_mask_type(dom, nid, styled)
-        if value != "inherit" { return value == "alpha" }
-        nid = dom.nodes[nid.to_u64()].parent
-    }
-    false
-}
-
-// The `mask-mode` of an element with a mask, if it says how to read the mask.
-priv fn svg_mask_mode(dom: DomTree, node_id: u32, styled: StyledTree) -> str {
+// The `mask-type` or `mask-mode` of an element, or nothing without one that says how to read the mask.
+priv fn svg_mask_keyword(dom: DomTree, node_id: u32, prop: str, styled: StyledTree) -> str {
+    let is_mode = prop == "mask-mode"
+    let known = if is_mode { ";alpha;luminance;match-source;" } else { ";alpha;luminance;" }
     let nid = node_id
     while nid != DOM_NONE {
-        let mode = ""
-        let decls: Vec<(str, str)> = if nid.to_u64() < styled.node_style.len() {
-            styled.pool.svg_node_decls.lookup(nid) ?? []
-        } else {
-            svg_mask_inline_style(svg_get_attr_ci(dom, nid, "style") ?? "")
-        }
-        for (name, value) in decls {
-            if name == "mask" || name == "all" {
-                mode = if name == "all" && svg_lower_ascii(value.trim()) == "inherit" { "inherit" } else { "" }
-            } else if name == "mask-mode" && svg_parse_mask_keyword(name, value) is .Some(v) {
-                mode = v
+        let last = ""
+        for (p, v) in svg_node_decls(dom, nid, styled) {
+            if p == prop {
+                // There can be a mode for every layer of a mask. An SVG element has one.
+                let modes = split_ascii_byte(svg_lower_ascii(v), ',')
+                let is_known = (is_mode || modes.len() == 1) && for m in modes { if !packed_str_has(known, m.trim()) { break false } } else { true }
+                if is_known || svg_is_reset(v) { last = modes[0].trim() }
+            } else if (p == "all" && svg_is_reset(v)) || (p == "mask" && is_mode) {
+                last = svg_lower_ascii(v.trim())
             }
         }
-        if mode != "inherit" { return if mode == "alpha" || mode == "luminance" { mode } else { "" } }
+        if last != "inherit" { return if last == "alpha" || last == "luminance" { last } else { "" } }
         nid = dom.nodes[nid.to_u64()].parent
     }
     ""
-}
-
-// The last valid `mask-type` of an element, in lower case, or nothing without one.
-priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
-    let last = ""
-    if nid.to_u64() < styled.node_style.len() {
-        // The cascade has already picked one from the attribute, the rules and the inline style.
-        if styled.pool.svg_node_decls.lookup(nid) is .Some(decls) {
-            for (name, value) in decls { if name == "mask-type" { last = value.clone() } }
-        }
-        return last
-    }
-    let attr = svg_parse_mask_keyword("mask-type", svg_get_attr_ci(dom, nid, "mask-type") ?? "") ?? ""
-    last = attr.clone()
-    let important = false
-    for d in parse_inline_declarations(svg_get_attr_ci(dom, nid, "style") ?? "") {
-        let is_all = d.property == "all" && !packed_str_has(";alpha;luminance;", svg_lower_ascii(d.value.trim()))
-        if (is_all || d.property == "mask-type") && (d.important || !important) {
-            let value: Option<str> = if std.text.eq_ignore_ascii_case(d.value.trim(), "revert-layer") { .Some(attr.clone()) } else { svg_parse_mask_keyword("mask-type", d.value) }
-            if value is .Some(v) {
-                last = v
-                important = d.important
-            }
-        }
-    }
-    last
-}
-
-priv fn svg_parse_mask_keyword(property: str, value: str) -> Option<str> {
-    let v = svg_lower_ascii(value.trim())
-    if packed_str_has(";alpha;luminance;initial;inherit;unset;revert;", v) { return .Some(v) }
-    if property != "mask-mode" { return .None }
-    // There can be a mode for every layer of a mask. An SVG element has one.
-    let modes = v.split(",")
-    for m in modes { if !packed_str_has(";alpha;luminance;match-source;", m.trim()) { return .None } }
-    .Some(modes[0].trim())
-}
-
-priv fn svg_render_mask_content(
-    dom: DomTree, mask_nid: u32, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32,
-    mut reg: FontRegistry, mut cmds: Vec<DrawCommand>,
-) {
-    let child = dom.nodes[mask_nid.to_u64()].first_child
-    while child != DOM_NONE {
-        svg_render_element(dom, child, st, vb_w, vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
-        child = dom.nodes[child.to_u64()].next_sibling
-    }
-}
-
-priv fn svg_draws_nothing(cmds: [DrawCommand]) -> bool {
-    for c in cmds {
-        match c {
-            DrawCommand.DrawPath { .. } | DrawCommand.DrawText { .. } | DrawCommand.DrawImage { .. } => return false
-            _ => {}
-        }
-    }
-    true
-}
-
-// Elements that are only drawn where others refer to them.
-priv fn svg_is_definition(tag: str) -> bool {
-    packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag)
 }
 
 priv fn svg_collect_clip_ops(
@@ -2204,7 +2090,7 @@ priv fn svg_shape_text_chunk_item(
 priv fn svg_push_text_item(mut chunk: Vec<SvgTextChunkItem>, move item: SvgTextChunkItem, st: SvgState) {
     let is_stroke_translucent = if item.run.stroke_color is .Some(c) { c.a < 255u8 } else { false }
     let is_translucent = is_stroke_translucent || item.run.color.a < 255u8
-    if st.is_mask_content && is_translucent && item.run.stroke_color.is_some() && !item.run.color.is_transparent() && !st.paint_order_stroke_first {
+    if st.is_in_mask && is_translucent && item.run.stroke_color.is_some() && !item.run.color.is_transparent() && !st.paint_order_stroke_first {
         let fill = item.clone()
         fill.run.stroke_color = .None
         fill.run.stroke_width = 0.0
@@ -3139,7 +3025,7 @@ priv fn svg_emit_shape(
     } else {
         // Drawing both at once lets a translucent stroke replace the fill, which can empty a mask.
         let is_translucent = std.f64.min(fill_alpha, stroke_alpha) < 0.999 || for c in [fill_color, stroke_color] { if c is .Some(v) && v.a < 255u8 { break true } } else { false }
-        let is_split = st.is_mask_content && is_translucent && has_fill && has_stroke && !st.paint_order_stroke_first
+        let is_split = st.is_in_mask && is_translucent && has_fill && has_stroke && !st.paint_order_stroke_first
         let path = VectorPath {
             ops: tx_ops
             fill_color
@@ -3229,7 +3115,7 @@ priv fn svg_render_element(
         return
     }
     let tag = svg_lower_ascii(dom.node_tag(node_id))
-    if svg_is_definition(tag) {
+    if packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag) {
         return
     }
 
@@ -3243,7 +3129,7 @@ priv fn svg_render_element(
     // Per SVG spec: an unresolved #id is ignored, whereas a resolved <clipPath>
     // that is empty or has only zero-area shapes clips everything (nothing drawn).
     let pushed_clip = false
-    if !st.clip_path_id.is_empty() && !defs.is_measuring {
+    if !st.clip_path_id.is_empty() && !st.is_measuring {
         if svg_lookup_clip(dom, mut defs, st.clip_path_id) is .Some(clip_nid) {
             let is_obb = svg_lower_ascii(svg_get_attr_ci(dom, clip_nid, "clippathunits") ?? "userspaceonuse") == "objectboundingbox"
             let clip_ctm = st.ctm
@@ -3274,12 +3160,12 @@ priv fn svg_render_element(
 
     // Apply mask="url(#id)" via PDF Soft-Mask Transparency Group (/Luminosity or /Alpha)
     let pushed_mask = false
-    if !st.mask_id.is_empty() && depth < 12 && !defs.is_measuring {
+    if !st.mask_id.is_empty() && depth < 12 && !st.is_measuring {
         if svg_lookup_mask(dom, mut defs, st.mask_id) is .Some(mask_nid) {
             let m_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskunits") ?? "objectboundingbox").trim())
             let mc_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskcontentunits") ?? "userspaceonuse").trim())
-            let mode = svg_mask_mode(dom, node_id, styled)
-            let is_alpha = mode == "alpha" || (mode.is_empty() && svg_mask_is_alpha(dom, mask_nid, styled))
+            let mode = svg_mask_keyword(dom, node_id, "mask-mode", styled)
+            let is_alpha = (if mode.is_empty() { svg_mask_keyword(dom, mask_nid, "mask-type", styled) } else { mode }) == "alpha"
             let ubbox = if m_units == "userspaceonuse" && mc_units != "objectboundingbox" {
                 Rect.zero()
             } else {
@@ -3311,35 +3197,15 @@ priv fn svg_render_element(
             let m_clip = svg_transform_ops(svg_build_rect_ops(mx, my, mw, mh, 0.0, 0.0).view_of(), st.ctm)
             mask_cmds.push(DrawCommand.SaveState)
             mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero })
-            // What is in the mask inherits from it, and not from the element it is on. A mask that is hidden or
-            // translucent, or a luminance mask without paint, doesn't pass on its style.
-            let color = svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color)
-            let mask_st = svg_default_state(mask_ctm, color)
-            svg_inherit_from_around(mut mask_st, dom, dom.nodes[mask_nid.to_u64()].parent, vb_w, vb_h, styled, is_alpha)
-            svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
-            let has_fill = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty()
-            let has_stroke = mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
-            let has_paint = has_fill || has_stroke
-            let is_clear = (has_fill && (mask_st.fill_opacity <= 0.0 || (mask_st.fill.has_color && svg_resolve_paint_color(mask_st.fill, mask_st.color).is_transparent())))
-                || (has_stroke && (mask_st.stroke_opacity <= 0.0 || (mask_st.stroke.has_color && svg_resolve_paint_color(mask_st.stroke, mask_st.color).is_transparent())))
-            let paint_opacity = std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)
-            let passes_style = (has_paint || is_alpha) && mask_st.visible && std.f64.min(mask_st.opacity, if is_alpha { 1.0 } else { paint_opacity }) >= 1.0
-            if !passes_style { mask_st = svg_default_state(mask_ctm, st.color) }
-            mask_st.ctm = mask_ctm
-            mask_st.is_mask_content = is_alpha || passes_style
-            let start = mask_cmds.len()
-            svg_render_mask_content(dom, mask_nid, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth, mut reg, mut mask_cmds)
-            if is_alpha && passes_style && !is_clear && svg_draws_nothing(mask_cmds.view_of()) {
-                // Chrome's PDF shows the element without such a mask, so don't lose it because of what is inherited.
-                mask_cmds.truncate(start)
-                mask_st = svg_default_state(mask_ctm, st.color)
-                svg_render_mask_content(dom, mask_nid, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth, mut reg, mut mask_cmds)
+            let mask_st = svg_mask_state(dom, mask_nid, mask_ctm, defs.root_color, vb_w, vb_h, styled)
+            let mc = dom.nodes[mask_nid.to_u64()].first_child
+            while mc != DOM_NONE {
+                svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
+                mc = dom.nodes[mc.to_u64()].next_sibling
             }
             mask_cmds.push(DrawCommand.RestoreState)
             cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
             pushed_mask = true
-            // Each part of a shape would be masked on its own, so nothing under this mask is split.
-            st.is_mask_content = false
         }
     }
 
@@ -3491,7 +3357,7 @@ priv fn svg_render_element(
                 }
             }
         }
-    } else if defs.is_measuring && tag != "text" {
+    } else if st.is_measuring && tag != "text" {
         // Only text is measured this way.
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
