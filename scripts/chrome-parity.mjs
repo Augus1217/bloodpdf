@@ -1036,8 +1036,8 @@ function loadBundledFonts() {
     .join('\n');
 
   const uaLayer = `@layer _bloodpdf_parity_ua {
-  :where(html, body, button, input, select, textarea) { font-family: "IBM Plex Sans", sans-serif; }
-  :where(code, pre, kbd, samp, tt) { font-family: "IBM Plex Mono", monospace; }
+  :where(html, body, button, input, select) { font-family: "IBM Plex Sans", sans-serif; }
+  :where(code, pre, kbd, samp, tt, textarea) { font-family: "IBM Plex Mono", monospace; }
 }`;
   const styleTag = `<style data-chrome-parity-fonts="true">\n${cssRules}\n${uaLayer}\n</style>`;
   return { fonts, styleTag };
@@ -3337,7 +3337,8 @@ Line 2</textarea>
       <blockquote style="background:#f8fafc;">Unstyled blockquote</blockquote>
       <hr size="4" noshade width="80%" align="left">
       <hr style="color:#dc2626;">
-      <p><font color="#2563eb" size="4" face="monospace">Legacy font tag</font></p>
+      <!-- IBM Plex Mono avoids Chrome macOS Menlo-Regular OS fallback (tested separately in css_test.blood) -->
+      <p><font color="#2563eb" size="4" face="IBM Plex Mono">Legacy font tag</font></p>
     </div>
   </div>
 
