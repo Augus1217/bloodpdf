@@ -15064,6 +15064,37 @@ priv fn subtree_needs_relayout_on_stretch(state: LayoutState, node_id: u32, dept
     false
 }
 
+priv fn has_size_container(state: LayoutState, node_id: u32, depth: u32) -> bool {
+    if depth >= 64u32 { return true }
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    if s.display == Display.None { return false }
+    if s.container_type == ContainerType.Size { return s.height.resolve_opt(-1.0).is_none() }
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element && has_size_container(state, cid, depth + 1u32) { return true }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
+// Grids and rows that wrap lay such items out twice at every level. Inside this many they do so once.
+priv const MAX_TWICE_LEVELS: u32 = 6u32
+
+// Whether an item without a height is, or contains, a size container that has none either. Its queries can
+// change once the item is stretched, even if it stays as high as it was.
+priv fn queries_need_height(state: LayoutState, node_id: u32) -> bool {
+    if state.styled.container_sheet.is_none() { return false }
+    let levels = 0u32
+    let cur = state.dom.nodes[node_id.to_u64()].parent
+    while cur != DOM_NONE {
+        let s = state.styled.pool.styles[state.styled.node_style_id(cur).to_u64()]
+        let is_flex = s.display == Display.Flex || s.display == Display.InlineFlex
+        if s.display == Display.Grid || s.display == Display.InlineGrid || (is_flex && s.flex_wrap != FlexWrap.Nowrap) { levels += 1u32 }
+        cur = state.dom.nodes[cur.to_u64()].parent
+    }
+    levels <= MAX_TWICE_LEVELS && has_size_container(state, node_id, 0u32)
+}
+
 priv fn flex_cross_offset(
     start_auto: bool,
     end_auto: bool,
@@ -16378,8 +16409,11 @@ priv fn layout_flex_box_impl(
                     let raw_ch = std.f64.max(0.0, line_cross - bm.top - bm.bottom - ivc)
                     let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
                     let target_h = std.f64.max(b.rect.h, clamped_h)
-                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && !it.is_pseudo
-                        && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32))
+                    let had_height = single_line_uses_container_cross && definite_ch.is_some()
+                    if !it.is_anon_text && !it.is_pseudo
+                        && ((target_h > b.rect.h + 0.01
+                                && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32)))
+                            || (!had_height && queries_need_height(state, it.node_id)))
                     {
                         b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, it.target_main, target_h, counted_before[info_idx])
                     } else if target_h > b.rect.h + 0.01 {
@@ -18320,6 +18354,7 @@ priv fn layout_grid_box_impl(
             let needs_relayout = is_subgrid_r
                 || (target_h > b.rect.h + 0.01 && !p.is_pseudo
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
+                || (!p.is_pseudo && queries_need_height(state, p.node_id))
             if needs_relayout {
                 let saved_sub_sid = p.style_id
                 if is_subgrid_c || is_subgrid_r {
