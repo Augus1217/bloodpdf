@@ -19184,50 +19184,52 @@ priv fn grid_item_need(
     .Some(clamp_content_height(st, need - vc, row_h, e.padding, e.border) + vc)
 }
 
-// Lays out item `i` of a grid for the second time, now that its row is known. What the first time added
-// is taken out, and `moved` says how far the marks of the items after this one moved.
+// The positioned content that the first layout of the items of a grid added, in reverse order.
+priv struct FirstPositioned {
+    abs: Vec<PendingAbs>
+    fixed: Vec<PendingAbs>
+    fixed_boxes: Vec<LayoutBox>
+}
+
+@inline(never)
+priv fn move_last<T: std.Storable>(mut from: Vec<T>, mut to: Vec<T>, n: u64, keep: bool) -> () {
+    for _ in 0..n {
+        let x: Option<T> = try { .Some(from.pop()?) } catch { std.NotFound { .. } => .None }
+        if move x is .Some(v) { if keep { to.push(move v) } }
+    }
+}
+
+// Puts back what the first layout added between two marks, or drops it.
+@inline(never)
+priv fn put_back_positioned(mut state: LayoutState, mut first: FirstPositioned, a: ItemLayoutMark, b: ItemLayoutMark, keep: bool) -> () {
+    move_last(mut first.abs, mut state.pending_abs, b.abs - a.abs, keep)
+    move_last(mut first.fixed, mut state.pending_fixed, b.fixed - a.fixed, keep)
+    move_last(mut first.fixed_boxes, mut state.fixed_boxes, b.fixed_boxes - a.fixed_boxes, keep)
+}
+
+@inline(never)
+priv fn take_positioned(mut state: LayoutState, a: ItemLayoutMark) -> FirstPositioned {
+    let first = FirstPositioned { abs: [], fixed: [], fixed_boxes: [] }
+    let (n_abs, n_fixed, n_boxes) = (state.pending_abs.len() - a.abs, state.pending_fixed.len() - a.fixed, state.fixed_boxes.len() - a.fixed_boxes)
+    move_last(mut state.pending_abs, mut first.abs, n_abs, true)
+    move_last(mut state.pending_fixed, mut first.fixed, n_fixed, true)
+    move_last(mut state.fixed_boxes, mut first.fixed_boxes, n_boxes, true)
+    move first
+}
+
+// Lays out item `i` of a grid for the second time, now that its row is known.
 @inline(never)
 priv fn layout_grid_item_again(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, area_w: f64, area_h: f64, href: str,
-    forced_w: Option<f64>, forced_h: Option<f64>, marks: [ItemLayoutMark], i: u64, mut moved: (i64, i64, i64),
+    forced_w: Option<f64>, forced_h: Option<f64>, marks: [ItemLayoutMark], i: u64,
 ) -> LayoutBox {
-    let (abs_tail, fixed_tail, boxes_tail) = (state.pending_abs.len(), state.pending_fixed.len(), state.fixed_boxes.len())
     restore_counts(mut state, marks[i])
     state.grid_item_depth += 1u32
     let b = layout_element_sized(mut state, mut fonts, node_id, area_w, area_h, href, forced_w, forced_h)
     state.grid_item_depth -= 1u32
     restore_counts(mut state, marks[marks.len() - 1u64])
-    let m = marks[i]
-    let after = marks[i + 1u64]
-    moved = (
-        moved.0 + put_tail(mut state.pending_abs, abs_tail, moved_mark(m.abs, moved.0), moved_mark(after.abs, moved.0)),
-        moved.1 + put_tail(mut state.pending_fixed, fixed_tail, moved_mark(m.fixed, moved.1), moved_mark(after.fixed, moved.1)),
-        moved.2 + put_tail(mut state.fixed_boxes, boxes_tail, moved_mark(m.fixed_boxes, moved.2), moved_mark(after.fixed_boxes, moved.2)),
-    )
     b
 }
-
-// Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
-priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
-    let added = v.len() - tail
-    if added == to - from {
-        for i in 0..added { v.swap(from + i, tail + i) }
-    } else {
-        // [old, rest, new] becomes [new, rest, old] and the old part is dropped.
-        reverse_part(mut v, to, tail)
-        reverse_part(mut v, tail, v.len())
-        reverse_part(mut v, from, v.len())
-    }
-    v.truncate(from + added + (tail - to))
-    added.to_i64() - (to - from).to_i64()
-}
-
-@inline(never)
-priv fn reverse_part<T: std.Storable>(mut v: Vec<T>, start: u64, end: u64) -> () {
-    for i in 0..((end - start) / 2u64) { v.swap(start + i, end - 1u64 - i) }
-}
-
-priv fn moved_mark(mark: u64, by: i64) -> u64 { (mark.to_i64() + by).to_u64() }
 
 priv fn block_size_has_pct(s: ComputedStyle) -> bool {
     length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height)
@@ -21251,7 +21253,7 @@ priv fn layout_grid_box_impl(
     let any_fr = for f in row_is_fr { if f { break true } } else { false }
     let auto_ch = (if any_fr { content_h } else { std.f64.max(content_h, total_gh) }) + grown_h
 
-    let moved: (i64, i64, i64) = (0, 0, 0)
+    let first_positioned = take_positioned(mut state, item_marks[0])
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
@@ -21334,6 +21336,7 @@ priv fn layout_grid_box_impl(
             if relayout && puts_off { relayout = false; state.put_off += 1u32 }
             if changes && !relayout { stretch_box_height(mut state, mut fonts, mut b, own_h) }
         }
+        put_back_positioned(mut state, mut first_positioned, item_marks[i], item_marks[i + 1u64], !relayout)
         if relayout {
             let saved_sub_sid = p.style_id
             if is_subgrid_c || is_subgrid_r {
@@ -21363,7 +21366,7 @@ priv fn layout_grid_box_impl(
             }
             let forced_w: Option<f64> = if has_pct && is_rep && !stretches_w { .None } else { .Some(b.rect.w) }
             state.subgrid_depth += if is_subgrid_r { 1u32 } else { 0u32 }
-            b = layout_grid_item_again(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h, item_marks.view_of(), i, mut moved)
+            b = layout_grid_item_again(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h, item_marks.view_of(), i)
             state.subgrid_depth -= if is_subgrid_r { 1u32 } else { 0u32 }
             if is_subgrid_c || is_subgrid_r {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
