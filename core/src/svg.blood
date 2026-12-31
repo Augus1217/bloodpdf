@@ -6,7 +6,6 @@ namespace bloodpdf
 // PDF vector DrawCommands (never rasterized).
 // ============================================================================
 
-@derive(Copy)
 pub struct SvgIntrinsicSize {
     pub width: f64
     pub height: f64
@@ -14,6 +13,8 @@ pub struct SvgIntrinsicSize {
     pub has_height: bool
     pub aspect_ratio: f64
     pub has_viewbox: bool = false
+    // The styles that a font-relative size was worked out with, if they hold at every size.
+    styled: Option<StyledTree> = .None
 }
 
 priv const SVG_KAPPA: f64 = 0.5522847498307936
@@ -161,11 +162,11 @@ priv fn svg_length_unit(s: str) -> str {
     if svg_read_number(length, 0) is .Some((_, end)) { svg_lower_ascii(length[end..length.len()].trim()) } else { "" }
 }
 
-// Parse SVG length into PDF points (1px = 0.75pt) for intrinsic dimensions
 priv fn svg_side_in_viewport_units(dom: DomTree, node_id: u32, name: str) -> bool {
     svg_length_unit(svg_get_attr_ci(dom, node_id, name) ?? "").starts_with("v")
 }
 
+// Parse SVG length into PDF points (1px = 0.75pt) for intrinsic dimensions
 priv fn svg_parse_length_pt(s: str, font_size: f64, rem: f64) -> Option<f64> {
     // A negative width or height, or an unknown unit, is an error, which leaves the size auto.
     // So does a size in percent or viewport units, which the SVG alone can't resolve.
@@ -1256,8 +1257,8 @@ priv struct SvgDefs {
     render_visits: u32
     use_expansions: u32
     bbox_visits: u32
-}
     font_size: f64 = 16.0 // That of the outermost <svg>, which `em` in gradients counts from.
+}
 
 priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
     let raw_opt: Option<str> = if svg_get_attr_ci(dom, node_id, "href") is .Some(h) {
@@ -1508,10 +1509,9 @@ pub fn svg_parse_viewbox(dom: DomTree, node_id: u32) -> Option<(f64, f64, f64, f
 }
 
 // The font size of an outermost <svg>. `standalone`: the SVG is a document of its own, with its own styles.
-priv fn svg_root_font_size(dom: DomTree, svg_node_id: u32, standalone: bool) -> f64 {
+priv fn svg_root_font_size(dom: DomTree, svg_node_id: u32, styled: StyledTree, standalone: bool) -> f64 {
     if standalone && dom.root_font_size != 16.0 { return dom.root_font_size }
     let st = svg_default_state(Matrix2D.identity(), Color.black())
-    let styled = if standalone { svg_document_styles(dom, 0.0, 0.0) } else { empty_styled_tree() }
     svg_apply_node_attrs(mut st, dom, svg_node_id, 0.0, 0.0, styled, !standalone)
     st.font_size
 }
@@ -1523,8 +1523,11 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     let ws = svg_get_attr_ci(dom, svg_node_id, "width") ?? ""
     let hs = svg_get_attr_ci(dom, svg_node_id, "height") ?? ""
     let em = 16.0
+    let kept: Option<StyledTree> = .None
     if packed_str_has(";em;ex;ch;", svg_length_unit(ws)) || packed_str_has(";em;ex;ch;", svg_length_unit(hs)) {
-        em = svg_root_font_size(dom, svg_node_id, standalone)
+        let styled = if standalone { svg_document_styles(dom, 0.0, 0.0) } else { empty_styled_tree() }
+        em = svg_root_font_size(dom, svg_node_id, styled, standalone)
+        if standalone && !svg_styles_use_viewport(dom) { kept = .Some(move styled) }
     }
     let w_opt = svg_parse_length_pt(ws, em, dom.root_font_size)
     let h_opt = svg_parse_length_pt(hs, em, dom.root_font_size)
@@ -1559,7 +1562,7 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     } else {
         2.0
     }
-    SvgIntrinsicSize { width: w, height: h, has_width: has_w, has_height: has_h, aspect_ratio: ratio, has_viewbox: has_vb }
+    SvgIntrinsicSize { width: w, height: h, has_width: has_w, has_height: has_h, aspect_ratio: ratio, has_viewbox: has_vb, styled: move kept }
 }
 
 priv fn svg_viewbox_matrix(
@@ -3351,18 +3354,7 @@ pub fn render_svg_node(
     mut reg: FontRegistry,
     inherited_color: Color,
 ) -> Vec<DrawCommand> {
-    draw_svg_document(dom, svg_node_id, target, mut reg, inherited_color, Map.new()).commands
-}
-
-priv fn draw_svg_document(
-    dom: DomTree,
-    svg_node_id: u32,
-    target: Rect,
-    mut reg: FontRegistry,
-    inherited_color: Color,
-    move images: Map<u32, RasterImageRef>,
-) -> SvgDrawing {
-    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, svg_document_styles(dom, target.w, target.h), move images, true)
+    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, svg_document_styles(dom, target.w, target.h), Map.new(), true).commands
 }
 
 // A standalone SVG document is styled by its own <style> elements.
@@ -3379,6 +3371,23 @@ priv fn svg_document_styles(dom: DomTree, w: f64, h: f64) -> StyledTree {
     let uses_var = for i in 0..dom.attrs.len() { if css_has_var_call(dom.attr_value(i)) { break true } } else { false }
     if css.len() == 0 && !uses_var { return empty_styled_tree() }
     compute_styles(dom, parse_stylesheet(css.into_str_lossy()), w, h)
+}
+
+// Whether the size an SVG image is drawn at can change its styles: by an at-rule or a viewport unit.
+priv fn svg_styles_use_viewport(dom: DomTree) -> bool {
+    for sheet in dom.styles { if sheet.contains("@") || svg_has_viewport_unit(sheet) { return true } }
+    for i in 0..dom.attrs.len() { if svg_has_viewport_unit(dom.attr_value(i)) { return true } }
+    false
+}
+
+priv fn svg_has_viewport_unit(s: str) -> bool {
+    let i: u64 = 2
+    while i < s.len() {
+        let c = s.byte(i - 2)
+        if (s.byte(i - 1) | 32u8) == 'v' && (c == '.' || (c >= '0' && c <= '9')) && (s.byte(i) | 32u8) >= 'b' { return true }
+        i += 1
+    }
+    false
 }
 
 pub fn render_svg_with_resources(
@@ -3410,13 +3419,13 @@ priv fn draw_svg(
         return SvgDrawing { commands: move cmds }
     }
     let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
-    let size = svg_intrinsic_size(dom, svg_node_id, standalone)
     let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if svg_parse_viewbox(dom, svg_node_id) is .Some(vb) {
         vb
     } else if standalone {
         // An image without a viewBox is stretched from its own width and height, if it has them, to
         // those it is drawn at.
         par = "none"
+        let size = svg_intrinsic_size(dom, svg_node_id, true)
         let own_w = if size.has_width && size.width > 0.0 { size.width } else { target.w }
         let own_h = if size.has_height && size.height > 0.0 { size.height } else { target.h }
         (0.0, 0.0, own_w / 0.75, own_h / 0.75)
@@ -3433,6 +3442,7 @@ priv fn draw_svg(
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, vb_h, styled, !standalone)
     // A `rem` in the root's own font size counts from 16px, not from that size.
     if standalone && dom.root_font_size != 16.0 { root_st.font_size = dom.root_font_size }
+    defs.font_size = root_st.font_size
     if root_st.display_none || root_st.opacity <= 0.0 {
         return SvgDrawing { commands: move cmds }
     }
@@ -3442,7 +3452,6 @@ priv fn draw_svg(
         cmd_save_clip_rect_sharp(mut cmds, target)
     }
 
-    defs.font_size = root_st.font_size
     let root_group_start = cmds.len()
     let need_root_group = (standalone || styled.node_style.is_empty()) && root_st.opacity < 1.0
     if need_root_group {
@@ -3477,7 +3486,7 @@ priv fn svg_parse_mini_dom(markup: str) -> (DomTree, Option<u32>) {
     }
     if root_opt is .Some(root) {
         dom.svg_root = root
-        if svg_lower_ascii(markup).contains("rem") { dom.root_font_size = svg_root_font_size(dom, root, true) }
+        if svg_lower_ascii(markup).contains("rem") { dom.root_font_size = svg_root_font_size(dom, root, svg_document_styles(dom, 0.0, 0.0), true) }
     }
     (dom, root_opt)
 }
