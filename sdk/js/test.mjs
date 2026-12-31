@@ -1242,6 +1242,9 @@ async function main() {
     assert.ok(clips(text(grids(2, section))).some((h) => h < 20));
     assert.ok(clips(text(grids(40, section))).every((h) => h > 100));
 
+    // A list item past the limit keeps its number.
+    assert.ok(text(grids(40, '<ol><li>North</li></ol>')).includes('(1. )'));
+
     // A running element that is met past the limit has its own layout in the page margin.
     const page = '<style>@page{margin:80pt;@top-center{content:element(h)}}</style>';
     const columns = 'display:grid;grid-template-columns:90pt 90pt';
