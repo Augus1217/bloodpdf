@@ -2809,3 +2809,44 @@ test "truetype cmap rejects out-of-table id_range_offset, fmt12 overflow, and un
     assert p3.cmap_fmt12.len() == 1
     assert ttf_cmap_lookup(p3, 0x0200) == 1u16
 }
+
+// CSS Fonts 4 §5.2: above 500 the heavier faces come first, so with faces at 300/400/700/900
+// weight 800 is drawn with 900, as in Chrome (a plain distance tied 700 and 900 and took the
+// face registered first). Below 400 lighter faces come first; from 400 to 500, faces up to 500.
+test "font registry weight matching follows the css fonts order" {
+    let reg = FontRegistry.new()
+    let ids: Vec<u32> = []
+    for w in [300u16, 400u16, 700u16, 900u16] {
+        let id = try {
+            reg.register_ttf(FontInput {
+                family: "WTest", weight: w, style: FontStyle.Normal,
+                data: font_test_build_custom_ttf("WTest", "WTest-W", 1000, false, w, false, false, 8)
+            })?
+        } catch { PdfError { .. } => { assert false; return } }
+        ids.push(id)
+    }
+    assert reg.resolve(["WTest"], 800, FontStyle.Normal) == ids[3]
+    assert reg.resolve(["WTest"], 600, FontStyle.Normal) == ids[2]
+    assert reg.resolve(["WTest"], 500, FontStyle.Normal) == ids[1]
+    assert reg.resolve(["WTest"], 450, FontStyle.Normal) == ids[1]
+    assert reg.resolve(["WTest"], 350, FontStyle.Normal) == ids[0]
+    assert reg.resolve(["WTest"], 200, FontStyle.Normal) == ids[0]
+    assert reg.resolve(["WTest"], 1000, FontStyle.Normal) == ids[3]
+    let it = try {
+        reg.register_ttf(FontInput {
+            family: "WTest", weight: 300, style: FontStyle.Italic,
+            data: font_test_build_custom_ttf("WTest", "WTest-LightItalic", 1000, false, 300, true, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // style still comes before weight
+    assert reg.resolve(["WTest"], 900, FontStyle.Italic) == it
+    assert reg.resolve(["WTest"], 900, FontStyle.Oblique) == it
+    // from 400 to 500, a 500 face wins over 400; below 400, the lighter 400 face wins over 500
+    let r2 = FontRegistry.new()
+    let w4 = try { r2.register_ttf(FontInput { family: "W2", weight: 400, style: FontStyle.Normal, data: font_test_build_custom_ttf("W2", "W2-4", 1000, false, 400, false, false, 8) })? } catch { PdfError { .. } => { assert false; return } }
+    let w5 = try { r2.register_ttf(FontInput { family: "W2", weight: 500, style: FontStyle.Normal, data: font_test_build_custom_ttf("W2", "W2-5", 1000, false, 500, false, false, 8) })? } catch { PdfError { .. } => { assert false; return } }
+    assert r2.resolve(["W2"], 450, FontStyle.Normal) == w5
+    assert r2.resolve(["W2"], 420, FontStyle.Normal) == w5
+    assert r2.resolve(["W2"], 300, FontStyle.Normal) == w4
+    assert r2.resolve(["W2"], 600, FontStyle.Normal) == w5
+}

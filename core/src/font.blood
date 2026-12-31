@@ -3287,8 +3287,27 @@ priv fn font_style_score(want: FontStyle, got: FontStyle) -> u32 {
     }
 }
 
+// How far face weight `b` is from the wanted weight `a` in the order of CSS Fonts 4 §5.2 step
+// 4.c (lower is better). Wanted 400 to 500: heavier faces up to 500 first, then lighter ones,
+// then heavier than 500. Below 400: lighter first, then heavier. Above 500: heavier first, then
+// lighter. So 800 picks 900 over 700, as Chrome does. The result stays under 3000.
 priv fn font_weight_diff(a: u16, b: u16) -> u32 {
-    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+    let want = a.to_u32()
+    let have = b.to_u32()
+    if have == want {
+        return 0u32
+    }
+    if want >= 400u32 && want <= 500u32 {
+        if have > want && have <= 500u32 { return have - want }
+        if have < want { return 1000u32 + (want - have) }
+        return 2000u32 + (have - want)
+    }
+    if want < 400u32 {
+        if have < want { return want - have }
+        return 1000u32 + (have - want)
+    }
+    if have > want { return have - want }
+    1000u32 + (want - have)
 }
 
 priv fn font_clean_bounds(raw: str) -> (u64, u64) {
@@ -3351,7 +3370,7 @@ priv fn font_find_best_ttf_slice(
     stretch: f64 = 100.0,
 ) -> Option<u32> {
     let best_id: Option<u32> = .None
-    let best_score: u32 = 1_000_000_000
+    let best_score: u32 = 4_000_000_000
     let has_target = fe > fs
     for i in 0..ttfs.len() {
         let entry = ttfs[i]
@@ -3367,8 +3386,11 @@ priv fn font_find_best_ttf_slice(
             true
         }
         if matched && (cp == 0u32 || ttf_cmap_lookup(entry.ttf, cp) != 0) {
-            let st_diff = (std.f64.abs(stretch - entry.stretch) * 10.0).to_u32()
-            let score = st_diff * 10000 + font_style_score(style, entry.style) * 100 + font_weight_diff(weight, entry.weight)
+            // stretch first, then style, then weight (CSS Fonts 4 §5.2 step 4): each level's
+            // factor is above the largest score of the levels after it
+            let st_raw = (std.f64.abs(stretch - entry.stretch) * 10.0).to_u32()
+            let st_diff = if st_raw > 3999u32 { 3999u32 } else { st_raw }
+            let score = st_diff * 1_000_000 + font_style_score(style, entry.style) * 10_000 + font_weight_diff(weight, entry.weight)
             if score < best_score {
                 best_score = score
                 best_id = .Some(entry.id)
