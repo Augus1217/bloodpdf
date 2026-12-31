@@ -254,22 +254,6 @@ priv struct Counted {
     twice: bool = false
 }
 
-priv struct GridRows {
-    width: f64
-    // The sizes of the containers around it, which container queries depend on.
-    containers: Vec<(f64, f64)>
-    heights: Vec<f64>
-    // The height of the grid, with its gaps.
-    total: f64
-}
-
-priv struct Measured {
-    // Its heights as an item of a column.
-    heights: Vec<ColumnItemHeight> = []
-    // The rows of a grid in an item that fits its content, from the first time it is laid out at a width.
-    rows: Option<GridRows> = .None
-}
-
 priv struct CounterEntry {
     name: str
     value: i32
@@ -320,14 +304,12 @@ priv struct LayoutState {
     reads_container_height: bool = false
     // Inside a column's item that fits its content, where an image has no height to be a percentage of.
     in_fitted_item: bool = false
-    // A flex or grid container that knows its height while percentages in it have nothing to count from.
-    cut_off_item: u32 = DOM_NONE
-    // Inside an item that is printed at the height of its content, which is more than its limit.
-    in_cut_item: bool = false
+    // A flex or grid container whose height comes from a limit, so percentages in it have nothing to count from.
+    limited_item: u32 = DOM_NONE
     // What was measured by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     measured: Map<u32, u32> = Map.new<u32, u32>()
-    measurements: Vec<Measured> = []
+    measurements: Vec<Vec<ColumnItemHeight>> = []
     // How many items around this one are laid out twice for the container queries in them.
     twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
@@ -16567,13 +16549,8 @@ priv struct FlexItemInfo {
     flex_shrink: f64
     frozen: bool
     unmeasured: bool = false
-    // The height of its content, if the item is at least that high, and the minimum it has without that.
+    // The height of its content, if the item starts from that.
     content_main: f64 = -1.0
-    declared_min: f64 = 0.0
-    // The height of its content without what a ratio gives.
-    full_main: f64 = -1.0
-    // The height of its content, if it shrinks from that since the column has reached a `max-height`.
-    shrinks_from: f64 = -1.0
 }
 
 // Bare text in a flex or grid container becomes an anonymous item. It inherits
@@ -17140,7 +17117,7 @@ priv fn layout_with_limit(
     let is_plain = (s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
         || s.display == Display.Inline || s.display == Display.InlineBlock)
         && (s.column_count <= 1u32 && s.column_width.is_auto() || children_read_height(state, node_id, s)) && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
-    let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
+    let is_container = is_grid(s) || s.display == Display.Flex || s.display == Display.InlineFlex
     if !is_plain && !is_container {
         return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
@@ -17149,12 +17126,12 @@ priv fn layout_with_limit(
     st.max_height = height
     state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
     let saved_in_fitted = state.in_fitted_item
-    let saved_cut_off = state.cut_off_item
+    let saved_limited = state.limited_item
     state.in_fitted_item = true
-    if is_container { state.cut_off_item = node_id }
+    if is_container { state.limited_item = node_id }
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.in_fitted_item = saved_in_fitted
-    state.cut_off_item = saved_cut_off
+    state.limited_item = saved_limited
     state.styled.node_style[node_id.to_u64()] = sid
     b
 }
@@ -17166,6 +17143,10 @@ priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
         && (!s.min_height.is_auto() || style_is_scroll_container(s) || !s.height.is_auto() || s.calc_height.is_some() || is_without_content(s))
 }
 
+priv fn is_grid(s: ComputedStyle) -> bool {
+    s.display == Display.Grid || s.display == Display.InlineGrid
+}
+
 priv fn is_flex_column(s: ComputedStyle) -> bool {
     s.flex_direction == FlexDirection.Column || s.flex_direction == FlexDirection.ColumnReverse
 }
@@ -17173,29 +17154,6 @@ priv fn is_flex_column(s: ComputedStyle) -> bool {
 // Whether the content of a box doesn't count in its height.
 priv fn is_without_content(s: ComputedStyle) -> bool {
     s.container_type == ContainerType.Size && s.aspect_ratio <= 0.001
-}
-
-// Whether a grid has rows or gaps that are a percentage of its height.
-priv fn has_percentage_rows(s: ComputedStyle) -> bool {
-    if s.row_gap_pct != 0.0 { return true }
-    for tracks in [s.grid_template_rows.view_of(), s.grid_auto_rows.view_of()] {
-        for t in tracks {
-            if t.is_pct || t.min_is_pct || t.max_is_pct || t.kind == TrackSizeKind.Calc
-                || t.min_kind == TrackBreadthKind.Calc || t.max_kind == TrackBreadthKind.Calc
-            {
-                return true
-            }
-        }
-    }
-    false
-}
-
-// Whether a grid has rows that count from its height, or an item with a height, a limit or an offset that
-// is a percentage of its row.
-priv fn grid_reads_rows(state: LayoutState, node_id: u32, display: Display) -> bool {
-    if display != Display.Grid && display != Display.InlineGrid { return false }
-    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
-    has_percentage_rows(s) || children_read_height(state, node_id, s)
 }
 
 // Whether an element has a child with a height, a limit or an offset that is a percentage of the height around it.
@@ -17222,8 +17180,6 @@ priv struct ColumnItemHeight {
     // The sizes of the containers around it, which container queries depend on.
     containers: Vec<(f64, f64)>
     height: f64
-    // The height without what a ratio gives.
-    content: f64
 }
 
 priv fn has_container_height_unit(css: str) -> bool {
@@ -17276,31 +17232,28 @@ priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], reads_he
 }
 
 @inline(never)
-priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool) -> Option<(f64, f64)> {
+priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool) -> Option<f64> {
     let .Some(idx) = state.measured.lookup(node_id) else { return .None }
-    for m in state.measurements[idx.to_u64()].heights {
+    for m in state.measurements[idx.to_u64()] {
         if m.sid == sid && m.cw == cw && m.avail_h == avail_h && m.fits == fits && m.in_fitted_item == state.in_fitted_item && m.line_clamp == state.line_clamp_remaining
             && same_containers(m.containers.view_of(), state.active_containers.view_of(), state.reads_container_height)
         {
-            return .Some((m.height, m.content))
+            return .Some(m.height)
         }
     }
     .None
 }
 
 @inline(never)
-priv fn measurement_of(mut state: LayoutState, node_id: u32) -> u64 {
-    if state.measured.lookup(node_id) is .Some(idx) { return idx.to_u64() }
+priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool, height: f64) {
     let idx = state.measurements.len()
-    state.measurements.push(Measured {})
-    state.measured.insert(node_id, idx.to_u32())
-    idx
-}
-
-@inline(never)
-priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool, height: f64, content: f64) {
-    let idx = measurement_of(mut state, node_id)
-    state.measurements[idx].heights.push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height, content })
+    if state.measured.lookup(node_id) is .Some(i) {
+        idx = i.to_u64()
+    } else {
+        state.measurements.push([])
+        state.measured.insert(node_id, idx.to_u32())
+    }
+    state.measurements[idx].push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height })
 }
 
 @inline(never)
@@ -17418,7 +17371,7 @@ priv fn measured_style(mut state: LayoutState, node_id: u32, sid: u32, fits: boo
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
     cw: f64, avail_h: f64, href: str, stretches: bool, fits: bool,
-) -> (f64, f64) {
+) -> f64 {
     let sid = state.styled.node_style_id(node_id)
     if known_column_height(state, node_id, sid, cw, avail_h, fits) is .Some(h) { return h }
     let auto_sid = measured_style(mut state, node_id, sid, fits)
@@ -17474,57 +17427,24 @@ priv fn measure_column_item(
             if own.height.resolve_opt(avail_h) is .Some(h) {
                 height = std.f64.min(height, to_content_h(own, h, pad, border) + pad.top + pad.bottom + border.top + border.bottom)
             }
-            height = if !own.min_height.is_auto() || style_is_scroll_container(own) || children_read_height(state, node_id, own) { from_ratio } else { std.f64.max(height, from_ratio) }
+            height = if style_is_scroll_container(own) || !own.min_height.is_auto() || children_read_height(state, node_id, own) { from_ratio } else { std.f64.max(height, from_ratio) }
         }
     }
-    keep_column_height(mut state, node_id, sid, cw, avail_h, fits, height, probe.rect.h)
-    (height, probe.rect.h)
+    keep_column_height(mut state, node_id, sid, cw, avail_h, fits, height)
+    height
 }
 
+// The height of a column's item that doesn't start from its content.
 @inline(never)
-priv fn style_with_min_height(mut state: LayoutState, sid: u32, height: f64) -> u32 {
-    let st = state.styled.pool.get(sid)
-    st.aspect_ratio = 0.0
-    st.min_height = Length.pt(height)
-    state.styled.pool.intern(move st)
-}
-
-// Whether a column's cut-off items print whole: only if the column and every box around it are plain blocks in the
-// normal flow. Elsewhere the rest of an item could print over what follows. The column itself can have a `max-height`
-// and clip, which is what cuts most items off. The page break doesn't move items with an offset, so there are none.
-@inline(never)
-priv fn prints_whole_items(state: LayoutState, column_id: u32, items: [FlexItemInfo]) -> bool {
-    for it in items {
-        let s = state.styled.pool.styles[it.style_id.to_u64()]
-        if s.position != Position.Static && !(s.top.is_auto() && s.bottom.is_auto()) { return false }
-    }
-    let id = column_id
-    while state.dom.node_parent(id) is .Some(parent) {
-        let s = state.styled.pool.styles[state.styled.node_style_id(id).to_u64()]
-        if s.display != (if id == column_id { Display.Flex } else { Display.Block })
-            || s.position != Position.Static || s.float != FloatKind.None
-            || !s.height.is_auto() || s.calc_height.is_some() || id != column_id && !s.max_height.is_none() || s.aspect_ratio > 0.001
-            || id != column_id && (s.overflow != Overflow.Visible || s.overflow_x != Overflow.Visible || s.overflow_y != Overflow.Visible)
-            || !(s.clip_path is ClipPathSpec.None) || s.line_clamp > 0u32 || s.column_count > 1u32 || !s.column_width.is_auto()
-            || s.container_type != ContainerType.Normal || s.contain_size || s.contain_layout || s.contain_paint { return false }
-        id = parent
-    }
-    true
-}
-
-// Whether a column's item prints at the height of its content, although it is cut off. In print, Chrome keeps the
-// place of such an item but not its height, unless a child counts from that height.
-@inline(never)
-priv fn is_cut_item(state: LayoutState, it: FlexItemInfo, has_fitted: bool) -> bool {
-    let s = state.styled.pool.styles[it.style_id.to_u64()]
-    let full = if it.full_main >= 0.0 {
-        it.full_main
-    } else if has_fitted && s.overflow != Overflow.Visible && s.height.is_auto() && s.flex_basis.is_auto() && s.aspect_ratio <= 0.001 {
-        it.base_main
-    } else { 0.0 }
-    full > it.target_main + 0.001 && s.display != Display.Table
-        && !is_replaced_elem(state.dom.node_tag(it.node_id), state.dom.nodes[it.node_id.to_u64()].is_svg)
-        && (s.display == Display.Grid || s.display == Display.InlineGrid || !children_read_height(state, it.node_id, s))
+priv fn unfitted_height(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, cw: f64, avail_h: f64, href: str, stretches: bool,
+) -> f64 {
+    let natural = measure_column_item(mut state, mut fonts, node_id, cw, avail_h, href, stretches, false)
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    let (pad, border) = (resolve_padding(s, cw), resolve_border(s))
+    let around = pad.top + pad.bottom + border.top + border.bottom
+    let h: Option<f64> = if s.height.resolve_opt(avail_h) is .Some(v) { .Some(v) } else { resolve_auto_height(s, natural - around, avail_h, around) }
+    if h is .Some(v) { to_content_h(s, v, pad, border) + around } else { natural }
 }
 
 priv fn layout_flex_box_impl(
@@ -17537,8 +17457,7 @@ priv fn layout_flex_box_impl(
     forced_outer_w: Option<f64>,
     forced_outer_h: Option<f64>,
 ) -> LayoutBox {
-    let own_sid = state.styled.node_style_id(node_id)
-    let sid = own_sid
+    let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, avail_w)
     let border = resolve_border(s)
@@ -17546,14 +17465,6 @@ priv fn layout_flex_box_impl(
     let v_chrome = pad.top + pad.bottom + border.top + border.bottom
     let href = effective_href(state.dom, node_id, inherited_href)
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
-
-    if state.in_fitted_item && forced_outer_h.is_none() && s.height.is_auto() && s.min_height.is_auto() && !style_is_scroll_container(s)
-        && !children_read_height(state, node_id, s) && aspect_ratio_raw_h(s, cw, pad, border) is .Some(h) {
-        // The content can exceed the height that a ratio gives.
-        sid = style_with_min_height(mut state, sid, h)
-        state.styled.node_style[node_id.to_u64()] = sid
-        s = state.styled.pool.styles[sid.to_u64()]
-    }
 
     // A forced height (from flex: 1 / inset: 0), explicit CSS height, or aspect-ratio gives a definite content height.
     let definite_ch: Option<f64> = if forced_outer_h is .Some(fh) {
@@ -17565,7 +17476,7 @@ priv fn layout_flex_box_impl(
     } else {
         .None
     }
-    let child_avail_h = if state.cut_off_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
+    let child_avail_h = if state.limited_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
     let is_row = s.flex_direction == FlexDirection.Row || s.flex_direction == FlexDirection.RowReverse
     let is_rtl = s.direction == Direction.Rtl
     let is_reverse = if is_row {
@@ -17602,14 +17513,7 @@ priv fn layout_flex_box_impl(
 
     let flat_children = collect_flattened_children(state, node_id)
     let can_fit = !is_row && definite_ch.is_none() && s_flex_wrap == FlexWrap.Nowrap
-    // The content of items that fit it can make a column reach a limit, which percentages don't count from.
-    let has_fitted = can_fit && !natural_column && for cid in flat_children {
-        let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
-        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element && fits_content(cs, child_avail_h)
-            && cs.display != Display.None && cs.position != Position.Absolute && cs.position != Position.Fixed { break true }
-    } else { false }
-    let saved_in_fitted_item = state.in_fitted_item
-    if has_fitted { state.in_fitted_item = true }
+    let has_fitted = false
     for fi_ch in 0..flat_children.len() {
         let cid = flat_children[fi_ch]
         let cn = state.dom.nodes[cid.to_u64()]
@@ -17703,8 +17607,6 @@ priv fn layout_flex_box_impl(
         let max_main = 1.0e9
         let unmeasured = false
         let content_main: f64 = -1.0
-        let full_main: f64 = -1.0
-        let declared_min = 0.0
         let fits = false
 
         if is_row {
@@ -17817,17 +17719,17 @@ priv fn layout_flex_box_impl(
             let auto_min = cs.min_height.is_auto() && !style_is_scroll_container(cs)
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
-            fits = can_fit && fits_content(cs, child_avail_h)
+            let stretches = column_item_stretches(s_align_items, cs)
+            fits = can_fit && fits_content(cs, child_avail_h) && (cs.aspect_ratio <= 0.001 || stretches || !style_is_scroll_container(cs))
             let is_empty = s_flex_wrap == FlexWrap.Nowrap && length_has_pct(cs.flex_basis) && is_without_content(cs)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
-            // Without limits, an item that fits its content is laid out with an automatic height right away. A grid is
-            // measured first if something in it counts from the height of its row.
-            unmeasured = needs_natural && !(fits && grid_reads_rows(state, cid, cs.display)) && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
+            // Without limits, an item that fits its content is laid out with an automatic height right away.
+            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
                 && (cs_min_h_opt.is_none() || (fits && cs_min_h_opt == .Some(0.0))) && cs_max_h_opt.is_none() && (fits || cs.calc_height.is_none()) && !is_empty
-            let (natural, content) = if needs_natural && !unmeasured && !is_empty {
-                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), fits)
+            let natural = if needs_natural && !unmeasured && !is_empty {
+                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, stretches, fits)
             } else {
-                (v_ch, v_ch)
+                v_ch
             }
             let cs = state.styled.pool.styles[csid.to_u64()]
             let preferred = if cs_h_opt is .Some(h_v) {
@@ -17852,13 +17754,12 @@ priv fn layout_flex_box_impl(
                 max_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mx, v_ch) } else { mx + v_ch }
             }
             if cs.min_height.is_auto() { min_main = std.f64.min(min_main, max_main) }
-            if fits && unmeasured {
-                content_main = 1.0e9
+            if fits && natural > max_main - 0.01 {
+                // Its own `max-height` cuts it off.
+                base_main = unfitted_height(mut state, mut fonts, cid, cw, child_avail_h, href, stretches)
             } else if fits {
-                content_main = natural
-                full_main = content
-                declared_min = min_main
-                min_main = std.f64.max(min_main, std.f64.min(natural, max_main))
+                content_main = if unmeasured { 1.0e9 } else { natural }
+                has_fitted = true
             }
         }
 
@@ -17886,8 +17787,6 @@ priv fn layout_flex_box_impl(
             frozen: false
             unmeasured
             content_main
-            full_main
-            declared_min
         })
         dom_idx = dom_idx + 1u64
     }
@@ -17905,16 +17804,11 @@ priv fn layout_flex_box_impl(
                 if !items[i].unmeasured { continue }
                 let chrome = items[i].base_main
                 let stretches = column_item_stretches(s_align_items, state.styled.pool.styles[items[i].style_id.to_u64()])
-                let (natural, content) = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, items[i].content_main >= 0.0)
+                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, items[i].content_main >= 0.0)
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
                 items[i].target_main = std.f64.clamp(natural, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
-                if items[i].content_main >= 0.0 {
-                    items[i].content_main = natural
-                    items[i].full_main = content
-                    items[i].declared_min = items[i].min_main
-                    items[i].min_main = items[i].target_main
-                }
+                if items[i].content_main >= 0.0 { items[i].content_main = natural }
             }
         }
     }
@@ -17933,11 +17827,25 @@ priv fn layout_flex_box_impl(
 
     // A column's automatic main size is the sum of its hypothetical outer
     // item sizes and gaps. Resolve calc-size and min/max before flexing.
-    let is_limited = state.cut_off_item == node_id
+    let is_limited = state.limited_item == node_id
     if !is_row && definite_ch.is_none() {
         let natural = if n_items > 1 { main_gap * (n_items - 1).to_f64() } else { 0.0 }
         for item in items {
             natural += item.target_main + item.margin_main_start + item.margin_main_end
+        }
+        if has_fitted && clamp_content_height(state.styled.pool.styles[sid.to_u64()], natural, avail_h, pad, border) < natural {
+            // A `max-height` leaves too little room for the content, so the items don't start from it.
+            for i in 0..n_items {
+                if items[i].content_main < 0.0 { continue }
+                let stretches = column_item_stretches(s_align_items, state.styled.pool.styles[items[i].style_id.to_u64()])
+                let base = unfitted_height(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches)
+                items[i].content_main = -1.0
+                items[i].base_content_main = std.f64.max(0.0, items[i].base_content_main + base - items[i].base_main)
+                items[i].base_main = base
+                natural -= items[i].target_main
+                items[i].target_main = std.f64.clamp(base, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
+                natural += items[i].target_main
+            }
         }
         let st = state.styled.pool.styles[sid.to_u64()]
         let calculated = resolve_auto_height(st, natural, avail_h, v_chrome)
@@ -17953,16 +17861,7 @@ priv fn layout_flex_box_impl(
             // FLX-03: definite_ch is always content height (finalize_container_box adds v_chrome).
             definite_ch = .Some(clamped)
         }
-        if clamped < natural {
-            is_limited = true
-            // A `max-height` leaves too little room, so items that fit their content shrink from it.
-            for i in 0..n_items {
-                if items[i].content_main < 0.0 { continue }
-                items[i].min_main = items[i].declared_min
-                items[i].shrinks_from = items[i].content_main
-                items[i].content_main = -1.0
-            }
-        }
+        if clamped < natural { is_limited = true }
     }
 
     // Group items into flex lines
@@ -18137,7 +18036,6 @@ priv fn layout_flex_box_impl(
         let auto_margin_slots: u64 = 0
 
         for i in ls..le {
-            let is_cut = can_fit && !is_reverse && is_cut_item(state, items[i], has_fitted) && prints_whole_items(state, node_id, items.view_of())
             let it = items[i]
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
@@ -18246,20 +18144,16 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some()))
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let content = std.f64.max(it.content_main, it.shrinks_from)
-                let has_content_height = content >= 1.0e9 || is_cut || (content > 0.0 && its.aspect_ratio <= 0.001 && std.f64.abs(it.target_main - content) <= 0.001)
-                let has_limit_height = it.shrinks_from >= 0.0 || it.content_main >= 0.0
+                let has_content_height = it.content_main >= 1.0e9 || (it.content_main > 0.0 && its.aspect_ratio <= 0.001 && std.f64.abs(it.target_main - it.content_main) <= 0.001)
+                let has_limit_height = it.content_main >= 0.0
                 let item_box = if has_content_height {
                     let saved_in_fitted = state.in_fitted_item
-                    let saved_in_cut = state.in_cut_item
                     state.in_fitted_item = true
-                    state.in_cut_item = saved_in_cut || is_cut
                     let own_sid = state.styled.node_style_id(it.node_id)
                     state.styled.node_style[it.node_id.to_u64()] = measured_style(mut state, it.node_id, own_sid, true)
                     let fitted = layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w)
                     state.styled.node_style[it.node_id.to_u64()] = own_sid
                     state.in_fitted_item = saved_in_fitted
-                    state.in_cut_item = saved_in_cut
                     fitted
                 } else if has_def_main || has_limit_height {
                     let ip = resolve_padding(its, cw)
@@ -18267,7 +18161,8 @@ priv fn layout_flex_box_impl(
                     let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
-                    if has_limit_height && its.aspect_ratio <= 0.001 {
+                    // The rows of a grid count from the height that the column shares.
+                    if has_limit_height && its.aspect_ratio <= 0.001 && !(definite_ch.is_some() && is_grid(its)) {
                         layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
@@ -18297,9 +18192,7 @@ priv fn layout_flex_box_impl(
                 }
             }
             let item_main_sz = if is_row { b.rect.w } else { b.rect.h }
-            let beyond = if is_cut { item_main_sz - it.target_main } else { 0.0 }
-            sum_final_main = sum_final_main + item_main_sz + it.margin_main_start + it.margin_main_end - beyond
-            items[i].margin_main_end -= beyond
+            sum_final_main = sum_final_main + item_main_sz + it.margin_main_start + it.margin_main_end
             line_boxes.push(.Some(move b))
         }
 
@@ -18689,8 +18582,6 @@ priv fn layout_flex_box_impl(
     )
     counters_exit_node(mut state, prev_cdepth)
     exit_container_if_needed(mut state, pushed_container)
-    state.in_fitted_item = saved_in_fitted_item
-    state.styled.node_style[node_id.to_u64()] = own_sid
     res_flex
 }
 
@@ -19103,31 +18994,6 @@ priv fn grid_align_stretches(eff_align: AlignItems, is_replaced: bool) -> bool {
 
 priv fn grid_justify_stretches(eff_j: JustifyItems, is_replaced: bool) -> bool {
     eff_j == JustifyItems.Stretch || ((eff_j == JustifyItems.Normal || eff_j == JustifyItems.Auto) && !is_replaced)
-}
-
-// The least height a grid item gives its row, if that isn't the height of its content. In an item that is printed
-// at the height of its content, only a height that is a percentage makes it less.
-priv fn shrinks_in_row(s: ComputedStyle, in_cut_item: bool) -> Option<f64> {
-    let has_pct = length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height)
-    if s.min_height.is_auto() && !style_is_scroll_container(s) { return .None }
-    if !s.height.is_auto() && !length_has_pct(s.height) || in_cut_item && !has_pct { return .None }
-    .Some(s.min_height.resolve_opt(-1.0) ?? 0.0)
-}
-
-// `auto` rows share the height that is left.
-priv fn grid_stretch_auto_rows(mut row_h: Vec<f64>, is_auto: [bool], collapsed: [bool], height: f64, gaps: f64) -> () {
-    let used = gaps
-    let count: u64 = 0u64
-    for r in 0..row_h.len() {
-        if collapsed[r] { continue }
-        used += row_h[r]
-        if is_auto[r] { count += 1u64 }
-    }
-    if count == 0u64 || height <= used + 0.01 { return }
-    let share = (height - used) / count.to_f64()
-    for r in 0..row_h.len() {
-        if !collapsed[r] && is_auto[r] { row_h[r] = row_h[r] + share }
-    }
 }
 
 // CSS Grid §11.5.1 DistributeSpaceToTracks: distribute `extra` across `indices`,
@@ -20447,27 +20313,17 @@ priv fn layout_grid_box_impl(
     let href = effective_href(state.dom, node_id, inherited_href)
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
 
-    let is_size_container = s.container_type == ContainerType.Size
-    // Rows from an earlier layout of the same content. The grid can be a container itself, so look before entering it.
-    let known_grid: Option<GridRows> = if state.in_fitted_item && state.measured.lookup(node_id) is .Some(m) && state.measurements[m.to_u64()].rows is .Some(g) && std.f64.abs(g.width - cw) < 0.01
-        && same_containers(g.containers.view_of(), state.active_containers.view_of(), state.reads_container_height) { .Some(g.clone()) } else { .None }
-    let containers_around = if state.in_fitted_item { container_sizes(state) } else { [] }
     // A forced height (from inset: 0 / flex: 1), explicit CSS height, or aspect-ratio gives a definite content height.
-    let counts_from_measured = false
     let definite_ch: Option<f64> = if forced_outer_h is .Some(fh) {
         .Some(std.f64.max(0.0, fh - v_chrome))
     } else if s.height.resolve_opt(avail_h) is .Some(hh) {
         .Some(clamp_content_height(s, to_content_h(s, hh, pad, border), avail_h, pad, border))
     } else if aspect_ratio_raw_h(s, cw, pad, border) is .Some(arh) {
         .Some(clamp_content_height(s, to_content_h(s, arh, pad, border), avail_h, pad, border))
-    } else if has_percentage_rows(s) && known_grid is .Some(g) {
-        // Rows and gaps that are a percentage count from the height the grid had without them.
-        counts_from_measured = true
-        .Some(clamp_content_height(s, g.total, avail_h, pad, border))
     } else {
         .None
     }
-    let child_avail_h = if state.cut_off_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
+    let child_avail_h = if state.limited_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
     let s_col_gap = blink_layout_unit_trunc_pt(s.column_gap + (s.column_gap_pct / 100.0) * cw)
     let s_row_gap = blink_layout_unit_trunc_pt(if definite_ch is .Some(dch) { s.row_gap + (s.row_gap_pct / 100.0) * dch } else { s.row_gap })
     let s_justify_content = s.justify_content
@@ -20502,8 +20358,7 @@ priv fn layout_grid_box_impl(
     let grid_direct_abs: Vec<(u64, u32)> = []
     let grid_direct_fixed: Vec<(u64, u32)> = []
 
-    // Container queries don't see a height that was only measured, as in Chrome, so the content stays the same.
-    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, cw, if counts_from_measured { .None } else { definite_ch })
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, cw, definite_ch)
 
     let grid_before_txt = ""
     let grid_after_txt = ""
@@ -20814,110 +20669,6 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    // R2-GRD-16: Collapse unoccupied auto-fit rows
-    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    if has_row_auto_fit {
-        let row_used: Vec<bool> = Vec.filled<bool>(num_rows, false)
-        for pi in 0..placed.len() {
-            for dr in 0..placed[pi].row_span {
-                if placed[pi].row + dr < num_rows {
-                    row_used[placed[pi].row + dr] = true
-                }
-            }
-        }
-        for r in 0..num_rows {
-            let is_af = if r >= row_offset && (r - row_offset) < row_is_autofit_tpl.len() {
-                row_is_autofit_tpl[r - row_offset]
-            } else {
-                false
-            }
-            if is_af && !row_used[r] {
-                row_collapsed[r] = true
-            }
-        }
-    }
-    let active_rows: u64 = 0
-    for r in 0..num_rows {
-        if !row_collapsed[r] { active_rows = active_rows + 1u64 }
-    }
-
-    // CSS Grid §11 Track Sizing Algorithm for Rows (GRD-02, GRD-05, R2-GRD-10, R2-GRD-11, R2-GRD-12, R2-GRD-16)
-    let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_gl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_gl_inf: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
-    let row_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
-    let row_is_fit: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_fit_limit: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_is_fr: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let row_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let row_is_auto: Vec<bool> = Vec.filled<bool>(num_rows, false)
-    let has_def_ch = definite_ch.is_some()
-
-    // Step 1: Initialize Row Track Sizes
-    for r in 0..num_rows {
-        let tr_opt = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
-        if tr_opt is .Some(tr) {
-            let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
-            vpush_track_kind(mut row_min_kinds, min_k)
-            vpush_track_kind(mut row_max_kinds, max_k)
-            row_is_fit[r] = is_fit
-            if row_collapsed[r] { continue }
-            let b_sz = grid_eval_breadth(min_k, min_v, min_pct, definite_ch) ?? 0.0
-            row_h[r] = b_sz
-            if is_fit {
-                // CSS Grid §7.2.1: unresolved % in fit-content(%) on auto-height row behaves as unclamped auto.
-                row_fit_limit[r] = grid_eval_breadth(max_k, max_v, max_pct, definite_ch) ?? 1.0e9
-                row_gl_inf[r] = true
-            } else if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(mx) {
-                row_gl[r] = std.f64.max(b_sz, mx)
-            } else if max_k == TrackBreadthKind.Fr {
-                row_is_fr[r] = true
-                row_fr_vals[r] = std.f64.max(0.0, max_v)
-                row_gl_inf[r] = true
-            } else {
-                row_gl_inf[r] = true
-                if max_k == TrackBreadthKind.Auto { row_is_auto[r] = true }
-            }
-        } else {
-            vpush_track_kind(mut row_min_kinds, TrackBreadthKind.Auto)
-            vpush_track_kind(mut row_max_kinds, TrackBreadthKind.Auto)
-            if !row_collapsed[r] {
-                row_gl_inf[r] = true
-                row_is_auto[r] = true
-            }
-        }
-    }
-
-    // Percentages in an item count from its rows, once they are known.
-    let keeps_rows = state.in_fitted_item && (child_avail_h < 0.0 || known_grid.is_some())
-    // The content of a grid that is a size container itself can change with its height.
-    let known_rows: Vec<f64> = if keeps_rows && !is_size_container && known_grid is .Some(g) && g.heights.len() == num_rows && !(has_row_auto_fit && definite_ch.is_some()) { g.heights.clone() } else { [] }
-    let has_known_rows = !known_rows.is_empty()
-    if has_known_rows && definite_ch is .Some(dch) {
-        // Size them again for the height of the grid: from the minimum of their items up to the height they had.
-        let known_gl = move known_rows
-        known_rows = Vec.filled<f64>(num_rows, 0.0)
-        for p in placed {
-            let least = if p.is_anon_text || p.is_pseudo { Option<f64>.None } else { shrinks_in_row(state.styled.pool.styles[p.style_id.to_u64()], state.in_cut_item) }
-            for r in p.row..std.num.min(num_rows, p.row + p.row_span) { known_rows[r] = std.f64.max(known_rows[r], least ?? known_gl[r]) }
-        }
-        for r in 0..num_rows {
-            if row_is_fit[r] {
-                known_gl[r] = std.f64.min(known_gl[r], row_fit_limit[r])
-            } else if !row_gl_inf[r] {
-                known_gl[r] = row_gl[r]
-            }
-            known_rows[r] = if grid_breadth_is_definite(row_min_kinds[r], true) { row_h[r] } else { std.f64.min(known_rows[r], known_gl[r]) }
-            known_gl[r] = std.f64.max(known_gl[r], known_rows[r])
-        }
-        let gaps = s_row_gap * (num_rows.to_f64() - 1.0)
-        grid_maximize_tracks(mut known_rows, known_gl.view_of(), row_is_fr.view_of(), row_collapsed.view_of(), dch, gaps)
-        grid_expand_fr_tracks(mut known_rows, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, gaps)
-        if s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch {
-            grid_stretch_auto_rows(mut known_rows, row_is_auto.view_of(), row_collapsed.view_of(), dch, gaps)
-        }
-    }
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let counted_before: Vec<Counted> = Vec.filled<Counted>(placed.len() + 1u64, Counted {})
     let twice_depth = state.twice_depth
@@ -21004,20 +20755,88 @@ priv fn layout_grid_box_impl(
                 grid_apply_subgrid_cols_to_style(mut sub_st, col_w.view_of(), col_collapsed.view_of(), col_line_names.view_of(), p.col, p.col_span, span_w, eff_col_gap, s_is_rtl)
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
             }
-            let row_avail_h = if has_known_rows {
-                let sum = s_row_gap * (p.row_span.to_f64() - 1.0)
-                for r in p.row..p.row + p.row_span { sum += known_rows[r] }
-                if sum > 0.0 { sum } else { -1.0 }
-            } else {
-                child_avail_h
-            }
-            let laid = layout_element(mut state, mut fonts, p.node_id, span_w, row_avail_h, href, forced_w)
+            let laid = layout_element(mut state, mut fonts, p.node_id, span_w, child_avail_h, href, forced_w)
             if is_subgrid_c {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }
             laid
         }
         item_boxes.push(.Some(move b))
+    }
+
+    // R2-GRD-16: Collapse unoccupied auto-fit rows
+    let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    if has_row_auto_fit {
+        let row_used: Vec<bool> = Vec.filled<bool>(num_rows, false)
+        for pi in 0..placed.len() {
+            for dr in 0..placed[pi].row_span {
+                if placed[pi].row + dr < num_rows {
+                    row_used[placed[pi].row + dr] = true
+                }
+            }
+        }
+        for r in 0..num_rows {
+            let is_af = if r >= row_offset && (r - row_offset) < row_is_autofit_tpl.len() {
+                row_is_autofit_tpl[r - row_offset]
+            } else {
+                false
+            }
+            if is_af && !row_used[r] {
+                row_collapsed[r] = true
+            }
+        }
+    }
+    let active_rows: u64 = 0
+    for r in 0..num_rows {
+        if !row_collapsed[r] { active_rows = active_rows + 1u64 }
+    }
+
+    // CSS Grid §11 Track Sizing Algorithm for Rows (GRD-02, GRD-05, R2-GRD-10, R2-GRD-11, R2-GRD-12, R2-GRD-16)
+    let row_h: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_gl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_gl_inf: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_min_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
+    let row_max_kinds: Vec<TrackBreadthKind> = Vec.with_capacity<TrackBreadthKind>(num_rows)
+    let row_is_fit: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_fit_limit: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_is_fr: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let row_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_is_auto: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let has_def_ch = definite_ch.is_some()
+
+    // Step 1: Initialize Row Track Sizes
+    for r in 0..num_rows {
+        let tr_opt = grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
+        if tr_opt is .Some(tr) {
+            let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
+            vpush_track_kind(mut row_min_kinds, min_k)
+            vpush_track_kind(mut row_max_kinds, max_k)
+            row_is_fit[r] = is_fit
+            if row_collapsed[r] { continue }
+            let b_sz = grid_eval_breadth(min_k, min_v, min_pct, definite_ch) ?? 0.0
+            row_h[r] = b_sz
+            if is_fit {
+                // CSS Grid §7.2.1: unresolved % in fit-content(%) on auto-height row behaves as unclamped auto.
+                row_fit_limit[r] = grid_eval_breadth(max_k, max_v, max_pct, definite_ch) ?? 1.0e9
+                row_gl_inf[r] = true
+            } else if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(mx) {
+                row_gl[r] = std.f64.max(b_sz, mx)
+            } else if max_k == TrackBreadthKind.Fr {
+                row_is_fr[r] = true
+                row_fr_vals[r] = std.f64.max(0.0, max_v)
+                row_gl_inf[r] = true
+            } else {
+                row_gl_inf[r] = true
+                if max_k == TrackBreadthKind.Auto { row_is_auto[r] = true }
+            }
+        } else {
+            vpush_track_kind(mut row_min_kinds, TrackBreadthKind.Auto)
+            vpush_track_kind(mut row_max_kinds, TrackBreadthKind.Auto)
+            if !row_collapsed[r] {
+                row_gl_inf[r] = true
+                row_is_auto[r] = true
+            }
+        }
     }
 
     // R2-GRD-12: Compute per-row baseline metrics for single-row baseline-aligned items
@@ -21246,41 +21065,37 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    // The heights of the items can count from these rows, so the rows don't count from the items again.
-    if has_known_rows {
-        for r in 0..num_rows {
-            if !row_collapsed[r] { row_h[r] = known_rows[r] }
-        }
-    }
-
     if definite_ch is .Some(dch) {
         // Step 4: Iterative FindFrSize over ALL rows (including grid-auto-rows!)
         grid_expand_fr_tracks(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
         // Step 5: Stretch `auto` rows
         if (s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch) && active_rows > 0u64 {
-            grid_stretch_auto_rows(mut row_h, row_is_auto.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
-        }
-    } else {
-        // CSS Grid §11.7.1: Indefinite free space `fr` row expansion:
-        if state.in_fitted_item {
-            for i in 0..placed.len() {
-                if placed[i].row_span == 1u64 && row_is_fr[placed[i].row] && item_boxes[i] is .Some(ib) {
-                    let im = box_margin(ib, state.edges)
-                    row_h[placed[i].row] = std.f64.max(row_h[placed[i].row], ib.rect.h + im.top + im.bottom)
+            let used_h = total_row_gaps
+            let auto_cnt: u64 = 0
+            for r in 0..num_rows {
+                if row_collapsed[r] { continue }
+                used_h = used_h + row_h[r]
+                if row_is_auto[r] {
+                    auto_cnt = auto_cnt + 1u64
+                }
+            }
+            if auto_cnt > 0u64 && dch > used_h + 0.01 {
+                let add_each = (dch - used_h) / auto_cnt.to_f64()
+                for r in 0..num_rows {
+                    if !row_collapsed[r] && row_is_auto[r] {
+                        row_h[r] = row_h[r] + add_each
+                    }
                 }
             }
         }
+    } else {
+        // CSS Grid §11.7.1: Indefinite free space `fr` row expansion:
         grid_expand_indefinite_fr(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of())
     }
 
-    if has_known_rows && definite_ch.is_none() { row_h = known_rows }
     let total_gh = total_row_gaps
     for r in 0..num_rows {
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
-    }
-    if keeps_rows && !has_known_rows && definite_ch.is_none() {
-        let idx = measurement_of(mut state, node_id)
-        state.measurements[idx].rows = .Some(GridRows { width: cw, containers: move containers_around, heights: row_h.clone(), total: total_gh })
     }
     let raw_free_gh = if definite_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)
@@ -21412,7 +21227,7 @@ priv fn layout_grid_box_impl(
                 }
             } else if target_h > b.rect.h + 0.01 {
                 stretch_box_height(mut state, mut fonts, mut b, target_h)
-            } else if target_h < b.rect.h - 0.01 && !(has_known_rows && ps.overflow != Overflow.Visible && state.cut_off_item != node_id && grid_breadth_is_intrinsic(row_min_kinds[p.row], true)) {
+            } else if target_h < b.rect.h - 0.01 {
                 let cur_cr = box_content_rect(b, state.edges, state.extras.view_of())
                 let dh = target_h - b.rect.h
                 b.rect.h = target_h
@@ -21453,7 +21268,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        apply_relative_offset(mut state, mut b, cw, if has_known_rows { span_h } else { child_avail_h }, s_is_rtl)
+        apply_relative_offset(mut state, mut b, cw, child_avail_h, s_is_rtl)
         push_box(mut children_boxes, move b)
     }
 
