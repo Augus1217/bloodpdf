@@ -264,6 +264,8 @@ priv struct LayoutState {
     measured_grid: u32 = DOM_NONE
     grid_rows_bottom: f64 = 0.0
     subgrid_depth: u32 = 0u32
+    // Elements in grid items that lost a percentage height for now, with the style they had.
+    dropped_pct: Vec<(u32, u32)> = []
     record_toc_nodes: bool = false
     saw_target_ref: bool = false
     next_inline_span_id: u32 = 1u32
@@ -13999,6 +14001,7 @@ priv fn drop_indefinite_pct_height(mut state: LayoutState, node_id: u32) -> () {
     if is_replaced_elem(state.dom.node_tag(node_id), node.is_svg) {
         return
     }
+    if state.grid_item_depth > 0u32 { state.dropped_pct.push((node_id, sid)) }
     let ms = state.styled.pool.get(sid)
     if length_has_pct(ms.height) {
         ms.height = Length.auto()
@@ -15028,6 +15031,31 @@ priv fn subtree_needs_relayout_on_stretch(state: LayoutState, node_id: u32, dept
                     return true
                 }
             }
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
+priv fn style_needs_height(s: ComputedStyle) -> bool {
+    block_size_has_pct(s) || length_has_pct(s.top) || length_has_pct(s.bottom)
+        || s.calc_height.is_some() || !s.position_exprs.is_empty() || s.position == Position.Absolute || s.position == Position.Fixed
+        || s.display == Display.Flex || s.display == Display.InlineFlex || s.display == Display.Grid || s.display == Display.InlineGrid
+}
+
+// Whether something in an element can change with the height of the element. True when in doubt.
+priv fn content_needs_height(state: LayoutState, node_id: u32, depth: u32) -> bool {
+    if depth >= 64u32 { return true }
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    if s.container_type == ContainerType.Size || s.column_count > 1u32 || !s.column_width.is_auto() { return true }
+    for pseudo in [state.styled.before_style_id(node_id), state.styled.after_style_id(node_id)] {
+        if pseudo is .Some(sid) { if style_needs_height(state.styled.pool.styles[sid.to_u64()]) { return true } }
+    }
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+            if cs.display != Display.None && (style_needs_height(cs) || content_needs_height(state, cid, depth + 1u32)) { return true }
         }
         cid = state.dom.next_sibling(cid)
     }
@@ -16935,12 +16963,13 @@ priv fn block_size_has_pct(s: ComputedStyle) -> bool {
     length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height)
 }
 
+priv fn is_row_subgrid(s: ComputedStyle) -> bool { s.subgrid_rows && (s.display == Display.Grid || s.display == Display.InlineGrid) }
+
 // How far a row with an automatic minimum has to grow for an item with the margin box height
 // `item_h` (CSS Grid §6.6). Content that can be cut off asks for no room, and neither does an item
 // that spans several rows of which one is flexible. What is in a row subgrid is in the row itself.
 priv fn grid_item_min_height(s: ComputedStyle, edges: BoxEdges, item_h: f64, is_replaced: bool, spans_flexible: bool) -> f64 {
-    let is_subgrid = s.subgrid_rows && (s.display == Display.Grid || s.display == Display.InlineGrid)
-    if is_subgrid || (!s.height.is_auto() && !length_has_pct(s.height)) { return item_h }
+    if is_row_subgrid(s) || (!s.height.is_auto() && !length_has_pct(s.height)) { return item_h }
     if s.min_height.is_auto() && !spans_flexible && (is_replaced || !is_scroll_container(s)) { return item_h }
     let (m, pad, border) = (edges.margin, edges.padding, edges.border)
     let least = clamp_content_height(s, 0.0, -1.0, pad, border)
@@ -17771,6 +17800,7 @@ priv fn layout_grid_box_impl(
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     let item_avail_hs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
+    let dropped_mark = state.dropped_pct.len()
     let item_marks: Vec<ItemLayoutMark> = Vec.with_capacity<ItemLayoutMark>(placed.len() + 1u64)
     for i in 0..placed.len() {
         item_marks.push(mark_item_layout(state))
@@ -17847,11 +17877,13 @@ priv fn layout_grid_box_impl(
                 .None
             }
             let without_pct = false
+            let without_content = false
             // A percentage is a part of the row. Unless the row has a set height, it isn't known yet.
             if block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH {
                 let track = grid_row_track_at(p.row, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of())
                 item_avail_h = if p.row_span == 1u64 { set_track_size(track, definite_ch) ?? -1.0 } else { -1.0 }
                 without_pct = is_rep && item_avail_h < 0.0
+                without_content = item_avail_h < 0.0 && ps.container_type == ContainerType.Size
             }
             // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
             let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
@@ -17873,12 +17905,23 @@ priv fn layout_grid_box_impl(
             if is_subgrid_c || without_pct {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }
+            if without_content {
+                // The content of a size container doesn't count in its height.
+                let e = state.edges.edges[laid.edges_id.to_u64()]
+                stretch_box_height(mut state, mut fonts, mut laid, e.padding.top + e.padding.bottom + e.border.top + e.border.bottom)
+            }
             laid
         }
         item_boxes.push(.Some(move b))
         item_avail_hs.push(item_avail_h)
     }
     item_marks.push(mark_item_layout(state))
+    // The second layout knows more heights, so it starts from the original percentages.
+    for i in dropped_mark..state.dropped_pct.len() {
+        let (id, sid) = state.dropped_pct[i]
+        state.styled.node_style[id.to_u64()] = sid
+    }
+    state.dropped_pct.truncate(dropped_mark)
 
     // R2-GRD-16: Collapse unoccupied auto-fit rows
     let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
@@ -17957,6 +18000,7 @@ priv fn layout_grid_box_impl(
     // R2-GRD-12: Compute per-row baseline metrics for single-row baseline-aligned items
     let row_max_bl: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let row_max_under: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_min_under: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let item_baselines: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
 
     // Step 2a: Non-spanning items (row_span == 1)
@@ -17984,12 +18028,15 @@ priv fn layout_grid_box_impl(
             let ih = ib.rect.h + im.top + im.bottom
             let ps_bl = state.styled.pool.styles[p.style_id.to_u64()]
             let eff_a_bl = if p.is_anon_text { s_align_items } else { resolve_item_align(s_align_items, ps_bl.align_self) }
-            if eff_a_bl == AlignItems.Baseline && (p.is_anon_text || (!ps_bl.margin_top.is_auto() && !ps_bl.margin_bottom.is_auto())) {
+            if eff_a_bl == AlignItems.Baseline && (p.is_anon_text || (!is_row_subgrid(ps_bl) && !ps_bl.margin_top.is_auto() && !ps_bl.margin_bottom.is_auto())) {
                 let bl_raw = flex_item_baseline_offset(ib, im, state.runs, state.styled.pool.styles.view_of())
                 item_baselines[i] = bl_raw
                 let bl = bl_raw + im.top
                 row_max_bl[r] = std.f64.max(row_max_bl[r], bl)
-                row_max_under[r] = std.f64.max(row_max_under[r], (if row_min_kinds[r] == TrackBreadthKind.Auto { item_min_h[i] } else { ih }) - bl)
+                row_max_under[r] = std.f64.max(row_max_under[r], ih - bl)
+                // Content that can be cut off only counts for as far as there is room.
+                let least = if (has_def_ch || row_is_fit[r]) && row_min_kinds[r] == TrackBreadthKind.Auto { item_min_h[i] } else { ih }
+                row_min_under[r] = std.f64.max(row_min_under[r], least - bl)
             }
             let min_k = row_min_kinds[r]
             let max_k = row_max_kinds[r]
@@ -18020,15 +18067,16 @@ priv fn layout_grid_box_impl(
             let bl_need = row_max_bl[r] + row_max_under[r]
             if grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
                 let eff_bl = if !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(row_max_kinds[r], has_def_ch) {
-                    std.f64.min(bl_need, row_gl[r])
+                    std.f64.min(row_max_bl[r] + row_min_under[r], row_gl[r])
                 } else {
-                    bl_need
+                    row_max_bl[r] + row_min_under[r]
                 }
                 row_h[r] = std.f64.max(row_h[r], eff_bl)
             }
             if row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
-                if row_gl_inf[r] { row_gl[r] = bl_need; row_gl_inf[r] = false }
-                else { row_gl[r] = std.f64.max(row_gl[r], bl_need) }
+                let most = if row_is_fit[r] { std.f64.min(bl_need, row_fit_limit[r]) } else { bl_need }
+                if row_gl_inf[r] { row_gl[r] = most; row_gl_inf[r] = false }
+                else { row_gl[r] = std.f64.max(row_gl[r], most) }
             }
         }
         if !row_collapsed[r] && !row_gl_inf[r] && row_gl[r] < row_h[r] {
@@ -18354,7 +18402,8 @@ priv fn layout_grid_box_impl(
         if active_r_sp > 1u64 {
             span_h = span_h + eff_row_gap * (active_r_sp - 1u64).to_f64()
         }
-        let eff_align = resolve_item_align(s_align_items, ps.align_self)
+        // A row subgrid always fills its rows.
+        let eff_align = if is_row_subgrid(ps) { AlignItems.Stretch } else { resolve_item_align(s_align_items, ps.align_self) }
         let ps_h_auto = ps.height.is_auto()
         let mt_auto = ps.margin_top.is_auto()
         let mb_auto = ps.margin_bottom.is_auto()
@@ -18395,7 +18444,7 @@ priv fn layout_grid_box_impl(
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
                 || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
-                    && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
+                    && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || content_needs_height(state, p.node_id, 0u32)))
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
         } else if has_pct && std.f64.abs(item_avail_hs[i] - span_h) > 0.01 {
             let e = state.edges.edges[b.edges_id.to_u64()]
@@ -18404,7 +18453,7 @@ priv fn layout_grid_box_impl(
             let changes = std.f64.abs(own_h - b.rect.h) > 0.01
             let is_flex_or_grid = b.kind == BoxKind.Flex || b.kind == BoxKind.Grid
             relayout = is_rep || (b.kind != BoxKind.Block && !is_flex_or_grid) || (is_flex_or_grid && (changes || rows_have_pct(ps)))
-                || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)
+                || content_needs_height(state, p.node_id, 0u32)
             if changes && !relayout { stretch_box_height(mut state, mut fonts, mut b, own_h) }
         }
         if relayout {
@@ -18424,7 +18473,9 @@ priv fn layout_grid_box_impl(
         }
         // GRD-08 + R2-GRD-12 + R2-GRD-15: margin: auto overrides align-self / justify-self; baseline & margin-box center
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
-            std.f64.max(bm.top, row_max_bl[p.row] - item_baselines[i])
+            // The second layout can move the baseline down.
+            let bl = flex_item_baseline_offset(b, bm, state.runs, state.styled.pool.styles.view_of())
+            std.f64.max(bm.top, row_max_bl[p.row] - std.f64.max(item_baselines[i], bl))
         } else {
             flex_cross_offset(mt_auto, mb_auto, eff_align, area_h, aligned_h ?? b.rect.h, bm.top, bm.bottom, false, false)
         }
