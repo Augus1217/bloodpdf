@@ -11962,23 +11962,38 @@ pub fn emit_gaussian_blur_rect(mut out: Vec<DrawCommand>, rect: Rect, radii: Cor
     cmd_fill_blurred_rect(mut out, rect, clamp_radii_to_rect(radii, rect), color, sigma)
 }
 
+// Above 0 in what fills SVG text. That gets no shadow: it is an area, and its letters would be in the text
+// of the page twice.
+priv fn next_text_fill_depth(cmd: DrawCommand, depth: u32) -> u32 {
+    match cmd {
+        DrawCommand.ClipText { outlines: true, .. } => std.num.max(depth, 1u32)
+        DrawCommand.SaveState if depth > 0u32 => depth + 1u32
+        DrawCommand.RestoreState if depth > 0u32 => depth - 1u32
+        _ => depth
+    }
+}
+
+// How many commands count for the limits of a shadow. The tiles of a pattern in text don't.
+priv fn count_shadow_cmds(cmds: [DrawCommand]) -> u64 {
+    let (n, depth) = (0u64, 0u32)
+    for i in 0..cmds.len() {
+        depth = next_text_fill_depth(cmds[i], depth)
+        if depth == 0u32 { n += 1 }
+        if n >= MAX_PAGE_FILTER_CMDS { break }
+    }
+    n
+}
+
 priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, sh_color: Color, max_out: u64) -> Vec<DrawCommand> {
     let out: Vec<DrawCommand> = []
     if sh_color.is_transparent() || max_out < 4u64 { return out }
     let limit = max_out - 1u64
     cmd_save_transform(mut out, Matrix2D.translate(ox, oy))
     let blend_skip_depth: u32 = 0u32
-    // What fills SVG text gets no shadow: it is an area, and its letters would be in the text of the page twice.
     let text_fill_depth: u32 = 0u32
     for i in 0..src.len() {
-        if text_fill_depth > 0u32 {
-            match src[i] {
-                DrawCommand.SaveState => { text_fill_depth += 1u32 }
-                DrawCommand.RestoreState => { text_fill_depth -= 1u32 }
-                _ => {}
-            }
-            if text_fill_depth > 0u32 { continue }
-        }
+        text_fill_depth = next_text_fill_depth(src[i], text_fill_depth)
+        if text_fill_depth > 0u32 { continue }
         if blend_skip_depth > 0u32 {
             match src[i] {
                 DrawCommand.BeginBlendGroup { .. } => { blend_skip_depth += 1u32 }
@@ -12012,7 +12027,6 @@ priv fn build_drop_shadow_cmds(src: [DrawCommand], ox: f64, oy: f64, blur: f64, 
                 }
             }
             DrawCommand.ClipPath { ops, fill_rule } => { if out.len() < limit { cmd_clip_path(mut out, ops.clone(), fill_rule) } }
-            DrawCommand.ClipText { outlines: true, .. } => { text_fill_depth = 1u32 }
             DrawCommand.FillRect { rect, radii, color } => {
                 if !color.is_transparent() && out.len() < limit {
                     let a = ((color.a.to_u32() * sh_color.a.to_u32() + 127u32) / 255u32).to_u8()
@@ -12248,14 +12262,10 @@ priv fn apply_css_filters(mut cmds: Vec<DrawCommand>, start_idx: u64, filters: [
                 }
             }
             FilterOp.DropShadow { offset_x, offset_y, blur, color } => {
-                let page_rem = if cmds.len() + cur.len() < MAX_PAGE_FILTER_CMDS {
-                    MAX_PAGE_FILTER_CMDS - (cmds.len() + cur.len())
-                } else { 0u64 }
-                let elem_rem = if cur.len() < MAX_FILTER_DRAW_CMDS {
-                    MAX_FILTER_DRAW_CMDS - cur.len()
-                } else { 0u64 }
-                let max_shadow = std.num.min(page_rem, elem_rem)
-                if max_shadow >= 4u64 && cur.len() < MAX_FILTER_DRAW_CMDS {
+                let own = count_shadow_cmds(cur.view_of())
+                let used = count_shadow_cmds(cmds.view_of()) + own
+                if used < MAX_PAGE_FILTER_CMDS && own < MAX_FILTER_DRAW_CMDS {
+                    let max_shadow = std.num.min(MAX_PAGE_FILTER_CMDS - used, MAX_FILTER_DRAW_CMDS - own)
                     let shadow_cmds = build_drop_shadow_cmds(cur.view_of(), offset_x, offset_y, blur, color, max_shadow)
                     let combined: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(shadow_cmds.len() + cur.len())
                     cmd_append(mut combined, move shadow_cmds)
