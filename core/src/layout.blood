@@ -4023,15 +4023,18 @@ priv fn layout_svg_element(
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     // D9: Lay out HTML descendants inside any <foreignObject> children of this <svg>.
     let fo_children: Vec<LayoutBox> = []
-    let svg_sx = if sz.has_viewbox && sz.width > 0.0 { cw / sz.width } else { 0.75 }
-    let svg_sy = if sz.has_viewbox && sz.height > 0.0 { ch / sz.height } else { 0.75 }
+    let (svg_sx, svg_sy, svg_vbx, svg_vby): (f64, f64, f64, f64) = if svg_parse_viewbox(state.dom, node_id) is .Some((vbx, vby, vbw, vbh)) {
+        (cw / vbw, ch / vbh, vbx, vby)
+    } else {
+        (0.75, 0.75, 0.0, 0.0)
+    }
     let fo_scan = state.dom.first_child(node_id)
     while fo_scan != DOM_NONE {
         if state.dom.nodes[fo_scan.to_u64()].kind == NodeKind.Element
             && std.text.eq_ignore_ascii_case(state.dom.node_tag(fo_scan), "foreignobject")
         {
-            let fx = (parse_attr_f64_opt(state.dom, fo_scan, "x") ?? 0.0) * svg_sx
-            let fy = (parse_attr_f64_opt(state.dom, fo_scan, "y") ?? 0.0) * svg_sy
+            let fx = ((parse_attr_f64_opt(state.dom, fo_scan, "x") ?? 0.0) - svg_vbx) * svg_sx
+            let fy = ((parse_attr_f64_opt(state.dom, fo_scan, "y") ?? 0.0) - svg_vby) * svg_sy
             let fw = (parse_attr_f64_opt(state.dom, fo_scan, "width") ?? 0.0) * svg_sx
             let fh = (parse_attr_f64_opt(state.dom, fo_scan, "height") ?? 0.0) * svg_sy
             if fw > 0.0 && fh > 0.0 {
@@ -4271,8 +4274,27 @@ priv fn make_form_svg_box(
     move cmds: Vec<DrawCommand>,
     inherited_href: str,
 ) -> LayoutBox {
+    // Native replaced controls (checkbox, radio, range, color, progress, meter) paint their own
+    // visual appearance via svg_commands rather than CSS background/border, while preserving
+    // CSS outline, opacity, visibility, and transforms.
+    let st = state.styled.pool.get(sid)
+    let needs_clean = !st.background_color.is_transparent()
+        || st.border_top.width > 0.0
+        || st.border_right.width > 0.0
+        || st.border_bottom.width > 0.0
+        || st.border_left.width > 0.0
+    let draw_sid = if needs_clean {
+        st.background_color = Color.transparent()
+        st.border_top = BorderSide.none()
+        st.border_right = BorderSide.none()
+        st.border_bottom = BorderSide.none()
+        st.border_left = BorderSide.none()
+        state.styled.pool.intern(move st)
+    } else {
+        sid
+    }
     let eid = state.edges.intern(BoxEdges { margin, padding: EdgeValues.zero(), border: EdgeValues.zero() })
-    let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w, h }, sid, eid, 0u32, 0u16, [])
+    let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w, h }, draw_sid, eid, 0u32, 0u16, [])
     let eidx = box_extra_ensure(mut b, mut state.extras)
     state.extras[eidx].svg_commands = move cmds
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
@@ -4421,13 +4443,18 @@ priv fn layout_form_control(
             anc = state.dom.nodes[anc.to_u64()].parent
         }
     }
-    let border_col = if disabled { Color.rgb(203u8, 213u8, 225u8) } else { Color.rgb(100u8, 116u8, 139u8) }
+    let border_col = if disabled { Color.rgba(118u8, 118u8, 118u8, 77u8) } else { Color.rgb(118u8, 118u8, 118u8) }
     let accent_col = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { s.accent_color ?? Color.rgb(37u8, 99u8, 235u8) }
-    let text_col = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { s.color }
-    let gray_bdr = if disabled { Color.rgb(180u8, 180u8, 180u8) } else { Color.rgb(118u8, 118u8, 118u8) }
+    let text_col = if disabled {
+        if s.color == Color.black() { Color.rgb(84u8, 84u8, 84u8) } else { s.color }
+    } else {
+        s.color
+    }
+    let gray_bdr = if disabled { Color.rgba(118u8, 118u8, 118u8, 77u8) } else { Color.rgb(118u8, 118u8, 118u8) }
     let blue_acc = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { s.accent_color ?? Color.rgb(0u8, 117u8, 255u8) }
     let chk_lum = 0.2126 * blue_acc.r.to_f64() + 0.7152 * blue_acc.g.to_f64() + 0.0722 * blue_acc.b.to_f64()
     let chk_stroke_col = if chk_lum > 180.0 { Color.black() } else { Color.white() }
+    let norm_lh = fonts.normal_line_height_pt(font_id, font_size)
 
     match packed_str_idx(";input;textarea;select;progress;", tag) {
         0 => {
@@ -4503,40 +4530,94 @@ priv fn layout_form_control(
                     }
                 }
                 let ratio = if mx > mn { std.f64.clamp((val - mn) / (mx - mn), 0.0, 1.0) } else { 0.5 }
-                let track_h = 4.5
+                let track_h = 6.0
                 let track_y = (rh - track_h) * 0.5
-                let thumb_d = 10.5
+                let thumb_d = 11.25
                 let thumb_x = ratio * std.f64.max(0.0, rw - thumb_d)
                 let cmds: Vec<DrawCommand> = []
-                push_form_fill_rect(mut cmds, 0.0, track_y, rw, track_h, track_h * 0.5, Color.rgb(226u8, 232u8, 240u8))
-                push_form_fill_rect(mut cmds, 0.0, track_y, thumb_x + thumb_d * 0.5, track_h, track_h * 0.5, accent_col)
+                let tx = 1.125
+                let ty = track_y + 0.375
+                let tw = std.f64.max(2.0, rw - 2.25)
+                let th = std.f64.max(1.0, track_h - 0.75)
+                let tr = std.f64.min(tw * 0.5, th * 0.5)
+                let tk = tr * 0.55228475
+                let trk = VectorPath.empty()
+                trk.ops = [
+                    PathOp.MoveTo { x: tx + tr, y: ty }
+                    PathOp.LineTo { x: tx + tw - tr, y: ty }
+                    PathOp.CurveTo { x1: tx + tw - tr + tk, y1: ty, x2: tx + tw, y2: ty + tr - tk, x: tx + tw, y: ty + tr }
+                    PathOp.CurveTo { x1: tx + tw, y1: ty + th - tr + tk, x2: tx + tw - tr + tk, y2: ty + th, x: tx + tw - tr, y: ty + th }
+                    PathOp.LineTo { x: tx + tr, y: ty + th }
+                    PathOp.CurveTo { x1: tx + tr - tk, y1: ty + th, x2: tx, y2: ty + th - tr + tk, x: tx, y: ty + th - tr }
+                    PathOp.CurveTo { x1: tx, y1: ty + tr - tk, x2: tx + tr - tk, y2: ty, x: tx + tr, y: ty }
+                    PathOp.Close
+                ]
+                trk.fill_color = .Some(Color.rgb(239u8, 239u8, 239u8))
+                trk.stroke_color = .Some(Color.rgba(118u8, 118u8, 118u8, 128u8))
+                trk.stroke_width = 0.75
+                cmds.push(DrawCommand.DrawPath { path: move trk })
+                push_form_fill_rect(mut cmds, 0.75, track_y, std.f64.max(0.0, thumb_x + thumb_d * 0.5 - 0.75), track_h, track_h * 0.5, accent_col)
                 push_form_fill_rect(mut cmds, thumb_x, (rh - thumb_d) * 0.5, thumb_d, thumb_d, thumb_d * 0.5, accent_col)
                 return make_form_svg_box(mut state, node_id, sid, margin, rw, rh, move cmds, inherited_href)
             }
             if it_idx == 4 {
-                // D14: Blink default <input type="color"> is 44px x 23px (33pt x 17.25pt).
-                let sw = resolve_form_dim(s.width, avail_w, 14.0, 33.0)
-                let sh = resolve_form_dim(s.height, avail_h, 12.0, 17.25)
+                // Blink default <input type="color"> is 50px x 27px (37.5pt x 20.25pt).
+                let sw = resolve_form_dim(s.width, avail_w, 14.0, 37.5)
+                let sh = resolve_form_dim(s.height, avail_h, 12.0, 20.25)
                 let swatch_col = if state.dom.node_get_attr(node_id, "value") is .Some(v) { parse_color(v) ?? Color.black() } else { Color.black() }
+                let bg_col = if s.background_color.is_transparent() { Color.rgb(239u8, 239u8, 239u8) } else { s.background_color }
+                let custom_bg = bg_col != Color.rgb(239u8, 239u8, 239u8)
+                let bdr_c = if custom_bg { Color.black() } else { border_col }
+                let rad: f64 = if custom_bg { 0.0 } else { 1.5 }
+                let col_st = state.styled.pool.get(sid)
+                col_st.background_color = bg_col
+                col_st.border_top = BorderSide.none()
+                col_st.border_right = BorderSide.none()
+                col_st.border_bottom = BorderSide.none()
+                col_st.border_left = BorderSide.none()
+                col_st.border_radius = if rad > 0.0 { CornerRadii.uniform(rad) } else { CornerRadii.zero() }
+                let col_sid = state.styled.pool.intern(move col_st)
                 let cmds: Vec<DrawCommand> = []
-                push_form_fill_rect(mut cmds, 0.0, 0.0, sw, sh, 2.0, Color.rgb(239u8, 239u8, 239u8))
-                push_form_stroke_rect(mut cmds, 0.375, 0.375, sw - 0.75, sh - 0.75, 1.5, border_col)
-                push_form_fill_rect(mut cmds, 3.0, 2.25, std.f64.max(1.0, sw - 6.0), std.f64.max(1.0, sh - 4.5), 0.0, swatch_col)
-                return make_form_svg_box(mut state, node_id, sid, margin, sw, sh, move cmds, inherited_href)
+                push_form_stroke_rect(mut cmds, 0.375, 0.375, sw - 0.75, sh - 0.75, rad, bdr_c)
+                push_form_fill_rect(mut cmds, 3.75, 4.5, std.f64.max(1.0, sw - 7.5), std.f64.max(1.0, sh - 9.0), 0.0, swatch_col)
+                push_form_stroke_rect(mut cmds, 4.125, 4.875, std.f64.max(1.0, sw - 8.25), std.f64.max(1.0, sh - 9.75), 0.0, Color.rgb(119u8, 119u8, 119u8))
+                let eid = state.edges.intern(BoxEdges { margin, padding: EdgeValues.zero(), border: EdgeValues.zero() })
+                let b = make_layout_box(BoxKind.Svg, Rect { x: 0.0, y: 0.0, w: sw, h: sh }, col_sid, eid, 0u32, 0u16, [])
+                let eidx = box_extra_ensure(mut b, mut state.extras)
+                state.extras[eidx].svg_commands = move cmds
+                attach_node_metadata(mut state, mut b, node_id, inherited_href)
+                return b
             }
             if it_idx == 5 || it_idx == 6 || it_idx == 7 {
                 // D11: <input type="button"> has empty default value (not "Button") in HTML5/Blink.
                 let lbl = state.dom.node_get_attr(node_id, "value") ?? (if it_idx == 6 { "Submit" } else if it_idx == 7 { "Reset" } else { "" })
                 let tw = if lbl.is_empty() { 0.0 } else { fonts.measure_text(font_id, lbl, font_size, s.letter_spacing, s.ligatures, s.numeric) }
-                let fp = resolve_form_pad(pad, 1.5, 4.5, 1.5, 4.5)
-                let min_btn_w = if lbl.is_empty() { 9.0 } else { 16.0 }
+                let fp = resolve_form_pad(pad, 0.75, 4.5, 0.75, 4.5)
+                let min_btn_w = if lbl.is_empty() { 12.0 } else { 16.0 }
                 let bw = resolve_form_dim(s.width, avail_w, min_btn_w, tw + fp.left + fp.right + border.left + border.right)
-                let bh = resolve_form_dim(s.height, avail_h, 12.0, ascent + descent + fp.top + fp.bottom + border.top + border.bottom)
-                let (btn_sid, btn_ls) = intern_form_field_style(mut state, sid, mut border, Color.rgb(239u8, 239u8, 239u8), border_col, 2.0, false)
+                let bh = resolve_form_dim(s.height, avail_h, 12.0, norm_lh + fp.top + fp.bottom + border.top + border.bottom)
+                let use_native_btn = s.background_color == Color.rgb(239u8, 239u8, 239u8)
+                    && s.border_top.style == BorderStyle.Outset
+                    && s.border_top.color == Color.black()
+                let (btn_sid, btn_ls) = if use_native_btn {
+                    let st = state.styled.pool.get(sid)
+                    let bs = BorderSide { width: 0.75, style: BorderStyle.Solid, color: border_col }
+                    st.border_top = bs
+                    st.border_right = bs
+                    st.border_bottom = bs
+                    st.border_left = bs
+                    if st.border_radius.is_zero() {
+                        st.border_radius = CornerRadii.uniform(1.5)
+                    }
+                    let ls = st.letter_spacing
+                    (state.styled.pool.intern(move st), ls)
+                } else {
+                    intern_form_field_style(mut state, sid, mut border, Color.rgb(239u8, 239u8, 239u8), border_col, 0.0, false)
+                }
                 let r_start: u32 = 0u32
                 let r_len: u16 = 0u16
                 if !lbl.is_empty() {
-                    r_start = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), (bh + ascent - descent) * 0.5, btn_ls, 0.0, true, ligatures, numeric)
+                    r_start = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), border.top + fp.top + ascent, btn_ls, 0.0, true, ligatures, numeric)
                     r_len = 1u16
                 }
                 return make_form_inline_box(mut state, node_id, btn_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
@@ -4554,40 +4635,79 @@ priv fn layout_form_control(
             } else if !raw_val.is_empty() { raw_val } else { placeholder }
             let fp = resolve_form_pad(pad, 0.75, 1.5, 0.75, 1.5)
             let sz_n = parse_attr_u32(state.dom, node_id, "size", 20u32)
-            let avg_ch = fonts.measure_text(font_id, "0", font_size, s.letter_spacing, s.ligatures, s.numeric)
-            let eff_ch = if avg_ch > 1.0 { avg_ch * 0.85 } else { font_size * 0.50 }
-            let def_inp_w = std.f64.min(sz_n.to_f64() * eff_ch + fp.left + fp.right + border.left + border.right, avail_w)
+            // Blink LayoutTextControlSingleLine::PreferredContentLogicalWidth:
+            // avg_char_px = round(x_advance_px), extra_px = round(1.05 * fs_px) - avg_char_px.
+            let x_w_px = fonts.measure_text(font_id, "x", font_size, s.letter_spacing, s.ligatures, s.numeric) * (96.0 / 72.0)
+            let fs_px = font_size * (96.0 / 72.0)
+            let avg_px = if x_w_px > 1.0 { std.f64.floor(x_w_px + 0.5) } else { std.f64.floor(fs_px * 0.525 + 0.5) }
+            let extra_px = std.f64.max(0.0, std.f64.floor(fs_px * 1.05 + 0.5) - avg_px)
+            let content_w_pt = (sz_n.to_f64() * avg_px + extra_px) * 0.75
+            let def_inp_w = std.f64.min(content_w_pt + fp.left + fp.right + border.left + border.right, avail_w)
             let bw = resolve_form_dim(s.width, avail_w, 16.0, def_inp_w)
-            let bh = resolve_form_dim(s.height, avail_h, 12.0, ascent + descent + fp.top + fp.bottom + border.top + border.bottom)
+            let bh = resolve_form_dim(s.height, avail_h, 12.0, norm_lh + fp.top + fp.bottom + border.top + border.bottom)
             let bg_def = if disabled { Color.rgb(248u8, 250u8, 252u8) } else { Color.white() }
-            let (inp_sid, inp_ls) = intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 2.5, true)
-            let run_col = if is_placeholder { Color.rgb(148u8, 163u8, 184u8) } else { text_col }
+            let use_native_inp = s.background_color == Color.white()
+                && s.border_top.style == BorderStyle.Inset
+                && !disabled
+            let (inp_sid, inp_ls) = if use_native_inp {
+                // Keep CSS border_radius=0 so CSS `outline` stays square like Blink, while painting
+                // the native 2px-radius 1px #767676 border inside svg_commands.
+                let st = state.styled.pool.get(sid)
+                st.background_color = Color.transparent()
+                st.border_top = BorderSide.none()
+                st.border_right = BorderSide.none()
+                st.border_bottom = BorderSide.none()
+                st.border_left = BorderSide.none()
+                st.overflow = Overflow.Hidden
+                let ls = st.letter_spacing
+                (state.styled.pool.intern(move st), ls)
+            } else {
+                intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 0.0, true)
+            }
+            let run_col = if is_placeholder { Color.rgb(117u8, 117u8, 117u8) } else { text_col }
             let r_start: u32 = 0u32
             let r_len: u16 = 0u16
             if !display_txt.is_empty() {
-                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, (bh + ascent - descent) * 0.5, inp_ls, 0.0, true, ligatures, numeric)
+                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, border.top + fp.top + ascent, inp_ls, 0.0, true, ligatures, numeric)
                 r_len = 1u16
             }
-            return make_form_inline_box(mut state, node_id, inp_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
+            let box_pad = if use_native_inp {
+                EdgeValues { top: fp.top + border.top, right: fp.right + border.right, bottom: fp.bottom + border.bottom, left: fp.left + border.left }
+            } else {
+                fp
+            }
+            let box_bdr = if use_native_inp { EdgeValues.zero() } else { border }
+            let b = make_form_inline_box(mut state, node_id, inp_sid, margin, box_pad, box_bdr, bw, bh, r_start, r_len, inherited_href)
+            if use_native_inp {
+                box_set_content_rect(mut b, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, state.edges, mut state.extras)
+                let cmds: Vec<DrawCommand> = []
+                push_form_fill_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.white())
+                push_form_stroke_rect(mut cmds, 0.375, 0.375, std.f64.max(1.0, bw - 0.75), std.f64.max(1.0, bh - 0.75), 1.5, Color.rgba(118u8, 118u8, 118u8, 191u8))
+                let eidx = box_extra_ensure(mut b, mut state.extras)
+                state.extras[eidx].svg_commands = move cmds
+            }
+            return b
         }
         1 => {
             let cols = parse_attr_u32(state.dom, node_id, "cols", 20u32).to_f64()
             let rows = parse_attr_u32(state.dom, node_id, "rows", 2u32).to_f64()
             let lh = resolve_line_height_for_font(fonts, font_id, s)
             let fp = resolve_form_pad(pad, 1.5, 1.5, 1.5, 1.5)
-            let ch_w = fonts.measure_text(font_id, "0", font_size, s.letter_spacing, s.ligatures, s.numeric)
-            let eff_ch = if ch_w > 1.0 { ch_w } else { font_size * 0.6 }
-            let bw = resolve_form_dim(s.width, avail_w, 30.0, std.f64.min(cols * eff_ch + fp.left + fp.right + border.left + border.right, avail_w))
-            let bh = resolve_form_dim(s.height, avail_h, 16.0, rows * lh + fp.top + fp.bottom + border.top + border.bottom + 1.5)
+            let x_w_px = fonts.measure_text(font_id, "x", font_size, s.letter_spacing, s.ligatures, s.numeric) * (96.0 / 72.0)
+            let avg_px = if x_w_px > 1.0 { std.f64.floor(x_w_px + 0.5) } else { std.f64.floor(font_size * (96.0 / 72.0) * 0.6 + 0.5) }
+            // Blink HTMLTextAreaElement::PreferredContentLogicalWidth: cols * avg_char_w + 15px scrollbar
+            let ta_cw = (cols * avg_px + 15.0) * 0.75
+            let bw = resolve_form_dim(s.width, avail_w, 30.0, std.f64.min(ta_cw + fp.left + fp.right + border.left + border.right, avail_w))
+            let bh = resolve_form_dim(s.height, avail_h, 16.0, rows * lh + fp.top + fp.bottom + border.top + border.bottom)
             let bg_def = if disabled { Color.rgb(248u8, 250u8, 252u8) } else { Color.white() }
-            let (ta_sid, ta_ls) = intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 2.5, true)
+            let (ta_sid, ta_ls) = intern_form_field_style(mut state, sid, mut border, bg_def, border_col, 1.5, true)
             let wrap_s = state.styled.pool.get(ta_sid)
             wrap_s.white_space = WhiteSpace.PreWrap
             let inner_txt = dom_text_content(state.dom, node_id)
             let placeholder = state.dom.node_get_attr(node_id, "placeholder") ?? ""
             let use_ph = inner_txt.trim().is_empty() && !placeholder.is_empty()
             let show_txt = if use_ph { placeholder } else { inner_txt }
-            let run_col = if use_ph { Color.rgb(148u8, 163u8, 184u8) } else { text_col }
+            let run_col = if use_ph { Color.rgb(117u8, 117u8, 117u8) } else { text_col }
             let inner_w = std.f64.max(10.0, bw - fp.left - fp.right - border.left - border.right)
             let r_start = state.runs.len().to_u32()
             let r_len: u16 = 0u16
@@ -4601,12 +4721,31 @@ priv fn layout_form_control(
                     cy = cy + lh
                 }
             }
-            return make_form_inline_box(mut state, node_id, ta_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
+            let b = make_form_inline_box(mut state, node_id, ta_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
+            let ta_iw = std.f64.max(0.0, bw - border.left - border.right)
+            let ta_ih = std.f64.max(0.0, bh - border.top - border.bottom)
+            box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: ta_iw, h: ta_ih }, state.edges, mut state.extras)
+            // Subtle Blink bottom-right diagonal resize grip
+            if ta_iw >= 12.0 && ta_ih >= 12.0 {
+                let grip = VectorPath.empty()
+                grip.ops = [
+                    PathOp.MoveTo { x: ta_iw - 1.5, y: ta_ih - 6.75 }
+                    PathOp.LineTo { x: ta_iw - 6.75, y: ta_ih - 1.5 }
+                    PathOp.MoveTo { x: ta_iw - 1.5, y: ta_ih - 3.75 }
+                    PathOp.LineTo { x: ta_iw - 3.75, y: ta_ih - 1.5 }
+                ]
+                grip.stroke_color = .Some(Color.rgba(0u8, 0u8, 0u8, 128u8))
+                grip.stroke_width = 0.75
+                let eidx = box_extra_ensure(mut b, mut state.extras)
+                state.extras[eidx].svg_commands = [DrawCommand.DrawPath { path: move grip }]
+            }
+            return b
         }
         2 => {
             let is_mult = state.dom.node_has_attr(node_id, "multiple")
             let sz_attr = parse_attr_u32(state.dom, node_id, "size", 0u32)
-            let opts: Vec<(str, bool, bool)> = []
+            // Tuple: (label, is_selected, is_optgroup_header, in_optgroup)
+            let opts: Vec<(str, bool, bool, bool)> = []
             let selected_label = ""
             let first_label = ""
             let cid = state.dom.first_child(node_id)
@@ -4617,7 +4756,7 @@ priv fn layout_form_control(
                     if is_grp {
                         let glbl = (state.dom.node_get_attr(cid, "label") ?? "").trim()
                         if !glbl.is_empty() {
-                            opts.push((glbl, false, true))
+                            opts.push((glbl, false, true, false))
                         }
                     }
                     let scan_id = if is_grp { state.dom.first_child(cid) } else { cid }
@@ -4625,7 +4764,7 @@ priv fn layout_form_control(
                         if state.dom.nodes[scan_id.to_u64()].kind == NodeKind.Element && state.dom.node_tag_is(scan_id, "option") {
                             let lbl = dom_text_content(state.dom, scan_id).trim()
                             let is_sel = state.dom.node_has_attr(scan_id, "selected")
-                            opts.push((lbl.clone(), is_sel, false))
+                            opts.push((lbl.clone(), is_sel, false, is_grp))
                             if first_label.is_empty() { first_label = lbl.clone() }
                             // D13: HTML5 single-select picks the LAST <option selected>.
                             if is_sel {
@@ -4644,20 +4783,23 @@ priv fn layout_form_control(
                 let max_opt_w = 24.0
                 for oi in 0..opts.len() {
                     let ofid = if opts[oi].2 { bold_fid } else { font_id }
-                    let ow = fonts.measure_text(ofid, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric)
+                    let o_indent = if opts[oi].3 { 15.0 } else { 1.5 }
+                    let ow = o_indent + fonts.measure_text(ofid, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric) + 0.75
                     if ow > max_opt_w { max_opt_w = ow }
                 }
-                let row_h = std.f64.max(12.75, ascent + descent + 1.5)
+                // Blink listbox option row height = line_height (18px) + 1px padding-bottom = 19px (14.25pt)
+                let row_h = norm_lh + 0.75
+                let sb_w = 11.25
                 let fp = EdgeValues.zero()
                 let s_w = s.width
                 let s_h = s.height
-                let (sel_sid, sel_ls) = intern_form_field_style(mut state, sid, mut border, Color.white(), gray_bdr, 0.0, true)
+                let (sel_sid, sel_ls) = intern_form_field_style(mut state, sid, mut border, Color.white(), gray_bdr, 1.5, true)
                 let h_bdr = border.left + border.right
                 let v_bdr = border.top + border.bottom
                 let bw = if s_w.resolve_opt(avail_w) is .Some(w) {
                     std.f64.max(24.0, w)
                 } else {
-                    std.f64.min(std.f64.max(46.5, max_opt_w + 8.5) + h_bdr, avail_w)
+                    std.f64.min(std.f64.max(46.5, max_opt_w + sb_w) + h_bdr, avail_w)
                 }
                 let bh = if s_h.resolve_opt(avail_h) is .Some(h) {
                     std.f64.max(row_h, h)
@@ -4666,30 +4808,44 @@ priv fn layout_form_control(
                 }
                 let inner_w = std.f64.max(0.0, bw - h_bdr)
                 let inner_h = std.f64.max(0.0, bh - v_bdr)
+                let has_sb = opts.len() > vis_rows && inner_w > sb_w + 8.0
+                let content_w = if has_sb { inner_w - sb_w } else { inner_w }
                 let r_start = state.runs.len().to_u32()
                 let r_len: u16 = 0u16
                 let cmds: Vec<DrawCommand> = []
                 let show_n = if opts.len() < vis_rows { opts.len() } else { vis_rows }
                 for oi in 0..show_n {
-                    let (olbl, osel, ogrp) = opts[oi]
+                    let (olbl, osel, ogrp, oingrp) = opts[oi]
                     let ry = oi.to_f64() * row_h
                     if osel && !ogrp {
                         cmds.push(DrawCommand.FillRect {
-                            rect: Rect { x: 0.0, y: ry, w: inner_w, h: row_h }
+                            rect: Rect { x: 0.0, y: ry, w: content_w, h: row_h }
                             radii: CornerRadii.zero()
                             color: Color.rgb(206u8, 206u8, 206u8)
                         })
                     }
                     if !olbl.is_empty() {
                         let ofid = if ogrp { bold_fid } else { font_id }
-                        let ox = if ogrp { border.left + 1.5 } else { border.left + 4.5 }
+                        let ox = if oingrp { border.left + 15.0 } else { border.left + 1.5 }
                         let _ = fonts.shape_run_into(
                             mut state.runs, ofid, olbl, font_size, text_col,
-                            ox, border.top + ry + (row_h + ascent - descent) * 0.5 - 0.75,
+                            ox, border.top + ry + ascent,
                             sel_ls, 0.0, true, ligatures, numeric,
                         )
                         r_len = r_len + 1u16
                     }
+                }
+                if has_sb {
+                    let sbx = inner_w - sb_w
+                    push_form_fill_rect(mut cmds, sbx, 0.0, sb_w, inner_h, 0.0, Color.rgb(250u8, 250u8, 250u8))
+                    let sep = VectorPath.empty()
+                    sep.ops = [PathOp.MoveTo { x: sbx + 0.375, y: 0.0 }, PathOp.LineTo { x: sbx + 0.375, y: inner_h }]
+                    sep.stroke_color = .Some(Color.rgb(232u8, 232u8, 232u8))
+                    sep.stroke_width = 0.75
+                    cmds.push(DrawCommand.DrawPath { path: move sep })
+                    let thumb_h = std.f64.max(8.0, (inner_h - 4.5) * (vis_rows.to_f64() / opts.len().to_f64()))
+                    let thumb_w = 6.0
+                    push_form_fill_rect(mut cmds, sbx + (sb_w - thumb_w) * 0.5, 2.25, thumb_w, thumb_h, thumb_w * 0.5, Color.rgba(0u8, 0u8, 0u8, 58u8))
                 }
                 let b = make_form_inline_box(mut state, node_id, sel_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
                 box_set_content_rect(mut b, Rect { x: border.left, y: border.top, w: inner_w, h: inner_h }, state.edges, mut state.extras)
@@ -4700,23 +4856,29 @@ priv fn layout_form_control(
                 return b
             }
             let label = if !selected_label.is_empty() { selected_label } else { first_label }
-            let tw = fonts.measure_text(font_id, label, font_size, s.letter_spacing, s.ligatures, s.numeric)
+            let max_single_w = fonts.measure_text(font_id, label, font_size, s.letter_spacing, s.ligatures, s.numeric)
+            for oi in 0..opts.len() {
+                if !opts[oi].2 {
+                    let ow = fonts.measure_text(font_id, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric)
+                    if ow > max_single_w { max_single_w = ow }
+                }
+            }
             let fp = EdgeValues {
                 top: if pad.top > 0.0 { pad.top } else { 1.5 }
-                right: std.f64.max(pad.right, 12.75)
+                right: std.f64.max(pad.right, 21.55)
                 bottom: if pad.bottom > 0.0 { pad.bottom } else { 1.5 }
                 left: std.f64.max(pad.left, 3.0)
             }
             let h_bdr = if border.left == 0.0 && border.right == 0.0 { 1.5 } else { border.left + border.right }
-            let bw = if s.width.resolve_opt(avail_w) is .Some(w) { std.f64.max(30.0, w) } else { std.f64.min(std.f64.max(60.0, tw + fp.left + fp.right + h_bdr), avail_w) }
-            let bh = if s.height.resolve_opt(avail_h) is .Some(h) { std.f64.max(12.0, h) } else { std.f64.max(16.5, ascent + descent + fp.top + fp.bottom + 1.5) }
+            let bw = if s.width.resolve_opt(avail_w) is .Some(w) { std.f64.max(30.0, w) } else { std.f64.min(std.f64.max(23.25, max_single_w + fp.left + fp.right + h_bdr), avail_w) }
+            let bh = if s.height.resolve_opt(avail_h) is .Some(h) { std.f64.max(12.0, h) } else { std.f64.max(16.5, norm_lh + 3.0) }
             let (sel_sid, sel_ls) = intern_form_field_style(mut state, sid, mut border, Color.white(), gray_bdr, 1.5, true)
             let inner_w = std.f64.max(0.0, bw - border.left - border.right)
             let inner_h = std.f64.max(0.0, bh - border.top - border.bottom)
             let r_start: u32 = 0u32
             let r_len: u16 = 0u16
             if !label.is_empty() {
-                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0, ligatures, numeric)
+                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, border.top + (inner_h + ascent - descent) * 0.5, sel_ls, 0.0, ligatures, numeric)
                 let max_label_w = std.f64.max(8.0, inner_w - fp.left - 11.0)
                 let final_run = if raw_run.width > max_label_w + 0.5 {
                     truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w, ligatures, numeric)
@@ -4725,7 +4887,7 @@ priv fn layout_form_control(
                 r_len = 1u16
             }
             let chev = VectorPath.empty()
-            let cx = std.f64.max(4.0, inner_w - 8.25)
+            let cx = std.f64.max(4.0, inner_w - 7.5)
             let cy = inner_h * 0.5
             chev.ops = [
                 PathOp.MoveTo { x: cx - 3.0, y: cy - 1.5 }
@@ -4746,14 +4908,22 @@ priv fn layout_form_control(
             let pw = resolve_form_dim(s.width, avail_w, 20.0, 120.0)
             let ph = resolve_form_dim(s.height, avail_h, 4.5, 12.0)
             let mx = std.f64.max(0.001, parse_attr_f64_opt(state.dom, node_id, "max") ?? 1.0)
-            let ratio = if parse_attr_f64_opt(state.dom, node_id, "value") is .Some(v) { std.f64.clamp(v / mx, 0.0, 1.0) } else { 0.35 }
+            let val_opt = parse_attr_f64_opt(state.dom, node_id, "value")
             let bar_h = std.f64.min(ph, 4.5)
-            let bar_y = std.f64.max(0.0, ph - bar_h - 1.5)
+            let bar_y = std.f64.max(0.0, (ph - bar_h) * 0.5)
             let bar_rect = Rect { x: 0.0, y: bar_y, w: pw, h: bar_h }
             let cmds: Vec<DrawCommand> = []
             push_form_fill_rect(mut cmds, 0.0, bar_y, pw, bar_h, bar_h * 0.5, Color.rgb(239u8, 239u8, 239u8))
-            let fill_w = std.f64.floor(ratio * (pw * (96.0 / 72.0)) + 1.0e-9) * 0.75
-            push_form_clipped_fill(mut cmds, bar_rect, bar_h * 0.5, fill_w, blue_acc)
+            if val_opt is .Some(v) {
+                let ratio = std.f64.clamp(v / mx, 0.0, 1.0)
+                let fill_w = std.f64.floor(ratio * (pw * (96.0 / 72.0)) + 1.0e-9) * 0.75
+                push_form_clipped_fill(mut cmds, bar_rect, bar_h * 0.5, fill_w, blue_acc)
+            } else {
+                // Blink indeterminate <progress> initial static bar: 20%-wide pill inset by 2px (1.5pt)
+                let ind_x = std.f64.min(1.5, pw * 0.1)
+                let ind_w = std.f64.max(bar_h, std.f64.floor(0.20 * (pw * (96.0 / 72.0)) + 0.5) * 0.75)
+                push_form_fill_rect(mut cmds, ind_x, bar_y, std.f64.min(ind_w, pw - ind_x), bar_h, bar_h * 0.5, blue_acc)
+            }
             push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, pw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgba(118u8, 118u8, 118u8, 128u8))
             return make_form_svg_box(mut state, node_id, sid, margin, pw, ph, move cmds, inherited_href)
         }
@@ -4781,11 +4951,11 @@ priv fn layout_form_control(
         if val >= low && val <= high { c_opt } else { c_sub }
     }
     let bar_h = std.f64.min(mh, 4.5)
-    let bar_y = std.f64.max(0.0, mh - bar_h - 0.75)
+    let bar_y = std.f64.max(0.0, (mh - bar_h) * 0.5)
     let cmds: Vec<DrawCommand> = []
     push_form_fill_rect(mut cmds, 0.0, bar_y, mw, bar_h, bar_h * 0.5, Color.rgb(239u8, 239u8, 239u8))
-    push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, mw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgb(118u8, 118u8, 118u8))
-    let fill_w = std.f64.floor(ratio * std.f64.max(0.0, mw * (96.0 / 72.0) - 2.0) + 0.5) * 0.75
+    push_form_stroke_rect(mut cmds, 0.375, bar_y + 0.375, std.f64.max(1.0, mw - 0.75), std.f64.max(1.0, bar_h - 0.75), std.f64.max(0.0, bar_h * 0.5 - 0.375), Color.rgba(118u8, 118u8, 118u8, 77u8))
+    let fill_w = std.f64.floor(ratio * std.f64.max(0.0, mw * (96.0 / 72.0) - 2.0) + 1.0e-9) * 0.75
     let inner_h = std.f64.max(1.0, bar_h - 1.5)
     push_form_clipped_fill(mut cmds, Rect { x: 0.75, y: bar_y + 0.75, w: std.f64.max(0.0, mw - 1.5), h: inner_h }, inner_h * 0.5, fill_w, fill_col)
     make_form_svg_box(mut state, node_id, sid, margin, mw, mh, move cmds, inherited_href)
@@ -5752,12 +5922,17 @@ priv fn push_inline_atomic_atom(
     let pctx = inline_font_ctx(mut state, fonts, parent_sid)
     let font_id = fonts.resolve(s.font_family, s.font_weight, s.font_style, s.font_stretch)
     let css_lh = resolve_line_height_for_font(fonts, font_id, s)
-    let is_check_or_radio = if state.dom.node_tag_is(node_id, "input") {
-        let it = std.text.ascii_lower_str(state.dom.node_get_attr(node_id, "type") ?? "text")
-        it == "checkbox" || it == "radio"
+    let input_type = if state.dom.node_tag_is(node_id, "input") {
+        std.text.ascii_lower_str(state.dom.node_get_attr(node_id, "type") ?? "text")
     } else {
-        false
+        ""
     }
+    let is_box_bottom_input = input_type == "checkbox" || input_type == "radio" || input_type == "range"
+    let is_color_input = input_type == "color"
+    let is_text_or_btn_input = state.dom.node_tag_is(node_id, "input")
+        && !is_box_bottom_input
+        && !is_color_input
+        && input_type != "hidden"
     let is_listbox_select = state.dom.node_tag_is(node_id, "select")
         && (state.dom.node_has_attr(node_id, "multiple") || parse_attr_u32(state.dom, node_id, "size", 0u32) > 1u32)
     let ov_visible = !style_is_scroll_container(s)
@@ -5777,13 +5952,21 @@ priv fn push_inline_atomic_atom(
     } else if atomic.kind == BoxKind.InlineBlock && ov_visible && !is_listbox_select {
         if inline_block_last_baseline(atomic, state.edges, state.runs, state.extras.view_of(), state.styled.pool.styles.view_of(), 0u32) is .Some(last_bl_y) {
             am.top + (last_bl_y - atomic.rect.y)
+        } else if is_text_or_btn_input {
+            // Empty <input type="button|text|..."> still synthesizes a text baseline per Blink!
+            let be = state.edges.edges[atomic.edges_id.to_u64()]
+            let a_ascent = fonts.ascent_pt(font_id, if s.font_size > 0.0 { s.font_size } else { 10.0 })
+            am.top + be.border.top + be.padding.top + a_ascent
         } else {
             total_h
         }
     } else if is_listbox_select {
         std.f64.max(0.0, am.top + atomic.rect.h - 2.25)
-    } else if is_check_or_radio {
+    } else if is_box_bottom_input {
         am.top + atomic.rect.h
+    } else if is_color_input {
+        // Blink <input type="color"> (27px tall) places its baseline 6px (4.5pt) above bottom edge.
+        std.f64.max(0.0, am.top + atomic.rect.h - 4.5)
     } else {
         total_h
     }
@@ -11026,10 +11209,28 @@ priv fn layout_block_hr(
     }
     // An <hr> whose borders are all removed (`border: 0`, Tailwind's `border-0`) draws only its
     // background, as in Chrome (the UA style gives a plain <hr> its 1px borders).
+    // Chrome's Page.printToPDF paints default 1px inset <hr> bevels from #eeeeee (#9a9a9a / #eeeeee)
+    // even when only `color` is set (preserving `getComputedStyle(hr).borderTopColor == currentColor`).
+    let draw_sid = if s.border_top.style == BorderStyle.Inset
+        && s.border_bottom.style == BorderStyle.Inset
+        && s.border_top.width <= 0.8
+        && s.border_top.color == s.color
+        && s.background_color.is_transparent()
+    {
+        let st = state.styled.pool.get(sid)
+        let hr_c = Color.rgb(238u8, 238u8, 238u8)
+        st.border_top.color = hr_c
+        st.border_right.color = hr_c
+        st.border_bottom.color = hr_c
+        st.border_left.color = hr_c
+        state.styled.pool.intern(move st)
+    } else {
+        sid
+    }
     let total_h = hr_h + pad.top + pad.bottom + border.top + border.bottom
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let _ = (cw, content_x)
-    let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: total_h }, sid, eid, 0u32, 0u16, [])
+    let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: total_h }, draw_sid, eid, 0u32, 0u16, [])
     attach_node_metadata(mut state, mut b, node_id, href)
     b
 }
