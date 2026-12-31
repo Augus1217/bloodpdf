@@ -658,6 +658,10 @@ async function main() {
         bloodpdf_render: () => {
           throw new WebAssembly.RuntimeError('memory access out of bounds');
         },
+        // The SDK renders through bloodpdf_render_input when the module has it (staged input).
+        bloodpdf_render_input: () => {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        },
       };
       engine._e = fakeExports;
 
@@ -3592,6 +3596,62 @@ async function main() {
       assert.ok(uaText.includes('/ViewerPreferences << /DisplayDocTitle true >>'), 'PDF/UA-1 missing DisplayDocTitle');
     } finally {
       engine.dispose();
+    }
+  });
+
+  await test('Staged input: the document is handed over before rendering and a large PDF is read in parts', async () => {
+    // An RGB PNG of noise (~3 MB): an IDAT passthrough image, so the PDF is over 1 MiB too
+    const w = 1000;
+    const h = 1000;
+    const stride = 1 + w * 3;
+    const raw = new Uint8Array(stride * h);
+    let s = 12345;
+    for (let i = 0; i < raw.length; i++) {
+      s = (Math.imul(s, 1103515245) + 12345) >>> 0;
+      raw[i] = i % stride === 0 ? 0 : s >>> 24;
+    }
+    const ihdr = new Uint8Array(13);
+    new DataView(ihdr.buffer).setUint32(0, w, false);
+    new DataView(ihdr.buffer).setUint32(4, h, false);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const parts = [
+      new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      makePngChunk('IHDR', ihdr),
+      makePngChunk('IDAT', deflateSync(raw, { level: 1 })),
+      makePngChunk('IEND', new Uint8Array(0)),
+    ];
+    const png = Buffer.concat(parts.map((p) => Buffer.from(p)));
+    const html = `<img src="data:image/png;base64,${png.toString('base64')}" style="width:100%"><p>after</p>`;
+
+    const staged = await createEngine(rawWasmBytes);
+    const legacy = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof staged._e.bloodpdf_set_input, 'function');
+      assert.equal(typeof staged._e.bloodpdf_render_input, 'function');
+      assert.equal(typeof staged._e.bloodpdf_copy_output_range, 'function');
+      const a = staged.renderDetailed(html, { pageSize: 'A4' });
+      assertValidPdf(a.pdf, 'staged render');
+      assert.ok(a.pdf.length > 1 << 20, 'the PDF must be read through copy_output_range');
+      // Same PDF through the one-call exports (hosts or SDKs that do not use the new ones)
+      legacy._e = {
+        ...legacy._e,
+        bloodpdf_set_input: undefined,
+        bloodpdf_render_input: undefined,
+        bloodpdf_copy_output_range: undefined,
+      };
+      const b = legacy.renderDetailed(html, { pageSize: 'A4' });
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'staged and one-call renders must give the same PDF');
+      assert.ok(
+        staged.memoryBytes < legacy.memoryBytes,
+        `staged input must use less linear memory (${staged.memoryBytes} vs ${legacy.memoryBytes})`
+      );
+      // The staged document is released: the next render is the same
+      const c = staged.renderDetailed(html, { pageSize: 'A4' });
+      assert.equal(sha256(a.pdf), sha256(c.pdf));
+    } finally {
+      staged.dispose();
+      legacy.dispose();
     }
   });
 
