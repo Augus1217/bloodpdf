@@ -254,6 +254,33 @@ function makePngChunk(type, data) {
 }
 
 /**
+ * Build an opaque RGB PNG (color type 2, 8-bit) of pseudo-random pixels: its IDAT barely
+ * compresses, so the file is about `width * height * 3` bytes (the engine keeps it as it is).
+ */
+function buildNoisyRgbPng(width, height) {
+  const ihdrData = new Uint8Array(13);
+  const ihdrView = new DataView(ihdrData.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdrData[8] = 8;
+  ihdrData[9] = 2;
+  const rowStride = 1 + width * 3;
+  const raw = new Uint8Array(rowStride * height);
+  let seed = 12345;
+  for (let i = 0; i < raw.length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    raw[i] = i % rowStride === 0 ? 0 : seed >>> 24;
+  }
+  const chunks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdrData),
+    makePngChunk('IDAT', deflateSync(raw, { level: 1 })),
+    makePngChunk('IEND', new Uint8Array(0)),
+  ];
+  return Uint8Array.from(Buffer.concat(chunks));
+}
+
+/**
  * Build a valid RGBA PNG (color type 6, 8-bit) with semi-transparent pixels
  * to exercise PNG decoding and PDF `/SMask` alpha XObject emission.
  */
@@ -1445,6 +1472,40 @@ async function main() {
     const imgCount = (text.match(/\/Subtype \/Image/g) || []).length;
     assert.ok(imgCount >= 4, `expected >= 4 Image XObjects (2 RGB + 2 SMask), got ${imgCount}`);
     assert.ok(text.includes('/SMask '), 'Expected /SMask alpha mask for 32-bit BMP & transparent GIF');
+  });
+
+  await test('registerImage: a render does not copy the registered picture (body, header template, same PDF as a data URI)', async () => {
+    const big = buildNoisyRgbPng(1200, 1000);
+    assert.ok(big.length > 3 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%"><div style="height:80px;background-image:url(bloodpdf://big);background-size:cover"></div>';
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerImage('big', big);
+      const opts = { headerTemplate: '<img src="bloodpdf://big" style="height:20px">' };
+      const first = engine.renderDetailed(html, opts);
+      const afterFirst = engine.memoryBytes;
+      const second = engine.renderDetailed(html, opts);
+      const { text } = assertValidPdf(first.pdf, 'registered noisy PNG');
+      assert.deepEqual(first.warnings, []);
+      // The body's uses share one XObject; the header template embeds its own.
+      assert.equal((text.match(/\/Subtype \/Image/g) || []).length, 2);
+      assert.ok(first.pdf.length > big.length * 2, 'the picture is written whole');
+      assert.equal(sha256(first.pdf), sha256(second.pdf), 'same registered image, same PDF each render');
+      assert.equal(engine.memoryBytes, afterFirst, 'a second render needs no more memory');
+
+      // The same page with the picture as a data: URI gives the same PDF.
+      const uri = `data:image/png;base64,${Buffer.from(big).toString('base64')}`;
+      const viaData = await createEngine(rawWasmBytes);
+      try {
+        const d = viaData.renderDetailed(html.replaceAll('bloodpdf://big', uri), { headerTemplate: opts.headerTemplate.replace('bloodpdf://big', uri) });
+        assert.equal(sha256(d.pdf), sha256(first.pdf), 'registered and data: URI pictures give the same PDF');
+      } finally {
+        viaData.dispose();
+      }
+
+    } finally {
+      engine.dispose();
+    }
   });
 
   await test('GH #4: engine.registerImage(name, bytes), clearImages(), content-hash cache & custom imageDecoder', async () => {

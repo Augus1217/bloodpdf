@@ -1209,6 +1209,73 @@ test "engine render_html_to_pdf_with_registries resolves registered images and c
     assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/Width 2 /Height 1")
 }
 
+// A 2x2 RGBA PNG (colour and /SMask streams)
+priv fn engine_test_rgba_png() -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let raw: Vec<u8> = [0, 200, 16, 46, 255, 15, 23, 42, 128, 0, 15, 23, 42, 64, 200, 16, 46, 255]
+    img_test_make_png(2, 2, 8, 6, empty.view_of(), empty.view_of(), raw.view_of())
+}
+
+// `pic` as an <img> twice and as a background
+priv fn engine_test_registered_page(pic: str) -> str {
+    "<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><div style=\"width:30px;height:30px;background-image:url($pic)\"></div><img src=\"$pic\" width=\"10\" height=\"10\"></body></html>"
+}
+
+test "engine registered png is written from the registry each render, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let r1 = render_html_to_pdf_with_registries(engine_test_registered_page("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    let r2 = render_html_to_pdf_with_registries(engine_test_registered_page("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert r1.warnings.is_empty()
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), r2.pdf_bytes.view_of())
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/SMask ")
+    // The writer wrote the registered streams whole and left them in place for the next render
+    let dn = imgs.named[0].image.data.len()
+    let an = imgs.named[0].image.alpha.len()
+    assert dn > 0u64 && an > 0u64
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $an >>")
+    // Same PDF as the picture given as a data: URI
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_registered_page("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
+}
+
+// A registered image before and after a table long enough to stream (written with the trailer).
+priv fn engine_test_streamed_table_html(pic: str) -> str {
+    let parts: Vec<str> = ["<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><table>"]
+    for i in 0u64..300u64 {
+        parts.push("<tr><td>row $i</td></tr>")
+    }
+    parts.push("</table><div style=\"width:30px;height:30px;background-image:url($pic)\"></div></body></html>")
+    std.text.join(parts, "")
+}
+
+test "engine registered png beside a streamed table is written from the registry, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries(engine_test_streamed_table_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    assert reg.page_count > 1u32
+    let dn = imgs.named[0].image.data.len()
+    assert engine_test_bytes_contains_ascii(reg.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_streamed_table_html("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
+}
+
 test "engine gh5 missing glyph warnings deduplicated across wasm non-streaming and cli streaming paths" {
     // 1. In-memory / Wasm registry path: registered TTF + repeated ★ -> single deduped warning
     let fonts = FontRegistry.new()

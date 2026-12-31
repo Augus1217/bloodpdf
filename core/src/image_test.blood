@@ -810,7 +810,12 @@ test "image cache register_named bloodpdf scheme and data uri hit" {
     let p1 = try { cache.resolve_src(10, "logo")? } catch { PdfError { .. } => { assert false; return } }
     assert p1.is_some()
     match p1 {
-        .Some(DataUriPayload.Image { image }) => assert image.id == 10 && image.data_is_flate && image.alpha_is_flate && !image.alpha.is_empty()
+        .Some(DataUriPayload.Image { image }) => {
+            // A stub of the registered entry, whose streams are pre-compressed
+            assert image.id == 10 && image.data_is_flate && image.alpha_is_flate && image.alpha.is_empty()
+            let .Some(k) = registered_image_slot(cache.named.view_of(), image) else { assert false; return }
+            assert !cache.named[k].image.alpha.is_empty()
+        }
         _ => assert false
     }
     let p2 = try { cache.resolve_src(11, "bloodpdf://logo")? } catch { PdfError { .. } => { assert false; return } }
@@ -914,7 +919,9 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     cache.cached[0].hash = img_fnv1a_bytes(second.view_of())
     assert cache.register_named("icon", second.clone()) == 1
     assert cache.cached_count() == 2
-    let .Some(hit) = cache.lookup_named("icon", 2) else { assert false; return }
+    let .Some(stub) = cache.lookup_named("icon", 2) else { assert false; return }
+    let .Some(slot) = registered_image_slot(cache.named.view_of(), stub) else { assert false; return }
+    let hit = cache.named[slot].image.clone()
     let rgb = try { zlib_decompress(hit.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
     assert rgb[0] == 4
     let corrupt = second.clone()
@@ -923,8 +930,33 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.named_count() == 1 && cache.cached_count() == 2
-    let .Some(kept) = cache.lookup_named("icon", 2) else { assert false; return }
-    assert engine_test_bytes_equal(kept.data.view_of(), hit.data.view_of())
+    let .Some(kept_stub) = cache.lookup_named("icon", 2) else { assert false; return }
+    let .Some(kept_slot) = registered_image_slot(cache.named.view_of(), kept_stub) else { assert false; return }
+    assert engine_test_bytes_equal(cache.named[kept_slot].image.data.view_of(), hit.data.view_of())
+}
+
+test "a registered image is looked up as a stub of its entry, not a copy" {
+    let empty: Vec<u8> = []
+    let png = img_test_make_png(2, 1, 8, 6, empty.view_of(), empty.view_of(), [0, 1, 2, 3, 128, 4, 5, 6, 255])
+    let cache = ImageCache.new()
+    assert cache.register_named("a", png.clone()) == 1
+    assert cache.register_named("b", png.clone()) == 2
+    let .Some(stub) = cache.lookup_named("bloodpdf://b", 7) else { assert false; return }
+    assert stub.id == 7 && stub.width == 2 && stub.height == 1
+    assert stub.data.is_empty() && stub.alpha.is_empty()
+    assert stub.data_is_flate && stub.alpha_is_flate
+    assert registered_image_slot(cache.named.view_of(), stub) == .Some(1u64)
+    assert !cache.named[1].image.data.is_empty() && !cache.named[1].image.alpha.is_empty()
+    // The natural size lookup gives the same stub
+    assert cache.peek_src_size("b") is .Some(DataUriPayload.Image { image }) && image.named_ref == 2u32
+    // An image with its own streams, or a stub that does not match its entry, has no slot
+    let own = try { decode_png_fast(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert registered_image_slot(cache.named.view_of(), own).is_none()
+    stub.width = 3
+    assert registered_image_slot(cache.named.view_of(), stub).is_none()
+    stub.width = 2
+    stub.named_ref = 3u32
+    assert registered_image_slot(cache.named.view_of(), stub).is_none()
 }
 
 test "named and data URI images share a budget without sharing keys" {
