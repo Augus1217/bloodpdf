@@ -17489,6 +17489,39 @@ priv fn style_with_min_height(mut state: LayoutState, sid: u32, height: f64) -> 
     state.styled.pool.intern(move st)
 }
 
+priv fn has_text_columns(s: ComputedStyle) -> bool { s.column_count > 1u32 || !s.column_width.is_auto() }
+
+// Whether a column's cut-off items print whole. Chrome cuts them off if the column can't be split between pages, or if a
+// row or a grid stretches it. It splits rows of a table and text columns, but here the rest would print over what follows.
+@inline(never)
+priv fn prints_whole_items(state: LayoutState, column_id: u32) -> bool {
+    let id = column_id
+    let can_stretch = true
+    while state.dom.node_parent(id) is .Some(parent) {
+        let s = state.styled.pool.styles[state.styled.node_style_id(id).to_u64()]
+        match s.display {
+            Display.InlineBlock | Display.InlineFlex | Display.InlineGrid | Display.InlineTable
+                | Display.TableRow | Display.TableCell => { return false }
+            _ => ()
+        }
+        if s.container_type == ContainerType.Size || s.position == Position.Fixed || has_text_columns(s) { return false }
+        id = parent
+        let ps = state.styled.pool.styles[state.styled.node_style_id(id).to_u64()]
+        while ps.display == Display.Contents && state.dom.node_parent(id) is .Some(outer) {
+            id = outer
+            ps = state.styled.pool.styles[state.styled.node_style_id(id).to_u64()]
+        }
+        let is_flex = ps.display == Display.Flex || ps.display == Display.InlineFlex
+        let is_column = is_flex && is_flex_column(ps)
+        if can_stretch && !is_column && (is_flex || ps.display == Display.Grid || ps.display == Display.InlineGrid)
+            && s.position != Position.Absolute && s.height.is_auto() && !s.margin_top.is_auto() && !s.margin_bottom.is_auto()
+            && flex_align_stretches(resolve_item_align(ps.align_items, s.align_self)) { return false }
+        // The items of a column that is stretched itself are cut off too.
+        can_stretch = can_stretch && is_column && s.position != Position.Absolute
+    }
+    true
+}
+
 // Whether a column's item prints at the height of its content, although it is cut off. In print, Chrome keeps the
 // place of such an item but not its height, unless a child counts from that height.
 @inline(never)
@@ -17499,7 +17532,7 @@ priv fn is_cut_item(state: LayoutState, it: FlexItemInfo, has_fitted: bool) -> b
     } else if has_fitted && s.overflow != Overflow.Visible && s.height.is_auto() && s.flex_basis.is_auto() && s.aspect_ratio <= 0.001 {
         it.base_main
     } else { 0.0 }
-    full > it.target_main + 0.001 && s.display != Display.Table
+    full > it.target_main + 0.001 && s.display != Display.Table && !has_text_columns(s)
         && !is_replaced_elem(state.dom.node_tag(it.node_id), state.dom.nodes[it.node_id.to_u64()].is_svg)
         && (s.display == Display.Grid || s.display == Display.InlineGrid || !children_read_height(state, it.node_id, s))
 }
@@ -18114,8 +18147,7 @@ priv fn layout_flex_box_impl(
         let auto_margin_slots: u64 = 0
 
         for i in ls..le {
-            // An inline column can't be split between pages, so it cuts its items off.
-            let is_cut = can_fit && !is_reverse && state.styled.pool.styles[sid.to_u64()].display == Display.Flex && is_cut_item(state, items[i], has_fitted)
+            let is_cut = can_fit && !is_reverse && is_cut_item(state, items[i], has_fitted) && prints_whole_items(state, node_id)
             let it = items[i]
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }

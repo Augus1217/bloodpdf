@@ -4017,6 +4017,8 @@ priv fn maybe_relayout_slot_for_cur_page(
 priv struct PlaceFrame {
     // The gap between the items of a flex column.
     flex_row_gap: Option<f64>
+    // Whether the items of the flex column are in one line and in order.
+    is_plain_column: bool
     slot: Option<LayoutBox>
     x_offset: f64
     brk_after: BreakValue
@@ -4123,6 +4125,18 @@ priv fn compute_avoid_chain_height(
         }
     }
     keep_h
+}
+
+// An item of a flex column that is cut off can print over what follows it. After a page break in the column, the next item
+// comes below it instead, as in Chrome.
+@inline(never)
+priv fn PlaceFrame.gap_after_cut_item(frame: PlaceFrame, p: Paginator, i: u64, gap: f64) -> f64 {
+    if frame.is_plain_column && frame.child_slots[i] is .Some(child)
+        && p.style_pool.styles[child.style_id.to_u64()].position == Position.Static
+    {
+        return std.f64.max(gap, (frame.flex_row_gap ?? 0.0) + (frame.prev_end_margin ?? 0.0) + p.edge_pool.edges[child.edges_id.to_u64()].margin.top)
+    }
+    gap
 }
 
 // Explicit heap-stack iterative block pagination: O(1) Wasm call stack regardless of nesting depth!
@@ -4258,6 +4272,9 @@ priv fn step_place_frame(
             let cleared = apply_float_clearance(mut p, frame.floats, c_clear, c_rect_y, c_eff_bb)
             if !cleared {
                 let gap = c_rect_y - frame.prev_child_end_y
+                if gap < 0.0 && p.cur_page != frame.slice_start_page {
+                    gap = frame.gap_after_cut_item(p, i, gap)
+                }
                 // PAG-02: If a sibling's margin-top exceeds remaining page space (and no forced
                 // break-before overrides it), break to the next page and truncate the margin.
                 if !p.page_is_empty && !is_forced_break(c_eff_bb) {
@@ -4557,6 +4574,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let box_h = 0.0
     let box_has_explicit_h = false
     let row_gap = 0.0
+    let is_plain_column = false
     let empty_block_can_frag = false
     let own_mt = 0.0
     let clone_decoration = false
@@ -4588,6 +4606,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
             row_gap = p.style_pool.styles[sid].row_gap
+            is_plain_column = kind == BoxKind.Flex && flex_dir == FlexDirection.Column && p.style_pool.styles[sid].flex_wrap == FlexWrap.Nowrap
             clone_decoration = p.style_pool.styles[sid].clone_decoration
             box_orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
             box_widows = std.num.max(1u64, p.style_pool.styles[sid].widows.to_u64())
@@ -4945,6 +4964,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         has_explicit_h: box_has_explicit_h
         is_sized_item
         flex_row_gap: if kind == BoxKind.Flex { .Some(row_gap) } else { .None }
+        is_plain_column
         orphans: box_orphans
         widows: box_widows
         draw_chrome: info.draw_chrome
