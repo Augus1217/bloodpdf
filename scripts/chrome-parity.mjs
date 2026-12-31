@@ -2707,13 +2707,13 @@ function buildBlinkAuditTests() {
   </div>
 
   <h2>5. Abspos Grid Items (span &amp; RTL) + RTL justify-items:left &amp; margin:auto Overflow</h2>
-  <div style="display:flex;gap:8pt;margin-bottom:5pt;">
-    <div class="g" style="position:relative;grid-template-columns:repeat(3, 52pt);grid-template-rows:32pt 32pt;gap:4pt;padding:6pt;">
+  <!-- Monolithic inline-grid avoids Chromium 159's Page.printToPDF OOF block-fragmentation bug on non-monolithic display:grid -->
+  <div style="margin-bottom:5pt;">
+    <div class="g" style="display:inline-grid;vertical-align:top;margin-right:8pt;position:relative;grid-template-columns:repeat(3, 52pt);grid-template-rows:32pt 32pt;gap:4pt;padding:6pt;">
       <div class="c">1</div><div class="c">2</div><div class="c">3</div>
       <div class="c">4</div><div class="c">5</div><div class="c">6</div>
       <div class="c r" style="position:absolute;grid-column:2 / span 2;grid-row:1 / span 2;inset:3pt;opacity:0.85;">abs 2/span2</div>
-    </div>
-    <div class="g" dir="rtl" style="position:relative;grid-template-columns:55pt 55pt 55pt;grid-template-rows:32pt 32pt;gap:4pt;justify-items:left;">
+    </div><div class="g" dir="rtl" style="display:inline-grid;vertical-align:top;position:relative;grid-template-columns:55pt 55pt 55pt;grid-template-rows:32pt 32pt;gap:4pt;justify-items:left;">
       <div class="c b" style="width:32pt;">RTL-L</div>
       <div class="c t" style="width:76pt;margin:0 auto;">OverflowM</div>
       <div class="c">3</div>
