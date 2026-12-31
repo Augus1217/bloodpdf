@@ -6495,6 +6495,7 @@ priv fn place_parallel_band(
     mut slots: Vec<Option<LayoutBox>>,
     order: [u64],
     align_items: AlignItems,
+    rows_grow: bool,
     start_y: f64,
     x_offset: f64,
     fixed_boxes: [LayoutBox],
@@ -6541,8 +6542,8 @@ priv fn place_parallel_band(
         let st = p.style_pool.styles[item.style_id.to_u64()]
         let is_stretched = flex_align_stretches(resolve_item_align(align_items, st.align_self))
             && st.height.is_auto() && !st.margin_top.is_auto() && !st.margin_bottom.is_auto()
-        // An item that is as high as its rows grows with them when they go on on the next page.
-        let cuts_off = !is_stretched && !length_has_pct(p.style_pool.styles[item.style_id.to_u64()].height) && p.style_pool.styles[item.style_id.to_u64()].overflow != Overflow.Visible
+        // An item that is as high as its rows grows with them when they go on on the next page, unless their height is set.
+        let cuts_off = !(rows_grow && (is_stretched || length_has_pct(p.style_pool.styles[item.style_id.to_u64()].height))) && p.style_pool.styles[item.style_id.to_u64()].overflow != Overflow.Visible
         if cuts_off {
             let bottom = item.rect.y + item.rect.h
             drop_cut_off(mut item, bottom, p.style_pool, 0u32)
@@ -6647,7 +6648,7 @@ priv fn item_has_splittable_content(item: LayoutBox, style_pool: StylePool, edge
     if depth >= 16u32 || is_atomic_kind(item.kind) { return false }
     let st = style_pool.styles[item.style_id.to_u64()]
     if st.break_inside == BreakValue.Avoid || st.has_any_transform() || !st.filters.is_empty()
-        || st.opacity < 0.999
+        || st.opacity < 0.999 || (st.overflow != Overflow.Visible && children_have_forced_break(item, style_pool, st.page_name))
     {
         return false
     }
@@ -6676,6 +6677,24 @@ priv fn row_spills(slots: [Option<LayoutBox>], order: [u64], end_y: f64, unsplit
         let .Some(b) = slots[k] else { continue }
         if (!unsplit || style_pool.styles[b.style_id.to_u64()].break_inside == BreakValue.Avoid)
             && overflow_fragmentable(b, style_pool) && inflow_overflow_bottom(b, style_pool, 0u32) > end_y + FIT_SLACK { return true }
+    }
+    false
+}
+
+priv fn row_starts_too_late(slots: [Option<LayoutBox>], order: [u64], end_y: f64, style_pool: StylePool, edge_pool: EdgePool) -> bool {
+    for k in order { if slots[k] is .Some(b) { if starts_too_late(b, end_y - b.rect.y, style_pool, edge_pool, 0u32) { return true } } }
+    false
+}
+
+// Whether a grid with items at `n_rows` heights can have rows that depend on their content, so that they grow with it.
+priv fn has_content_rows(s: ComputedStyle, n_rows: u64) -> bool {
+    if s.grid_auto_rows.is_empty() && n_rows > s.grid_template_rows.len() { return true }
+    for tracks in [s.grid_template_rows.view_of(), s.grid_auto_rows.view_of()] {
+        for t in tracks {
+            let min = if t.kind == TrackSizeKind.MinMax { t.min_kind } else { TrackBreadthKind.Auto }
+            if t.kind != TrackSizeKind.Pt && t.kind != TrackSizeKind.Percent && t.kind != TrackSizeKind.Calc
+                && min != TrackBreadthKind.Pt && min != TrackBreadthKind.Percent && min != TrackBreadthKind.Calc { return true }
+        }
     }
     false
 }
@@ -6773,6 +6792,8 @@ priv fn Paginator.place_banded_container(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
+    // A grid with a forced break in it prints what overflows its items as any other box does.
+    let has_forced = children_have_forced_break(box, p.style_pool, p.cur_page_name)
     let children = std.mem.take(mut box.children)
     if children.is_empty() {
         p.place_atomic(move box, x_offset)
@@ -6824,6 +6845,10 @@ priv fn Paginator.place_banded_container(
         }
         order[j] = key_idx
     }
+    let n_rows: u64 = 1
+    for i in 1..n { if children[order[i]].rect.y > children[order[i - 1u64]].rect.y + 0.5 { n_rows += 1u64 } }
+    // Rows with a set height stay as high as they are.
+    let rows_grow = box.kind != BoxKind.Grid || has_content_rows(p.style_pool.styles[box.style_id.to_u64()], n_rows)
 
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
@@ -6921,7 +6946,10 @@ priv fn Paginator.place_banded_container(
                 p.remaining_h() - (if bands_on_page > 0u64 || is_first_slice { band_gap } else { 0.0 }),
                 p.style_pool, p.edge_pool,
             )
-        let fragment = parallel && (band_h > p.page_content_h() + FIT_SLACK || can_split_band)
+        let too_high = parallel && band_h > p.page_content_h() + FIT_SLACK
+        // Even a row that is higher than a page moves when the first content of an item doesn't fit.
+        let fragment = (parallel && can_split_band) || (too_high && (box.kind != BoxKind.Grid || has_forced || p.page_is_empty
+            || p.cursor_y <= p.continuation_top + FIT_SLACK || !row_starts_too_late(child_slots.view_of(), order[pos..end_pos], band_start_y - band_gap + p.remaining_h(), p.style_pool, p.edge_pool)))
         if forced_before {
             if bands_on_page > 0u64 || !p.page_is_empty || is_side_break(band_brk_before) {
                 let broke_before_first = bands_on_page == 0u64 && is_first_slice
@@ -6937,7 +6965,7 @@ priv fn Paginator.place_banded_container(
                 }
             }
         } else if !fragment && !p.page_is_empty && ((band_gap + band_h + end_h) > p.remaining_h() + FIT_SLACK
-            || (parallel && p.cursor_y > p.continuation_top + FIT_SLACK
+            || (parallel && !has_forced && p.cursor_y > p.continuation_top + FIT_SLACK
                 && row_spills(child_slots.view_of(), order[pos..end_pos], band_start_y - band_gap + p.remaining_h(), true, p.style_pool)))
         {
             let broke_before_first = bands_on_page == 0u64 && is_first_slice
@@ -6959,8 +6987,8 @@ priv fn Paginator.place_banded_container(
         }
 
         // The row fits, but maybe not the content that overflows its items.
-        if fragment || (parallel && row_spills(child_slots.view_of(), order[pos..end_pos], band_start_y + p.remaining_h(), false, p.style_pool)) {
-            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, band_start_y, x_offset, fixed_boxes, mut fonts, images)
+        if fragment || too_high || (parallel && !has_forced && row_spills(child_slots.view_of(), order[pos..end_pos], band_start_y + p.remaining_h(), false, p.style_pool)) {
+            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, rows_grow, band_start_y, x_offset, fixed_boxes, mut fonts, images)
         } else {
             let page_idx = p.cur_page
             let dx = p.page_origin_x() + x_offset
