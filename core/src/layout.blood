@@ -17478,6 +17478,29 @@ priv fn measure_column_item(
     (height, probe.rect.h)
 }
 
+@inline(never)
+priv fn style_with_min_height(mut state: LayoutState, sid: u32, height: f64) -> u32 {
+    let st = state.styled.pool.get(sid)
+    st.aspect_ratio = 0.0
+    st.min_height = Length.pt(height)
+    state.styled.pool.intern(move st)
+}
+
+// Whether a column's item prints at the height of its content, although it is cut off. In print, Chrome keeps the
+// place of such an item but not its height, unless a child counts from that height.
+@inline(never)
+priv fn is_cut_item(state: LayoutState, it: FlexItemInfo, has_fitted: bool) -> bool {
+    let s = state.styled.pool.styles[it.style_id.to_u64()]
+    let full = if it.full_main >= 0.0 {
+        it.full_main
+    } else if has_fitted && s.overflow != Overflow.Visible && s.height.is_auto() && s.flex_basis.is_auto() && s.aspect_ratio <= 0.001 {
+        it.base_main
+    } else { 0.0 }
+    full > it.target_main + 0.001 && s.display != Display.Table
+        && !is_replaced_elem(state.dom.node_tag(it.node_id), state.dom.nodes[it.node_id.to_u64()].is_svg)
+        && (s.display == Display.Grid || s.display == Display.InlineGrid || !children_read_height(state, it.node_id, s))
+}
+
 priv fn layout_flex_box_impl(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -17500,10 +17523,7 @@ priv fn layout_flex_box_impl(
     if state.in_fitted_item && forced_outer_h.is_none() && s.height.is_auto() && s.min_height.is_auto() && !style_is_scroll_container(s)
         && !children_read_height(state, node_id, s) && aspect_ratio_raw_h(s, cw, pad, border) is .Some(h) {
         // The content can exceed the height that a ratio gives.
-        let st = state.styled.pool.get(sid)
-        st.aspect_ratio = 0.0
-        st.min_height = Length.pt(h)
-        state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+        state.styled.node_style[node_id.to_u64()] = style_with_min_height(mut state, sid, h)
         let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, .Some(box_w), .None)
         state.styled.node_style[node_id.to_u64()] = sid
         return b
@@ -18089,21 +18109,8 @@ priv fn layout_flex_box_impl(
         let auto_margin_slots: u64 = 0
 
         for i in ls..le {
-            // In print, Chrome keeps the place of an item that is cut off but gives it the height of its content, unless
-            // the column is inline or a child counts from that height. Do so before the item aligns its content.
-            let is_cut = false
-            if can_fit && !is_reverse && state.styled.pool.styles[sid.to_u64()].display == Display.Flex {
-                let its = state.styled.pool.styles[items[i].style_id.to_u64()]
-                let is_grid = its.display == Display.Grid || its.display == Display.InlineGrid
-                let full = if items[i].full_main >= 0.0 {
-                    items[i].full_main
-                } else if has_fitted && its.overflow != Overflow.Visible && its.height.is_auto() && its.flex_basis.is_auto() && its.aspect_ratio <= 0.001 {
-                    items[i].base_main
-                } else { 0.0 }
-                is_cut = full > items[i].target_main + 0.001 && its.display != Display.Table
-                    && !is_replaced_elem(state.dom.node_tag(items[i].node_id), state.dom.nodes[items[i].node_id.to_u64()].is_svg)
-                    && (is_grid || !children_read_height(state, items[i].node_id, its))
-            }
+            // An inline column can't be split between pages, so it cuts its items off.
+            let is_cut = can_fit && !is_reverse && state.styled.pool.styles[sid.to_u64()].display == Display.Flex && is_cut_item(state, items[i], has_fitted)
             let it = items[i]
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
