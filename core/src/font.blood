@@ -2252,21 +2252,15 @@ pub fn ttf_glyph_advance_raw(ttf: ParsedTrueType, orig_gid: u16) -> u16 {
     }
 }
 
-// Points per font unit of a glyph advance at `font_size` pt, as Chrome on Linux measures text:
-// Skia hands FreeType the size in 26.6 fixed point (truncated), FreeType scales unhinted advances
-// by its 16.16 x_scale = round(size_26.6 * 65536 / upem), and HarfBuzz keeps them in 16.16. So a
-// 10pt (13.33px) font advances as if it were 13.328125px. Kerning scales with the plain size
-// (font_blink_effective_size). Advances must not be rounded to 1/1000 em either: summed over a
-// line both errors reach 0.1pt and move a word that just fits onto the next line.
+// Points per font unit of a glyph advance at `font_size` pt.
+// Keeps unrounded hmtx advances (avoiding 1/1000 em rounding drift on 2048-upem fonts)
+// scaled by Blink's 0.01px-quantized effective size without FreeType-only 26.6 truncation
+// (which shrinks 1000-upem fonts relative to CoreText Chrome and PDF /W widths).
 pub fn font_adv_pt_per_unit(font_size: f64, upem: u16) -> f64 {
     if font_size <= 0.0 || upem == 0u16 {
         return 0.0
     }
-    let px_100 = std.f64.floor(font_size * (400.0 / 3.0) + 1.0e-6)
-    let s26 = std.f64.floor(px_100 * 16.0 / 25.0 + 1.0e-9)
-    let u = upem.to_f64()
-    let x_scale = std.f64.floor((s26 * 65536.0 + std.f64.floor(u * 0.5)) / u)
-    x_scale * (0.75 / 4194304.0)
+    font_blink_effective_size(font_size) / upem.to_f64()
 }
 
 pub fn ttf_kerning_1000(ttf: ParsedTrueType, left_gid: u16, right_gid: u16) -> f64 {
@@ -2300,7 +2294,7 @@ priv fn font_set_ascii_advances(mut entry: RegisteredTtf, size: f64, subpixel: b
         let advance = if subpixel {
             subpixel_advance_pt(entry.ttf, entry.ttf.ascii_gid[c], em)
         } else {
-            ttf_glyph_advance_raw(entry.ttf, entry.ttf.ascii_gid[c]).to_f64() * font_adv_pt_per_unit(size, entry.ttf.units_per_em)
+            ttf_glyph_advance_raw(entry.ttf, entry.ttf.ascii_gid[c]).to_f64() * (size / entry.ttf.units_per_em.to_f64())
         }
         points.push(advance)
         correction.push((advance * 1000.0 / size - units).to_f32())
