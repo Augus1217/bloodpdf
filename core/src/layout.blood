@@ -257,6 +257,7 @@ priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
     print_reflow: bool = false
+    in_block_fragmentation: bool = false
     record_relayout_nodes: bool = false
     record_toc_nodes: bool = false
     saw_target_ref: bool = false
@@ -21596,13 +21597,15 @@ priv fn distribute_excess_height_to_rows(
         }
     }
 
-    // Classify remaining non-collapsed rows
+    // Classify remaining rows (in block fragmentation, Blink includes visibility:collapse rows in
+    // the pre-collapse distribution denominator so visible rows keep their pre-collapse share
+    // rather than absorbing the collapsed row's excess height).
     let unconst_nonempty_sum = 0.0
     let unconst_empty_cnt: u64 = 0u64
     let all_nonempty_sum = 0.0
     let all_empty_cnt: u64 = 0u64
     for i in 0..n {
-        if metas[i].is_collapsed { continue }
+        if metas[i].is_collapsed && work_h[i] <= 0.001 { continue }
         let is_const = metas[i].is_fixed_constrained || (metas[i].pct.is_some() && pct_base_h.is_some())
         if work_h[i] > 0.001 {
             all_nonempty_sum = all_nonempty_sum + work_h[i]
@@ -21980,10 +21983,8 @@ priv fn border_collapse_style_rank(st: BorderStyle) -> i32 {
         BorderStyle.Solid => 7
         BorderStyle.Dashed => 6
         BorderStyle.Dotted => 5
-        BorderStyle.Ridge => 4
-        BorderStyle.Outset => 3
-        BorderStyle.Groove => 2
-        BorderStyle.Inset => 1
+        BorderStyle.Ridge | BorderStyle.Inset => 4
+        BorderStyle.Groove | BorderStyle.Outset => 2
         BorderStyle.None | BorderStyle.Hidden => 0
     }
 }
@@ -22148,12 +22149,12 @@ priv fn build_collapsed_border_grid(
                 let c0 = cell.col.to_u64()
                 let rspan = std.num.min(cell.rowspan.to_u64(), nr - ri)
                 let cspan = std.num.min(cell.colspan.to_u64(), if c0 < num_cols { num_cols - c0 } else { 0u64 })
-                if !cell.is_anon && rspan > 0u64 && cspan > 0u64 && (!rows[ri].is_collapsed || rspan > 1u64) {
+                if !cell.is_anon && rspan > 0u64 && cspan > 0u64 && (!rows[ri].is_collapsed || rspan > 1u64 || state.in_block_fragmentation) {
                     let csid = state.styled.node_style_id(cell.node_id)
                     let cs = state.styled.pool.styles[csid.to_u64()]
                     let eff_r0 = gr + ri
                     let eff_rspan = rspan
-                    if rows[ri].is_collapsed {
+                    if rows[ri].is_collapsed && !state.in_block_fragmentation {
                         let first_vis = ri + 1u64
                         while first_vis < ri + rspan && rows[first_vis].is_collapsed { first_vis += 1u64 }
                         if first_vis < ri + rspan {
@@ -23119,7 +23120,13 @@ priv fn layout_table_box_from_children(
     }
 
     let auto_grid_ch = std.f64.max(0.0, cur_y - (grid_y0 + eff_border_t + eff_pad.top))
-    let grid_h = std.f64.max(auto_grid_ch, tbl_min_ch) + eff_v_chrome
+    let has_collapsed_rows = for si_cr in 0..sec_row_metas.len() {
+        let found_cr = for rm_cr in sec_row_metas[si_cr] {
+            if rm_cr.is_collapsed { break true }
+        } else { false }
+        if found_cr { break true }
+    } else { false }
+    let grid_h = (if has_collapsed_rows { auto_grid_ch } else { std.f64.max(auto_grid_ch, tbl_min_ch) }) + eff_v_chrome
     let grid_y1 = grid_y0 + grid_h
 
     // TBL-03: attach <colgroup> and <col> background layers onto every section box in CSS 2.1 §17.5.1 order
@@ -23400,8 +23407,23 @@ priv fn measure_section_cols(
                         } else {
                             measure_node_intrinsic(state, fonts, cell.node_id, depth)
                         }
-                        col_min[c] = std.f64.max(col_min[c], iw.min_w)
-                        col_max[c] = std.f64.max(col_max[c], std.f64.max(iw.min_w, iw.max_w))
+                        let anon_bh = 0.0
+                        if is_collapse {
+                            if collapsed_grid_opt is .Some(grid) {
+                                let r1 = std.num.min(grid.num_rows, gr + eff_rs)
+                                let g_nc = grid.num_cols
+                                let vstride = g_nc + 1u64
+                                let max_s = 0.0
+                                let max_e = 0.0
+                                for r in gr..r1 {
+                                    if c <= g_nc { max_s = std.f64.max(max_s, grid_edge_eff_w(grid.v_edges[r * vstride + c])) }
+                                    if c + 1u64 <= g_nc { max_e = std.f64.max(max_e, grid_edge_eff_w(grid.v_edges[r * vstride + c + 1u64])) }
+                                }
+                                anon_bh = 0.5 * (max_s + max_e)
+                            }
+                        }
+                        col_min[c] = std.f64.max(col_min[c], iw.min_w + anon_bh)
+                        col_max[c] = std.f64.max(col_max[c], std.f64.max(iw.min_w, iw.max_w) + anon_bh)
                     }
                     continue
                 }
@@ -24690,7 +24712,10 @@ priv fn layout_table_row_cells(
         cells_out.push(move cb)
     }
     // TBL-07: true vertical-align: baseline alignment across cells in the row
-    cur_rh = apply_row_baseline_alignment(mut state, fonts, tr, mut cells_out, cur_rh)
+    // Blink TableRowLayoutAlgorithm::Layout skips row baseline alignment in block fragmentation (paged/print).
+    if !state.in_block_fragmentation {
+        cur_rh = apply_row_baseline_alignment(mut state, fonts, tr, mut cells_out, cur_rh)
+    }
     if tr.node_id != DOM_NONE {
         let tr_sid = state.styled.node_style_id(tr.node_id)
         let tr_st = state.styled.pool.styles[tr_sid.to_u64()]
@@ -26400,7 +26425,7 @@ priv fn layout_table_section(
                 if any_v { break true }
             }
         } else { false })
-        if tr.is_collapsed && !collapsed_has_vis_span {
+        if tr.is_collapsed && !collapsed_has_vis_span && !state.in_block_fragmentation {
             row_h[ri] = 0.0
             row_cell_boxes.push([])
             continue
@@ -26412,7 +26437,7 @@ priv fn layout_table_section(
             tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, inherited_href, mut cell_style_cache,
             collapsed_grid_opt, sec_global_row + ri, record_col_spans,
         )
-        row_h[ri] = if tr.is_collapsed { 0.0 } else { cur_rh }
+        row_h[ri] = if tr.is_collapsed && !state.in_block_fragmentation { 0.0 } else { cur_rh }
         if tr.node_id != DOM_NONE {
             let tr_st = state.styled.pool.styles[state.styled.node_style_id(tr.node_id).to_u64()]
             if tr_st.height.kind == LengthKind.Pt {
@@ -26531,7 +26556,7 @@ priv fn layout_table_section(
         let tr = sec.rows[ri]
         let rh = row_h[ri]
         let row_sid = if tr.node_id != DOM_NONE { state.styled.node_style_id(tr.node_id) } else { 0u32 }
-        if tr.is_collapsed {
+        if tr.is_collapsed && !state.in_block_fragmentation {
             let kept_cells: Vec<LayoutBox> = []
             let ci_k: u64 = 0
             for cb in move cells_in {
@@ -26568,7 +26593,7 @@ priv fn layout_table_section(
             let target_h = 0.0
             let vis_c: u64 = 0u64
             for r in ri..end_r {
-                if !sec.rows[r].is_collapsed {
+                if !sec.rows[r].is_collapsed || state.in_block_fragmentation {
                     target_h = target_h + row_h[r]
                     vis_c = vis_c + 1u64
                 }
@@ -27121,6 +27146,7 @@ priv fn layout_document_impl(
         }
     }
     state.runs = move runs
+    state.in_block_fragmentation = page_area.is_some()
     state.named_page_dims = move named_page_dims
     state.lazy_tables_enabled = enable_lazy_tables
     state.streaming_col_hints = move streaming_col_hints
