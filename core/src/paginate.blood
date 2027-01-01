@@ -8376,6 +8376,8 @@ priv fn place_single_cell_flow(
     let cells = std.mem.take(mut row.children)
     p.stream_defer_depth = p.stream_defer_depth + 1u32
     p.depth = p.depth + 1u32
+    // A repeated header alone doesn't need another page for a break at the start of the cell.
+    if rows_on_page == 0u64 && table_started_on_empty_page { p.page_is_empty = true }
     for cell in move cells {
         un_align_and_tighten_cell(mut p, mut cell, fonts)
         p.place_box(move cell, x_offset, fixed_boxes, mut fonts, images)
@@ -15873,7 +15875,6 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let body_cw = init.body_cw
     let deferred_tocs: Vec<DeferredTocEntry> = []
     let cur_children = move init.top_children
-    let cur_x = root_x
     let cur_cx = body_cx
     let cur_cw = body_cw
     let cur_prev_end_y = init.root_content_y
@@ -15892,7 +15893,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             if lazy_tbl_opt.is_some() || next_wrapper_opt.is_some() {
                 if p.style_pool.styles[child.style_id.to_u64()].position == Position.Absolute {
                     let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
-                    p.place_box(move child, if is_icb_abs { 0.0 } else { cur_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
+                    p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
                 } else if !open_wrappers.is_empty() {
                     let top_w = open_wrappers.len() - 1u64
                     box_push(mut open_wrappers[top_w].trailing_boxes, move child)
@@ -15923,7 +15924,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                 if need > 0.0 { add_first_space(mut p, mut open_wrappers, mut first_space, need) }
             }
             if streaming_try_defer_toc(
-                mut p, child, c_pos, cur_x + cur_cx, cur_cw,
+                mut p, child, c_pos, root_x + cur_cx, cur_cw,
                 mut deferred_tocs, fixed_boxes.view_of(), mut fonts, images.view_of(),
             ) {
                 i = i + 1u64
@@ -15937,14 +15938,14 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                 }
             }
             let is_icb_abs = (child.flags & BOX_FLAG_ICB_ABS) != 0u8
-            p.place_box(move child, if is_icb_abs { 0.0 } else { cur_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
+            p.place_box(move child, if is_icb_abs { 0.0 } else { root_x }, fixed_boxes.view_of(), mut fonts, images.view_of())
             flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
             i = i + 1u64
         }
         if move next_wrapper_opt is .Some(wrap_b) {
             let wrap_cr = box_content_rect(wrap_b, p.edge_pool, p.extras.view_of())
             let wrap_kids = std.mem.take(mut wrap_b.children)
-            let wf = open_streaming_wrapper_frame(mut p, wrap_b, cur_x, false)
+            let wf = open_streaming_wrapper_frame(mut p, wrap_b, root_x, false)
             // Boxes keep their x within the page's content area at every depth.
             cur_cx = wrap_cr.x
             cur_cw = wf.content_w
@@ -15960,7 +15961,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let .Some(table) = move lazy_tbl_opt else {
         return .None
     }
-    let table_x_offset = cur_x
+    let table_x_offset = root_x
     let table_sid = table.style_id.to_u64()
     p.ensure_page_for_side(p.style_pool.styles[table_sid].break_before)
     let table_bdr_collapse = p.style_pool.styles[table_sid].border_collapse
@@ -16604,12 +16605,14 @@ priv fn sess_flush_late_positioned(
         let slot: Option<LayoutBox> = .Some(move ab)
         sess.p.place_abs_slot(mut slot, 0.0, .None, sess.fixed_boxes.view_of(), mut fonts, images)
     }
-    // The text of a box on a later page is still needed after this page.
-    if keep_pools || boxes_on_later_pages(sess.p) > n_later {
-        sess.table_run_mark = sess.p.run_pool.mark()
-        sess.table_extras_mark = sess.p.extras.len()
-    }
+    if keep_pools || boxes_on_later_pages(sess.p) > n_later { sess_keep_pools(mut sess) }
     had_late
+}
+
+// Keeps the text and extras so far, such as those of a box on a later page, when the page is done.
+priv fn sess_keep_pools(mut sess: StreamingPaginatorSession) -> () {
+    sess.table_run_mark = sess.p.run_pool.mark()
+    sess.table_extras_mark = sess.p.extras.len()
 }
 
 priv fn sess_advance_table_page(
@@ -16675,6 +16678,7 @@ priv fn sess_place_split_row(
         mut sess.is_first_table_page, mut sess.rows_on_page, mut sess.table_started_on_empty_page,
         sess.fixed_boxes.view_of(), mut fonts, images,
     )
+    if boxes_on_later_pages(sess.p) > 0u64 { sess_keep_pools(mut sess) }
     // The next rows are for the page on which this one ends.
     sess.p.fit_lazy_table(sess.open_wrappers.view_of(), sess.sec_idx)
 }
