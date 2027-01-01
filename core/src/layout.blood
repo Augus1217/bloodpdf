@@ -34,6 +34,10 @@ pub struct LazyTableSection {
     reported_rows: u64 = 0u64
     // Rows below this index may have lost their cells, so they can't be laid out again
     dropped_rows: u64 = 0u64
+    // Height of the rows after the laid out ones that `break-*: avoid` ties to the last of them
+    tied_h: f64 = 0.0
+    // No rows follow those that are loaded
+    last_batch: bool = false
     col_x: Vec<f64>
     col_w: Vec<f64>
     pre_collapse_col_w: Vec<f64> = []
@@ -26259,15 +26263,13 @@ pub fn lazy_table_row_group_len(lazy: LazyTableContext, sec_idx: u64, ri: u64) -
     lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri) - ri
 }
 
-// The `break-before` of the row `ri`.
-pub fn lazy_table_row_break_before(lazy: LazyTableContext, sec_idx: u64, ri: u64, style_pool: StylePool) -> BreakValue {
-    let nid = lazy.sections[sec_idx].rows[ri].node_id.to_u64()
-    if nid < lazy.node_style.len() { style_pool.styles[lazy.node_style[nid].to_u64()].break_before } else { BreakValue.Auto }
-}
-
 // Whether the row `ri` and the rows after it still have their cells.
 pub fn lazy_table_has_rows_from(lazy: LazyTableContext, sec_idx: u64, ri: u64) -> bool {
     ri >= lazy.sections[sec_idx].dropped_rows
+}
+
+pub fn lazy_table_tied_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
+    lazy.sections[sec_idx].tied_h
 }
 
 priv fn lazy_section_estimate(rows: u64) -> f64 {
@@ -26590,7 +26592,28 @@ priv fn layout_lazy_rowspan_group_in_state(
     out_rows
 }
 
+// What a row adds to the layout state, to take it back.
+@derive(Copy)
+priv struct LazyRowMark {
+    runs: TextRunPoolMark
+    extras: u64
+    fixed_boxes: u64
+    pending_fixed: u64
+    pending_abs: u64
+}
+
+priv fn lazy_row_mark(state: LayoutState) -> LazyRowMark {
+    LazyRowMark {
+        runs: state.runs.mark()
+        extras: state.extras.len()
+        fixed_boxes: state.fixed_boxes.len()
+        pending_fixed: state.pending_fixed.len()
+        pending_abs: state.pending_abs.len()
+    }
+}
+
 // Lay out a page-worth of lazy table rows in ONE LayoutState unpack/repack (40x fewer swaps!).
+// Rows that `break-*: avoid` ties to one that does not fit are left to the next page with it.
 pub fn layout_lazy_table_rows_for_page(
     mut lazy: LazyTableContext,
     sec_idx: u64,
@@ -26598,6 +26621,7 @@ pub fn layout_lazy_table_rows_for_page(
     avail_h_budget: f64,
     spacing_v: f64,
     reserve_tfoot_h: f64,
+    page_h: f64,
     can_break_first: bool,
     mut style_pool: StylePool,
     mut edge_pool: EdgePool,
@@ -26616,6 +26640,16 @@ pub fn layout_lazy_table_rows_for_page(
     let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(48u64)
     let acc_h = 0.0
     let ri = start_ri
+    // The first of the rows that are tied to each other up to `ri`, and their height
+    let head_ri = start_ri
+    let head_mark = lazy_row_mark(state)
+    let head_h: f64 = 0.0
+    let prev_ba = BreakValue.Auto
+    let last_h: f64 = 0.0
+    let reserve_h = if reserve_tfoot_h > 0.0 { spacing_v + reserve_tfoot_h } else { 0.0 }
+    // From the first row that does not fit on, rows are only measured.
+    let full_mark: Option<LazyRowMark> = .None
+    let tied_h: f64 = 0.0
     while ri < n_rows {
         let tr_sid = state.styled.node_style_id(lazy.sections[sec_idx].rows[ri].node_id).to_u64()
         let brk_before = state.styled.pool.styles[tr_sid].break_before
@@ -26623,73 +26657,82 @@ pub fn layout_lazy_table_rows_for_page(
         if ri > start_ri && need_bb {
             break
         }
+        let first = ri == start_ri
+        let mark = lazy_row_mark(state)
+        let tied = !first && (prev_ba == BreakValue.Avoid || brk_before == BreakValue.Avoid)
+        if !tied {
+            if full_mark is .Some(_) { break }
+            head_ri = ri
+            head_mark = mark
+            head_h = 0.0
+        }
         let grp_end = lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri)
-        let r_mark = state.runs.mark()
-        let e_mark = state.extras.len()
-        let f_mark = state.fixed_boxes.len()
-        let pf_mark = state.pending_fixed.len()
-        let pa_mark = state.pending_abs.len()
-        if grp_end > ri + 1u64 {
-            let grp_rows = layout_lazy_rowspan_group_in_state(mut state, mut lazy, sec_idx, ri, grp_end, mut fonts)
-            let grp_h = 0.0
-            let last_ba = BreakValue.Auto
-            for gi in 0..grp_rows.len() {
-                let rh_g = grp_rows[gi].rect.h
-                let is_col_g = lazy.sections[sec_idx].rows[ri + gi].is_collapsed
-                if !is_col_g {
-                    grp_h = grp_h + rh_g + (if gi + 1u64 < grp_rows.len() { spacing_v } else { 0.0 })
-                }
-                if gi + 1u64 == grp_rows.len() {
-                    last_ba = state.styled.pool.styles[grp_rows[gi].style_id.to_u64()].break_after
-                }
-            }
-            let fits = (acc_h + grp_h + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
-            if ri > start_ri && !fits {
-                state.runs.rewind(r_mark)
-                state.extras.truncate(e_mark)
-                state.fixed_boxes.truncate(f_mark)
-                state.pending_fixed.truncate(pf_mark)
-                state.pending_abs.truncate(pa_mark)
-                break
-            }
-            for gr in move grp_rows {
-                push_box(mut out, move gr)
-            }
-            acc_h = acc_h + grp_h + spacing_v
-            let need_ba = last_ba == BreakValue.Always || last_ba == BreakValue.Left || last_ba == BreakValue.Right || last_ba == BreakValue.Recto || last_ba == BreakValue.Verso
-            ri = grp_end
-            if need_ba || (ri == grp_end && start_ri == ri - (grp_end - start_ri) && can_break_first && (need_bb || !fits)) {
-                break
-            }
+        let is_group = grp_end > ri + 1u64
+        let boxes: Vec<LayoutBox> = []
+        if is_group {
+            boxes = layout_lazy_rowspan_group_in_state(mut state, mut lazy, sec_idx, ri, grp_end, mut fonts)
         } else {
-            let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
-            let is_col_r = lazy.sections[sec_idx].rows[ri].is_collapsed
-            let rh = if is_col_r { 0.0 } else { row_box.rect.h }
-            let fits = (acc_h + rh + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
-            if ri > start_ri && !fits {
-                state.runs.rewind(r_mark)
-                state.extras.truncate(e_mark)
-                state.fixed_boxes.truncate(f_mark)
-                state.pending_fixed.truncate(pf_mark)
-                state.pending_abs.truncate(pa_mark)
-                break
-            }
-            if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
-                lazy.sections[sec_idx].rows[ri - 2u64].cells = []
-                lazy.sections[sec_idx].dropped_rows = ri - 1u64
-            }
-            let brk_after = state.styled.pool.styles[row_box.style_id.to_u64()].break_after
-            let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
-            push_box(mut out, move row_box)
-            if !is_col_r {
-                acc_h = acc_h + rh + spacing_v
-            }
-            ri += 1u64
-            if need_ba || (ri == start_ri + 1u64 && can_break_first && (need_bb || !fits)) {
-                break
+            push_box(mut boxes, layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts))
+        }
+        let h = 0.0
+        let has_h = is_group
+        for gi in 0..boxes.len() {
+            if !lazy.sections[sec_idx].rows[ri + gi].is_collapsed {
+                h = h + boxes[gi].rect.h + (if gi + 1u64 < boxes.len() { spacing_v } else { 0.0 })
+                has_h = true
             }
         }
+        let brk_after = if boxes.is_empty() { BreakValue.Auto } else { state.styled.pool.styles[boxes[boxes.len() - 1u64].style_id.to_u64()].break_after }
+        let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
+        let fits = acc_h + h + reserve_h <= avail_h_budget + FIT_SLACK
+        let used_h = if has_h { h + spacing_v } else { 0.0 }
+        head_h += used_h
+        prev_ba = brk_after
+        if full_mark is .None && !first && !fits {
+            full_mark = .Some(mark)
+        }
+        if full_mark is .Some(_) {
+            if !tied { break }
+            tied_h += used_h
+            ri = grp_end
+            if need_ba || head_h > page_h + FIT_SLACK { break }
+            continue
+        }
+        // Rows from `head_ri` on may have to be laid out again on the next page.
+        if !is_group && ri >= 2u64 && head_ri + 1u64 >= ri && !lazy.sections[sec_idx].has_rich_collapse {
+            lazy.sections[sec_idx].rows[ri - 2u64].cells = []
+            lazy.sections[sec_idx].dropped_rows = ri - 1u64
+        }
+        for b in move boxes { push_box(mut out, move b) }
+        acc_h += used_h
+        ri = grp_end
+        if need_ba || (first && can_break_first && (need_bb || !fits)) {
+            break
+        }
+        last_h = h
     }
+    // The next row is not loaded yet: keep room for one like the last row.
+    if full_mark is .None && ri >= n_rows && prev_ba == BreakValue.Avoid && !lazy.sections[sec_idx].last_batch
+        && acc_h + last_h + reserve_h > avail_h_budget + FIT_SLACK
+    {
+        full_mark = .Some(lazy_row_mark(state))
+        tied_h = last_h + spacing_v
+        head_h += tied_h
+    }
+    if full_mark is .Some(fm) {
+        let mark = fm
+        if head_ri > start_ri && head_h <= page_h + FIT_SLACK {
+            mark = head_mark
+            out.truncate(head_ri - start_ri)
+            tied_h = 0.0
+        }
+        state.runs.rewind(mark.runs)
+        state.extras.truncate(mark.extras)
+        state.fixed_boxes.truncate(mark.fixed_boxes)
+        state.pending_fixed.truncate(mark.pending_fixed)
+        state.pending_abs.truncate(mark.pending_abs)
+    }
+    lazy.sections[sec_idx].tied_h = tied_h
     layout_state_back_to_lazy_ctx(
         move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
@@ -27002,6 +27045,7 @@ pub fn lazy_table_load_streaming_batch(
         lazy.sections[sec_idx].batch_collapsed_grid = .None
         lazy.sections[sec_idx].reported_rows = 0u64
         lazy.sections[sec_idx].dropped_rows = 0u64
+        lazy.sections[sec_idx].last_batch = is_final_batch
     }
     lazy.dom = move dom
     lazy.node_style = move node_style
