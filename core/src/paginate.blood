@@ -16032,6 +16032,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     // Whether that space fits depends on the first row with a height, and the rows that a rowspan ties to it.
     let first_rows: Vec<LayoutBox> = []
     let y = top_cap_h + table_top_inset + thead_h + spacing_v * (1.0 + headers.len().to_f64())
+    let rows_y = y
     let need = y
     let has_height = false
     for pb in pre_bodies {
@@ -16040,7 +16041,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             if pb.kind != BoxKind.TableRow && !has_height { add_first_need(row, p.run_pool, spacing_v, mut y, mut need, mut has_height) }
         }
     }
-    while (!has_height && first_space != 0.0) || (r0_grp_len == 1u64 && first_rows.is_empty()) {
+    while (!has_height && first_space != 0.0) || first_rows.is_empty() {
         // No room, so that even rows without a height come one at a time
         let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, false, mut fonts, mut images)
         if rows.is_empty() { break }
@@ -16055,9 +16056,14 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if has_height && first_space != 0.0 { add_first_space(mut p, mut open_wrappers, mut first_space, need + last_spacing + reserve_tfoot_h) }
     let first_keep_h = if r0_grp_len == 1u64 && !first_rows.is_empty() { first_rows[0].rect.h + last_spacing } else { 0.0 }
     let start_h = top_cap_h + table_top_inset + thead_h + first_keep_h
-    if first_keep_h > 0.0 && p.lazy_ctx is .Some(lazy) {
-        let tied_h = lazy_table_tied_height(lazy, sec_idx)
-        if tied_h > 0.0 && start_h + tied_h + reserve_tfoot_h <= p.page_content_h() + FIT_SLACK { start_h += tied_h + reserve_tfoot_h }
+    // Rows that are tied to the first one move with it, and so do the header and footer.
+    let tied_h = if p.lazy_ctx is .Some(lazy) { lazy_table_tied_height(lazy, sec_idx) } else { 0.0 }
+    if tied_h > 0.0 && pre_bodies.is_empty() {
+        for row in first_rows {
+            if row.rect.h > 0.0 || !row.children.is_empty() { tied_h += row.rect.h + spacing_v }
+        }
+        let tied_start_h = rows_y + tied_h - spacing_v + last_spacing + reserve_tfoot_h
+        if tied_start_h <= p.page_content_h() + FIT_SLACK { start_h = f64_max(start_h, tied_start_h) }
     }
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && start_h <= p.page_content_h() + FIT_SLACK {
         p.advance_page()
@@ -16070,6 +16076,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                 lazy.late_icb_abs.truncate(0u64)
                 lazy.late_footnotes.truncate(0u64)
                 lazy.late_running_elements.truncate(0u64)
+                if !p.pages_alike { lazy_table_rescale_width(mut lazy, sec_idx, p.pages[p.cur_page.to_u64()].content_w) }
                 p.lazy_ctx = .Some(move lazy)
             }
             p.run_pool.rewind(table_run_mark)
@@ -16175,7 +16182,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         is_block_mode: false
         block_prev_mb: 0.0
     }
-    let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+    // Boxes in the first rows wait until it is known on which page those go.
+    if first_rows.is_empty() { let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of()) }
     sess.stream_loaded_rows_from(move first_rows, mut fonts, mut images)
     swap_registered_images(mut sess.p, mut ext_images)
     .Some(move sess)
