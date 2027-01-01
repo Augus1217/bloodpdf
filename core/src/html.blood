@@ -2326,6 +2326,52 @@ pub fn StreamingHtmlParser.blocks_after_batch(p: StreamingHtmlParser) -> u32 {
 // Zero-DOM streaming lookahead over buffered remaining <tbody> rows:
 // tracks only the longest unbreakable word and longest cell text per column (O(num_cols) memory)
 // so `table-layout: auto` matches Blink's full-table column sizing without ever disabling streaming!
+priv fn parse_stream_colspan(attrs: view str) -> u64 {
+    let b: [u8] = attrs
+    let n = b.len()
+    let k: u64 = 0u64
+    let needle: [u8] = "colspan"
+    while k < n {
+        while k < n && (b[k] <= 32u8 || b[k] == '/') { k += 1 }
+        if k >= n || b[k] == '>' { break }
+        let ns = k
+        while k < n && b[k] > 32u8 && b[k] != '=' && b[k] != '>' && b[k] != '/' { k += 1 }
+        let is_cs = (k - ns == 7u64) && for t in 0u64..7u64 {
+            if (b[ns + t] | 32u8) != needle[t] { break false }
+        } else { true }
+        while k < n && b[k] <= 32u8 { k += 1 }
+        if k < n && b[k] == '=' {
+            k += 1
+            while k < n && b[k] <= 32u8 { k += 1 }
+            let vs = k
+            let ve = k
+            if k < n && (b[k] == '"' || b[k] == '\'') {
+                let q = b[k]; k += 1; vs = k
+                while k < n && b[k] != q { k += 1 }
+                ve = k
+                if k < n { k += 1 }
+            } else {
+                while k < n && b[k] > 32u8 && b[k] != '>' { k += 1 }
+                ve = k
+            }
+            if is_cs {
+                while vs < ve && b[vs] <= 32u8 { vs += 1 }
+                let val: u64 = 0u64
+                while vs < ve && b[vs] >= '0' && b[vs] <= '9' {
+                    if val <= 1000u64 { val = val * 10u64 + (b[vs] - '0').to_u64() }
+                    vs += 1
+                }
+                return if val > 64u64 { 64u64 } else if val >= 1u64 { val } else { 1u64 }
+            }
+        } else if is_cs {
+            return 1u64
+        } else if k == ns {
+            k += 1
+        }
+    }
+    1u64
+}
+
 pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParser) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let s = p.buf_str
@@ -2399,21 +2445,7 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                         in_cell = true
                         in_tr = true
                         has_next_colspan = true
-                        next_colspan = 1u64
-                        let attrs: view str = s[ne..tag_end]
-                        let cpos = try { std.text.find(attrs, "colspan")? } catch { std.NotFound { .. } => attrs.len() }
-                        if cpos < attrs.len() {
-                            let k = cpos + 7u64
-                            while k < attrs.len() && (attrs.byte(k) == ' ' || attrs.byte(k) == '=' || attrs.byte(k) == '"' || attrs.byte(k) == '\'') { k += 1 }
-                            let val: u64 = 0u64
-                            while k < attrs.len() && attrs.byte(k) >= '0' && attrs.byte(k) <= '9' {
-                                if val <= 1000u64 {
-                                    val = val * 10u64 + (attrs.byte(k) - '0').to_u64()
-                                }
-                                k += 1
-                            }
-                            if val >= 1u64 && val <= 64u64 { next_colspan = val }
-                        }
+                        next_colspan = parse_stream_colspan(s[ne..tag_end])
                     }
                 } else if in_cell && !close && std.text.eq_ignore_ascii_case(name, "br") {
                     b_byte(mut cell_buf, ' ')
