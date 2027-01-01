@@ -13768,11 +13768,27 @@ priv struct BlockLayoutSetup {
     has_top_collapse_barrier: bool
     contains_end_margin: bool
     is_normal_ws: bool
-    is_body_or_cell: bool
     is_hr_leaf: bool
     can_fast_leaf: bool
     has_before: bool
     has_after: bool
+}
+
+// Whether <body> paints more than the background it hands over to the page. Pagination collapses its
+// margins with those of its children only if it doesn't, as it then places the children on their own.
+priv fn body_is_painted(state: LayoutState, s: ComputedStyle, border: EdgeValues) -> bool {
+    let html = state.styled.pool.styles[state.styled.node_style_id(dom_find_html(state.dom)).to_u64()]
+    (style_has_any_background(s) && style_has_any_background(html))
+        || border.top > 0.0 || border.right > 0.0 || border.bottom > 0.0 || border.left > 0.0
+        || !s.box_shadows.is_empty()
+        || (s.outline.width > 0.0 && s.outline.style != BorderStyle.None && s.outline.style != BorderStyle.Hidden)
+        || !(s.clip_path is ClipPathSpec.None)
+        || s.opacity < 1.0
+        || s.has_any_transform()
+        || !s.filters.is_empty()
+        || s.mix_blend_mode != BlendMode.Normal
+        || s.isolation_isolate
+        || s.clone_decoration
 }
 
 priv fn compute_block_setup(
@@ -13835,7 +13851,6 @@ priv fn compute_block_setup(
 
     let has_before = state.styled.before_style_id(node_id).is_some() || state.active_footnote_marker_node == node_id
     let has_after = state.styled.after_style_id(node_id).is_some()
-    let is_body_or_cell = tag == "body" || is_cell
     let non_body_bfc = s.display == Display.FlowRoot
         || style_is_scroll_container(s)
         || s.contain_layout
@@ -13888,6 +13903,7 @@ priv fn compute_block_setup(
 
     let has_def_h = forced_outer_h.is_some() || s.height.resolve_opt(avail_h).is_some()
     let establishes_bfc = non_body_bfc || tag == "html"
+    let contains_margins = non_body_bfc || tag == "html" || (tag == "body" && !body_is_painted(state, s, border))
 
     BlockLayoutSetup {
         pad
@@ -13909,12 +13925,11 @@ priv fn compute_block_setup(
         establishes_bfc
         has_top_collapse_barrier: pad.top > 0.0
             || border.top > 0.0
-            || establishes_bfc
+            || contains_margins
         contains_end_margin: pad.bottom > 0.0
             || border.bottom > 0.0
-            || establishes_bfc
+            || contains_margins
         is_normal_ws: s.white_space == WhiteSpace.Normal
-        is_body_or_cell
         is_hr_leaf: tag == "hr" && fc == DOM_NONE
         can_fast_leaf
         has_before
@@ -16859,7 +16874,7 @@ priv fn layout_block_push_into(
             if frame.has_prev_block {
                 if frame.setup.contains_end_margin || frame.clear_strut {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_strut.sum()
-                } else if !frame.setup.is_body_or_cell && !frame.setup.has_def_h {
+                } else if !frame.setup.has_def_h {
                     // Blink block_layout_algorithm.cc:1450: only suppress bottom margin collapse
                     // when min-height/max-height actually alters the block's height from its auto content height.
                     let auto_ch_chk = f64_max(0.0, frame.cursor_y - frame.setup.content_y)
