@@ -8353,7 +8353,9 @@ priv fn place_single_cell_flow(
 ) -> () {
     let first_pg = p.cur_page
     let row_y = p.cursor_y
+    // A table that clips also needs the row's box, which tells how wide its parts are on each page.
     let wrap_row = has_visible_chrome(row, p.style_pool, p.edge_pool, p.extras.view_of())
+        || p.style_pool.styles[table.style_id.to_u64()].overflow == Overflow.Hidden
     let existing_boxes: Vec<u64> = if wrap_row {
         snapshot_page_box_counts(p, first_pg)
     } else {
@@ -15309,7 +15311,6 @@ pub struct StreamingPaginatorSession {
     priv headers: Vec<LayoutBox>
     priv footers: Vec<LayoutBox>
     priv bottom_captions: Vec<LayoutBox>
-    priv table_x_offset: f64
     // Streamed rows (and footer groups laid out at the end of the file) are laid out in the
     // table's own coordinates, while the table and its other parts were moved to the table's
     // place in the body (body padding and border, table margins, centering): this is that move.
@@ -15970,7 +15971,6 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let .Some(table) = move lazy_tbl_opt else {
         return .None
     }
-    let table_x_offset = root_x
     let table_sid = table.style_id.to_u64()
     p.ensure_page_for_side(p.style_pool.styles[table_sid].break_before)
     let table_bdr_collapse = p.style_pool.styles[table_sid].border_collapse
@@ -16128,7 +16128,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, table, first_page, first_y)
-    place_table_emit_captions(mut p, move top_captions, table_x_offset, false)
+    place_table_emit_captions(mut p, move top_captions, root_x, false)
 
     let draw_table_chrome = has_visible_chrome(table, p.style_pool, p.edge_pool, p.extras.view_of())
     let table_started_on_empty_page = p.page_is_empty
@@ -16136,7 +16136,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let slice_start_y = p.cursor_y
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     p.cursor_y = p.cursor_y + table_top_inset + spacing_v
-    emit_table_group_list(mut p, headers.view_of(), table_x_offset, spacing_v, true)
+    emit_table_group_list(mut p, headers.view_of(), root_x, spacing_v, true)
     let pre_rows_placed: u64 = 0u64
     let pre_emitted_h = 0.0
     if !pre_bodies.is_empty() {
@@ -16158,12 +16158,12 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                     p.advance_page()
                     p.cursor_y = p.cursor_y + table_top_inset + spacing_v
                     if repeat_thead {
-                        emit_table_group_list(mut p, headers.view_of(), table_x_offset, spacing_v, false)
+                        emit_table_group_list(mut p, headers.view_of(), root_x, spacing_v, false)
                     }
                     pre_rows_placed = 0u64
                 }
                 let page_idx = p.cur_page
-                let dx = p.page_origin_x() + table_x_offset
+                let dx = p.page_origin_x() + root_x
                 let dy = p.page_origin_y() + p.cursor_y - r.rect.y
                 shift_box_tree_pools(mut r, dx, dy, mut p.run_pool, mut p.extras)
                 record_subtree_metadata(mut p, r, page_idx)
@@ -16185,7 +16185,6 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         headers: move headers
         footers: move footers
         bottom_captions: move bottom_captions
-        table_x_offset
         row_dx
         body_cx
         body_cw
@@ -16322,7 +16321,6 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
         headers: []
         footers: []
         bottom_captions: []
-        table_x_offset: root_x
         row_dx: 0.0
         body_cx
         body_cw
@@ -16635,7 +16633,7 @@ priv fn sess_advance_table_page(
 ) -> bool {
     let old_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
     table_break_before_advance(
-        mut sess.p, sess.table, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v,
+        mut sess.p, sess.table, sess.footers.view_of(), sess.root_x, sess.spacing_v,
         emit_tfoot, sess.draw_table_chrome, sess.slice_start_page, sess.slice_start_y,
         sess.slice_box_start_idx, sess.is_first_table_page, brk_side,
         sess.fixed_boxes.view_of(), mut fonts, images,
@@ -16658,7 +16656,7 @@ priv fn sess_advance_table_page(
     let new_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
     if has_rows && new_cw != old_cw { did_rewind = true }
     table_break_after_advance(
-        mut sess.p, sess.table, sess.headers.view_of(), sess.table_x_offset, sess.spacing_v, sess.thead_h,
+        mut sess.p, sess.table, sess.headers.view_of(), sess.root_x, sess.spacing_v, sess.thead_h,
         sess.table_bdr_collapse, sess.table_top_border,
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
         mut sess.is_first_table_page, mut sess.rows_on_page,
@@ -16680,7 +16678,7 @@ priv fn sess_place_split_row(
 ) -> () {
     if sess.row_dx != 0.0 { shift_box_tree_pools(mut row, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras) }
     place_fragmented_table_row(
-        mut sess.p, move row, sess.table, sess.headers.view_of(), sess.footers.view_of(), sess.table_x_offset,
+        mut sess.p, move row, sess.table, sess.headers.view_of(), sess.footers.view_of(), sess.root_x,
         sess.spacing_v, sess.thead_h, sess.repeat_tfoot, sess.reserve_tfoot_h, sess.draw_table_chrome,
         sess.table_bdr_collapse, sess.table_top_border,
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
@@ -16848,7 +16846,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 }
 
                 let page_idx = sess.p.cur_page
-                let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
+                let dx = sess.p.page_origin_x() + sess.root_x + sess.row_dx
                 let target_y = sess.p.page_origin_y() + sess.p.cursor_y
                 let dy = target_y - row.rect.y
                 let plain_leaf_row = row.extra_id == BOX_EXTRA_NONE && row.run_len == 0u16
@@ -17094,7 +17092,7 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
         if sess.tfoot_h > sess.p.remaining_h() + FIT_SLACK && !sess.p.page_is_empty {
             let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, .None, mut fonts, images.view_of())
         }
-        emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v, true)
+        emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.root_x, sess.spacing_v, true)
     }
     if sess.p.style_pool.styles[sess.table.style_id.to_u64()].clone_decoration {
         sess.p.reserved_bottom = sess.p.reserved_bottom - sess.table_bot_inset
@@ -17109,12 +17107,12 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     sess.p.cursor_y = sess.p.cursor_y + sess.table_bot_inset
     if sess.draw_table_chrome {
         emit_table_chrome_slice(
-            mut sess.p, sess.table, sess.table_x_offset, sess.slice_start_page, sess.slice_start_y,
+            mut sess.p, sess.table, sess.root_x, sess.slice_start_page, sess.slice_start_y,
             sess.p.cursor_y, sess.slice_box_start_idx, sess.is_first_table_page, true,
         )
     }
     let b_caps = std.mem.take(mut sess.bottom_captions)
-    place_table_emit_captions(mut sess.p, move b_caps, sess.table_x_offset, true)
+    place_table_emit_captions(mut sess.p, move b_caps, sess.root_x, true)
     let pages_alike = sess.p.pages_alike
     let brk_after = sess.tbody_brk_after
     if pages_alike {
