@@ -1548,7 +1548,7 @@ async function main() {
       0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, // GCE: transparent index 1
       0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, // Image Descriptor
       0x02, // LZW min code size = 2
-      0x02, 0x4c, 0x01, // compressed 4 pixels [0,1,1,0]
+      0x03, 0x44, 0x82, 0x02, // compressed 4 pixels [0,1,1,0] (Clear=4, 0, 1, 1, 0, EOI=5)
       0x00, // block terminator
       0x3b, // trailer
     ]);
@@ -3925,6 +3925,84 @@ async function main() {
       !sdkSrc.includes('../../dist/bloodpdf.wasm'),
       'index.mjs must not embed a static ../../dist/bloodpdf.wasm URL literal that breaks Turbopack/Vite'
     );
+  });
+
+  await test('test_ghsa2_woff2_data_uri_no_redos_and_valid_params', async () => {
+    const ttfBytes = loadBundledFont('IBMPlexSans-Regular.ttf');
+    const woff2Stub = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const woff2B64 = Buffer.from(woff2Stub).toString('base64');
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      // Warm up engine once so timing measures regex/preprocess path cleanly
+      engine.renderDetailed('<p>warmup</p>');
+
+      // (a) Adversarial ReDoS input: "data:font/woff2;".repeat(20000) without ";base64," must finish in < 50ms
+      const adversarial = 'data:font/woff2;'.repeat(20000);
+      const adversarialHtml = `<!-- ${adversarial} --><p>ok</p>`;
+      let decCalls = 0;
+      const t0 = performance.now();
+      const rAdv = engine.renderDetailed(adversarialHtml, {
+        fontDecoder: () => {
+          decCalls++;
+          return ttfBytes;
+        },
+      });
+      const elapsedSync = performance.now() - t0;
+      assert.equal(decCalls, 0);
+      assertValidPdf(rAdv.pdf, 'ghsa2 woff2 ReDoS sync');
+      assert.ok(elapsedSync < 50, `Expected < 50ms for adversarial WOFF2 ReDoS input (sync), took ${elapsedSync.toFixed(2)}ms`);
+
+      const t1 = performance.now();
+      const rAdvAsync = await engine.renderDetailedAsync(adversarialHtml, {
+        fontDecoder: async () => {
+          decCalls++;
+          return ttfBytes;
+        },
+      });
+      const elapsedAsync = performance.now() - t1;
+      assert.equal(decCalls, 0);
+      assertValidPdf(rAdvAsync.pdf, 'ghsa2 woff2 ReDoS async');
+      assert.ok(elapsedAsync < 50, `Expected < 50ms for adversarial WOFF2 ReDoS input (async), took ${elapsedAsync.toFixed(2)}ms`);
+
+      // (b) Valid RFC 2397 parameter (data:font/woff2;charset=utf-8;base64,...) still matches even after adversarial prefix
+      // Exercises BOTH WOFF2_DATA_URI_HAS_RE and WOFF2_DATA_URI_RE on the adversarial prefix!
+      const validWithPrefixHtml = `<!-- ${adversarial} --><style>@font-face { font-family: "Ghsa2Font"; src: url("data:font/woff2;charset=utf-8;base64,${woff2B64}") format("woff2"); }</style><p style="font-family: 'Ghsa2Font'">Valid</p>`;
+      let syncMatchCalls = 0;
+      const t2 = performance.now();
+      const rValidSync = engine.renderDetailed(validWithPrefixHtml, {
+        compress: false,
+        fontDecoder: (bytes, mime) => {
+          syncMatchCalls++;
+          assert.equal(mime, 'font/woff2');
+          assert.equal(bytes.byteLength, woff2Stub.byteLength);
+          return ttfBytes;
+        },
+      });
+      const elapsedValidSync = performance.now() - t2;
+      assert.equal(syncMatchCalls, 1);
+      assertValidPdf(rValidSync.pdf, 'ghsa2 valid charset=utf-8 sync');
+      assert.ok(latin1.decode(rValidSync.pdf).includes('/Subtype /Type0'));
+      assert.ok(elapsedValidSync < 50, `Expected < 50ms for valid WOFF2 after adversarial prefix (sync), took ${elapsedValidSync.toFixed(2)}ms`);
+
+      let asyncMatchCalls = 0;
+      const t3 = performance.now();
+      const rValidAsync = await engine.renderDetailedAsync(validWithPrefixHtml, {
+        compress: false,
+        fontDecoder: async (bytes, mime) => {
+          asyncMatchCalls++;
+          assert.equal(mime, 'font/woff2');
+          assert.equal(bytes.byteLength, woff2Stub.byteLength);
+          return ttfBytes;
+        },
+      });
+      const elapsedValidAsync = performance.now() - t3;
+      assert.equal(asyncMatchCalls, 1);
+      assertValidPdf(rValidAsync.pdf, 'ghsa2 valid charset=utf-8 async');
+      assert.ok(latin1.decode(rValidAsync.pdf).includes('/Subtype /Type0'));
+      assert.ok(elapsedValidAsync < 50, `Expected < 50ms for valid WOFF2 after adversarial prefix (async), took ${elapsedValidAsync.toFixed(2)}ms`);
+    } finally {
+      engine.dispose();
+    }
   });
 
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);

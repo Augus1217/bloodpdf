@@ -1283,10 +1283,14 @@ pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
             pos += sz
         }
         let lzw_b = lzw.into_vec()
+        if lzw_b.is_empty() {
+            fail PdfError { message: "GIF missing LZW data" }
+        }
         let w64 = width.to_u64()
         let h64 = height.to_u64()
         let total = w64 * h64
-        let idx_out = Vec.filled<u8>(total, 0)
+        let lzw_est = if lzw_b.len() > total / 16u64 { total } else { lzw_b.len() * 16u64 }
+        let idx_out: Vec<u8> = Vec.with_capacity<u8>(std.num.min(total, std.num.max(4096u64, lzw_est)))
 
         // Compact 4096-entry GIF LZW decoder
         let clear = 1u32 << min_cs
@@ -1301,11 +1305,10 @@ pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
         let bit_buf: u32 = 0
         let bit_cnt: u32 = 0
         let lpos: u64 = 0
-        let out_p: u64 = 0
         let prev_code: u32 = 0xFFFFu32
         let first_ch: u8 = 0
 
-        while out_p < total {
+        while idx_out.len() < total {
             while bit_cnt < code_sz && lpos < lzw_b.len() {
                 bit_buf = bit_buf | (lzw_b[lpos].to_u32() << bit_cnt)
                 bit_cnt += 8
@@ -1337,10 +1340,9 @@ pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
             }
             first_ch = suffix[cur.to_u64()]
             stack[sp] = first_ch; sp += 1
-            while sp > 0 && out_p < total {
+            while sp > 0 && idx_out.len() < total {
                 sp -= 1
-                idx_out[out_p] = stack[sp]
-                out_p += 1
+                idx_out.push(stack[sp])
             }
             if prev_code != 0xFFFFu32 && next_code < 4096 {
                 prefix[next_code.to_u64()] = prev_code.to_u16()
@@ -1349,6 +1351,10 @@ pub fn decode_gif(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
                 if next_code == (1u32 << code_sz) && code_sz < 12 { code_sz += 1 }
             }
             prev_code = code
+        }
+
+        if idx_out.len() < total {
+            fail PdfError { message: "truncated GIF LZW pixel data" }
         }
 
         let interlaced = (ip & 0x40u8) != 0

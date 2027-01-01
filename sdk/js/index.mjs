@@ -616,9 +616,9 @@ const IMAGE_PART_BYTES = 1 << 16;
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
 const WOFF2_DATA_URI_HAS_RE =
-  /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,/i;
+  /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s:]+){0,8};base64,/i;
 const WOFF2_DATA_URI_RE =
-  /data:(font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,([A-Za-z0-9+/=\r\n\t]+)/gi;
+  /data:(font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s:]+){0,8};base64,([A-Za-z0-9+/=\r\n\t]+)/gi;
 
 function isWoff2Bytes(bytes) {
   return (
