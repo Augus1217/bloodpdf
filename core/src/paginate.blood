@@ -2415,17 +2415,18 @@ priv fn paint_page_footnotes(
     }
 }
 
-// How much narrower the next page is, and how much less room it has for rows of this page. Either can be negative.
+// How much narrower the next page is, its height for content, and the height there for rows of this page.
 // On a narrower page, each line can become two, or more if less than half of the width is left.
-priv fn Paginator.next_page_loss(p: Paginator) -> (f64, f64) {
-    if p.pages_alike { return (0.0, 0.0) }
+priv fn Paginator.next_page_room(p: Paginator) -> (f64, f64, f64) {
     let cur = p.pages[p.cur_page.to_u64()]
+    let held = p.continuation_top + p.reserved_bottom
+    if p.pages_alike { return (0.0, cur.fragment_h - held, cur.fragment_h - held) }
     let next = new_page_builder_named(
         p.sheet, p.options, p.cur_page + 1u32, p.cur_page_name, false, p.root_dir, cur.print_scale, p.page_group_index + 1u32,
     )
     let narrower = cur.content_w - next.content_w
     let lines = if narrower > 0.0 { 1.0 + std.f64.floor(cur.content_w / f64_max(next.content_w, 1.0)) } else { 1.0 }
-    (narrower, cur.fragment_h - next.fragment_h / lines)
+    (narrower, next.fragment_h - held, next.fragment_h / lines - held)
 }
 
 priv fn Paginator.advance_page(mut p: Paginator) -> () {
@@ -3810,18 +3811,29 @@ priv fn Paginator.layout_lazy_row(
 priv fn Paginator.fit_lazy_table(mut p: Paginator, wrappers: [OpenWrapperFrame], sec_idx: u64) -> () {
     if p.pages_alike { return }
     let w = p.pages[p.cur_page.to_u64()].content_w
+    // The width that the boxes around the current one had in layout
+    let laid_w = p.laid_page_w
     for wf in wrappers {
-        let st = p.style_pool.styles[wf.box_shell.style_id.to_u64()]
-        let e = p.edge_pool.edges[wf.box_shell.edges_id.to_u64()]
-        let around = w
-        if st.width.resolve_opt(around) is .Some(own) {
-            w = to_content_w(st, own, e.padding, e.border)
+        if wf.laid_page_w > 0.5 { laid_w = wf.laid_page_w }
+        if std.f64.abs(w - laid_w) <= 0.5 {
+            w = wf.content_w
         } else {
-            w -= e.border.left + e.padding.left + e.padding.right + e.border.right
-            if !st.margin_left.is_auto() { w -= e.margin.left }
-            if !st.margin_right.is_auto() { w -= e.margin.right }
+            let st = p.style_pool.styles[wf.box_shell.style_id.to_u64()]
+            let e = p.edge_pool.edges[wf.box_shell.edges_id.to_u64()]
+            let free_w = w - e.border.left - e.padding.left - e.padding.right - e.border.right
+                - (if st.margin_left.is_auto() { 0.0 } else { e.margin.left })
+                - (if st.margin_right.is_auto() { 0.0 } else { e.margin.right })
+            let own_w = if st.width.is_auto() {
+                free_w
+            } else if st.width.resolve_opt(w) is .Some(len) {
+                to_content_w(st, len, e.padding, e.border)
+            } else {
+                // The width of its content
+                f64_min(free_w, wf.content_w)
+            }
+            w = clamp_content_width(st, own_w, w, e.padding, e.border)
         }
-        w = clamp_content_width(st, w, around, e.padding, e.border)
+        laid_w = wf.content_w
     }
     if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
         lazy_table_rescale_width(mut lazy, sec_idx, w)
@@ -3829,10 +3841,15 @@ priv fn Paginator.fit_lazy_table(mut p: Paginator, wrappers: [OpenWrapperFrame],
     }
 }
 
+// The height that rows can have on a page that a table continues on, of its height for content.
+priv fn rows_room(page_h: f64, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
+    page_h - reserve_tfoot_h - (if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 })
+}
+
 // The height that tied rows, with the spacing below them, can have on this page and the next one if a table continues there.
 priv fn Paginator.tied_rows_room(p: Paginator, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
-    let head = if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 }
-    p.page_content_h() - f64_max(0.0, p.next_page_loss().1) - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
+    rows_room(f64_min(p.page_content_h(), p.next_page_room().2), thead_h, n_headers, spacing_v, reserve_tfoot_h)
+        + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
 }
 
 // Lay out the rows from `ri` on that fit in `avail_h`, and at least the first one with all rows a rowspan ties to it.
@@ -16061,8 +16078,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let tied_h = if p.lazy_ctx is .Some(lazy) { lazy_table_tied_height(lazy, sec_idx) } else { 0.0 }
     let only_rows = headers.is_empty() && footers.is_empty() && top_cap_h == 0.0
     let tied_start_h = 0.0
-    let (narrower, shorter) = p.next_page_loss()
-    let next_h = p.page_content_h() - f64_max(0.0, shorter) + FIT_SLACK
+    let (narrower, _, next_rows_h) = p.next_page_room()
+    let next_h = f64_min(p.page_content_h(), next_rows_h) + FIT_SLACK
     if tied_h > 0.0 && pre_bodies.is_empty() {
         for row in first_rows {
             if row.rect.h > 0.0 || !row.children.is_empty() { tied_h += row.rect.h + spacing_v }
@@ -16755,11 +16772,12 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
             // A row that is too tall for the next page too is split from here on, if a part of it fits. If that page
             // has another width, the row goes there first, because all parts of it have the same width.
-            let splits_here = row.rect.h > tied_room + FIT_SLACK
+            let splits_here = !fits_here
                 && sess.p.style_pool.styles[row_sid].break_inside != BreakValue.Avoid
                 && {
-                    let (narrower, shorter) = sess.p.next_page_loss()
-                    narrower == 0.0 && row.rect.h > tied_room + f64_max(0.0, -shorter) + FIT_SLACK
+                    let (narrower, next_h, _) = sess.p.next_page_room()
+                    narrower == 0.0 && row.rect.h > FIT_SLACK
+                        + rows_room(next_h, sess.thead_h, sess.headers.len(), sess.spacing_v, sess.reserve_tfoot_h)
                 }
                 && row_can_fragment_in(sess.p, row, sess.p.remaining_h() - sess.reserve_tfoot_h)
 
