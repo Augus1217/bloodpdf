@@ -3860,16 +3860,19 @@ priv fn rows_room(page_h: f64, thead_h: f64, n_headers: u64, spacing_v: f64, res
     page_h - reserve_tfoot_h - (if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 })
 }
 
-// A row that is too tall for the next page too is split from here on, if a part of it fits in `avail_h`. If that page
-// has another width, the row goes there first, because all parts of it have the same width.
+// Whether a part of the row fits in `avail_h`, and the next page has the same width, as all parts of a row have.
+priv fn Paginator.can_split_row(p: Paginator, row: LayoutBox, avail_h: f64) -> bool {
+    p.style_pool.styles[row.style_id.to_u64()].break_inside != BreakValue.Avoid
+        && p.next_page_room().0 == 0.0
+        && row_can_fragment_in(p, row, avail_h)
+}
+
+// A row is split from here on if it is too tall for the next page too. Otherwise it goes there first.
 priv fn Paginator.splits_row_here(
     p: Paginator, row: LayoutBox, avail_h: f64, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64,
 ) -> bool {
-    let (narrower, next_h, _) = p.next_page_room()
-    p.style_pool.styles[row.style_id.to_u64()].break_inside != BreakValue.Avoid
-        && narrower == 0.0
-        && row.rect.h > rows_room(next_h, thead_h, n_headers, spacing_v, reserve_tfoot_h) + FIT_SLACK
-        && row_can_fragment_in(p, row, avail_h)
+    row.rect.h > rows_room(p.next_page_room().1, thead_h, n_headers, spacing_v, reserve_tfoot_h) + FIT_SLACK
+        && p.can_split_row(row, avail_h)
 }
 
 // The height that tied rows, with the spacing below them, can have on this page and the next one if a table continues there.
@@ -15363,6 +15366,7 @@ pub struct StreamingPaginatorSession {
     priv slice_box_start_idx: u64
     priv is_first_table_page: bool
     priv table_started_on_empty_page: bool
+    priv caption_starts_page: bool
     priv rows_on_page: u64
     priv sec_idx: u64
     priv tbody_bg: Color
@@ -16136,14 +16140,12 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     } else {
         pre_bodies.view_of()
     }
-    // If the table is too tall for a page up to its first row, that row is split here, or on the next page, below
-    // the header. A caption would stay alone there if the row isn't split.
-    let above_h = rows_y + reserve_tfoot_h
-    let n_headers = headers.len()
+    // If the table is too tall for a page up to its first row, it starts here if that row is split here, or if nothing
+    // would stay alone above it.
     let first_row_stays = start_h > p.page_content_h() + FIT_SLACK && (only_rows || top_rows.is_empty()
-        || p.splits_row_here(top_rows[0], p.remaining_h() - above_h, repeat_thead_h, n_headers, spacing_v, reserve_tfoot_h)
-        || (top_cap_h > 0.0
-            && !p.splits_row_here(top_rows[0], p.page_content_h() - above_h, repeat_thead_h, n_headers, spacing_v, reserve_tfoot_h)))
+        || p.splits_row_here(
+            top_rows[0], p.remaining_h() - rows_y - reserve_tfoot_h, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h,
+        ))
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && !first_row_stays {
         let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
@@ -16165,6 +16167,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, table, first_page, first_y)
+    let caption_starts_page = p.page_is_empty && !top_captions.is_empty()
     place_table_emit_captions(mut p, move top_captions, root_x, false)
 
     let draw_table_chrome = has_visible_chrome(table, p.style_pool, p.edge_pool, p.extras.view_of())
@@ -16203,6 +16206,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         slice_box_start_idx
         is_first_table_page: true
         table_started_on_empty_page
+        caption_starts_page
         rows_on_page: 0u64
         sec_idx
         tbody_bg
@@ -16344,6 +16348,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
         slice_box_start_idx: 0u64
         is_first_table_page: true
         table_started_on_empty_page: true
+        caption_starts_page: false
         rows_on_page: 0u64
         sec_idx: 0u64
         tbody_bg: Color.transparent()
@@ -16714,9 +16719,13 @@ priv fn sess_place_split_row(
 }
 
 priv fn sess_splits_here(sess: StreamingPaginatorSession, row: LayoutBox) -> bool {
-    sess.p.splits_row_here(
-        row, sess.p.remaining_h() - sess.reserve_tfoot_h, sess.thead_h, sess.headers.len(), sess.spacing_v, sess.reserve_tfoot_h,
-    )
+    let avail_h = sess.p.remaining_h() - sess.reserve_tfoot_h
+    if sess.caption_starts_page && sess.is_first_table_page && sess.rows_on_page == 0u64 {
+        // The caption would stay alone on the page.
+        sess.p.can_split_row(row, avail_h)
+    } else {
+        sess.p.splits_row_here(row, avail_h, sess.thead_h, sess.headers.len(), sess.spacing_v, sess.reserve_tfoot_h)
+    }
 }
 
 // Places the rows of a body section before the streamed one. These are laid out with the table, for its first page.
