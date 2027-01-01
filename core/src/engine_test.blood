@@ -4737,3 +4737,42 @@ test "test_reg180_streaming_template_image_base_skips_cropped_ids" {
     assert engine_test_count_ascii(v, "/Im2 Do") == 1u32
     assert engine_test_count_ascii(v, "/Im3 Do") >= pc
 }
+
+test "test_running_page_entries_rollback_in_flex_column_probe" {
+    // Regression test: undo_layout must truncate running_page_entries alongside running_elements.
+    // During column-flex measurement probes, item 2's counter(page) running element gets rid=0;
+    // if undo_layout leaves that stale RunningPageEntry behind, it collides with item 1's final rid=0!
+    let html = """
+        <!doctype html><html><head><style>
+        @page {
+            size: 300pt 180pt;
+            margin: 40pt 20pt 20pt 20pt;
+            @top-left { content: element(hdr, first); }
+        }
+        body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+        .col { display: flex; flex-direction: column; height: 240pt; }
+        .item { flex: 1; }
+        .hdr { position: running(hdr); }
+        .pg::after { content: counter(page); }
+        </style></head><body>
+        <div class="col">
+            <div class="item">
+                <div class="hdr">STATIC-HEADER-ONE</div>
+                <p>Item One</p>
+            </div>
+            <div class="item">
+                <div class="hdr">DYNAMIC-HEADER-TWO-<span class="pg"></span></div>
+                <p>Item Two</p>
+            </div>
+        </div>
+        </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 1u32
+    let v = res.pdf_bytes.view_of()
+    // Page 1's running(hdr, first) belongs to item 1 (STATIC-HEADER-ONE), NOT item 2's probed entry!
+    assert engine_test_count_ascii(v, "STATIC-HEADER-ONE") >= 1u32
+    assert engine_test_count_ascii(v, "DYNAMIC-HEADER-TWO-1") == 0u32
+}
