@@ -15167,6 +15167,10 @@ pub struct StreamingPaginatorSession {
     // table's own coordinates, while the table and its other parts were moved to the table's
     // place in the body (body padding and border, table margins, centering): this is that move.
     priv row_dx: f64 = 0.0
+    // No rows follow those that are loaded.
+    priv last_batch: bool = false
+    // The `break-after` of the last row that was placed
+    priv prev_brk_after: BreakValue = BreakValue.Auto
     // The body's content box (x from its margin edge, width): the content after the table is
     // laid out in it and placed at its left edge.
     priv body_cx: f64 = 0.0
@@ -16435,12 +16439,34 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                     keep_h = keep_h + kh + sess.spacing_v
                 }
             }
-            // Extend keep chain across tr { break-after: avoid } or next tr { break-before: avoid }
+            // Extend keep chain across tr { break-after: avoid } or next tr { break-before: avoid }.
+            // A row tied to the one above it on this page had its room checked there.
             let chain_end = bi + keep_count
-            while chain_end < batch_n && keep_h <= sess.p.page_content_h() + FIT_SLACK {
+            let in_chain = sess.rows_on_page > 0u64
+                && pair_avoids_break(sess.prev_brk_after, sess.p.style_pool.styles[batch_rows[bi].style_id.to_u64()].break_before)
+            while !in_chain && keep_h <= sess.p.page_content_h() + FIT_SLACK {
                 let prev_ba = sess.p.style_pool.styles[batch_rows[chain_end - 1u64].style_id.to_u64()].break_after
+                if chain_end == batch_n {
+                    if ri + batch_n >= n_rows {
+                        // The next row is not loaded yet: keep room for one like the last row.
+                        if prev_ba == BreakValue.Avoid && !sess.last_batch {
+                            keep_h += batch_rows[batch_n - 1u64].rect.h + sess.spacing_v
+                        }
+                        break
+                    }
+                    // The batch ends where the page is full: the next row tells whether the last ones stay on it.
+                    let next_bb = if sess.p.lazy_ctx is .Some(lazy) {
+                        lazy_table_row_break_before(lazy, sess.sec_idx, ri + batch_n, sess.p.style_pool)
+                    } else { BreakValue.Auto }
+                    if !pair_avoids_break(prev_ba, next_bb) { break }
+                    let more = sess.p.layout_lazy_rows(sess.sec_idx, ri + batch_n, -1.0, sess.spacing_v, sess.reserve_tfoot_h, true, mut fonts, mut images)
+                    if more.is_empty() { break }
+                    for r in move more { box_push(mut batch_rows, move r) }
+                    batch_n = batch_rows.len()
+                    next_ri = ri + batch_n
+                }
                 let next_bb = sess.p.style_pool.styles[batch_rows[chain_end].style_id.to_u64()].break_before
-                if prev_ba == BreakValue.Avoid || next_bb == BreakValue.Avoid {
+                if pair_avoids_break(prev_ba, next_bb) {
                     let kh = batch_rows[chain_end].rect.h
                     if kh > 0.0 || !batch_rows[chain_end].children.is_empty() {
                         keep_h = keep_h + kh + sess.spacing_v
@@ -16548,6 +16574,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 sess.rows_on_page = sess.rows_on_page + 1u64
             }
 
+            sess.prev_brk_after = row_brk_after
             if is_forced_break(row_brk_after) {
                 let did_rw = sess_advance_table_page(
                     mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, .Some(cur_ri + 1u64), mut fonts, images.view_of(),
@@ -16648,6 +16675,7 @@ pub fn StreamingPaginatorSession.load_batch(
             is_final_batch,
         )
         sess.p.lazy_ctx = .Some(move lazy)
+        sess.last_batch = is_final_batch
         next_prev
     } else {
         []
