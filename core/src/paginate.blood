@@ -2415,7 +2415,7 @@ priv fn paint_page_footnotes(
     }
 }
 
-// How much narrower the next page is, and how much less room it has for rows of this page.
+// How much narrower the next page is, and how much less room it has for rows of this page. Either can be negative.
 // On a narrower page, each line can become two, or more if less than half of the width is left.
 priv fn Paginator.next_page_loss(p: Paginator) -> (f64, f64) {
     if p.pages_alike { return (0.0, 0.0) }
@@ -2425,7 +2425,7 @@ priv fn Paginator.next_page_loss(p: Paginator) -> (f64, f64) {
     )
     let narrower = cur.content_w - next.content_w
     let lines = if narrower > 0.0 { 1.0 + std.f64.floor(cur.content_w / f64_max(next.content_w, 1.0)) } else { 1.0 }
-    (narrower, f64_max(0.0, cur.fragment_h - next.fragment_h / lines))
+    (narrower, cur.fragment_h - next.fragment_h / lines)
 }
 
 priv fn Paginator.advance_page(mut p: Paginator) -> () {
@@ -3821,7 +3821,7 @@ priv fn Paginator.fit_lazy_table(mut p: Paginator, wrappers: [OpenWrapperFrame],
             if !st.margin_left.is_auto() { w -= e.margin.left }
             if !st.margin_right.is_auto() { w -= e.margin.right }
         }
-        if st.max_width.resolve_opt(around) is .Some(limit) { w = f64_min(w, to_content_w(st, limit, e.padding, e.border)) }
+        w = clamp_content_width(st, w, around, e.padding, e.border)
     }
     if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
         lazy_table_rescale_width(mut lazy, sec_idx, w)
@@ -3832,7 +3832,7 @@ priv fn Paginator.fit_lazy_table(mut p: Paginator, wrappers: [OpenWrapperFrame],
 // The height that tied rows, with the spacing below them, can have on this page and the next one if a table continues there.
 priv fn Paginator.tied_rows_room(p: Paginator, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
     let head = if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 }
-    p.page_content_h() - p.next_page_loss().1 - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
+    p.page_content_h() - f64_max(0.0, p.next_page_loss().1) - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
 }
 
 // Lay out the rows from `ri` on that fit in `avail_h`, and at least the first one with all rows a rowspan ties to it.
@@ -16062,7 +16062,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let only_rows = headers.is_empty() && footers.is_empty() && top_cap_h == 0.0
     let tied_start_h = 0.0
     let (narrower, shorter) = p.next_page_loss()
-    let next_h = p.page_content_h() - shorter + FIT_SLACK
+    let next_h = p.page_content_h() - f64_max(0.0, shorter) + FIT_SLACK
     if tied_h > 0.0 && pre_bodies.is_empty() {
         for row in first_rows {
             if row.rect.h > 0.0 || !row.children.is_empty() { tied_h += row.rect.h + spacing_v }
@@ -16081,7 +16081,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         let has_rows = if p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sec_idx, 0u64) } else { false }
         let can_rewind = p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64()
         let new_cw = p.pages[p.cur_page.to_u64()].content_w
-        if has_rows && (can_rewind || new_cw < old_cw) {
+        if has_rows && (can_rewind || new_cw != old_cw) {
             first_rows = []
             if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
                 lazy_drop_late(mut lazy, late_mark)
@@ -16753,9 +16753,14 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             let fits_here = is_collapsed_row
                 || (eff_keep_h - trim + sess.reserve_tfoot_h) <= sess.p.remaining_h() + FIT_SLACK
             let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
-            // A row that is too tall for a page is split from here on, if a part of it fits.
+            // A row that is too tall for the next page too is split from here on, if a part of it fits. If that page
+            // has another width, the row goes there first, because all parts of it have the same width.
             let splits_here = row.rect.h > tied_room + FIT_SLACK
                 && sess.p.style_pool.styles[row_sid].break_inside != BreakValue.Avoid
+                && {
+                    let (narrower, shorter) = sess.p.next_page_loss()
+                    narrower == 0.0 && row.rect.h > tied_room + f64_max(0.0, -shorter) + FIT_SLACK
+                }
                 && row_can_fragment_in(sess.p, row, sess.p.remaining_h() - sess.reserve_tfoot_h)
 
             if (need_break_before || !(fits_here || splits_here)) && can_break_here {
