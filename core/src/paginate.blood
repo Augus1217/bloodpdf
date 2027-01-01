@@ -3822,9 +3822,11 @@ priv fn Paginator.fit_lazy_table(mut p: Paginator, mut table: LayoutBox, wrapper
         } else {
             let st = p.style_pool.styles[wf.box_shell.style_id.to_u64()]
             let e = p.edge_pool.edges[wf.box_shell.edges_id.to_u64()]
+            // The box keeps its x, so only what is on its right follows the width around it.
+            e.padding.right = resolve_padding(st, w).right
             let free_w = w - e.border.left - e.padding.left - e.padding.right - e.border.right
                 - (if st.margin_left.is_auto() { 0.0 } else { e.margin.left })
-                - (if st.margin_right.is_auto() { 0.0 } else { e.margin.right })
+                - (if st.margin_right.is_auto() { 0.0 } else { resolve_margin(st, w).right })
             let own_w = if st.width.is_auto() {
                 free_w
             } else if st.width.resolve_opt(w) is .Some(len) {
@@ -3860,10 +3862,10 @@ priv fn rows_room(page_h: f64, thead_h: f64, n_headers: u64, spacing_v: f64, res
     page_h - reserve_tfoot_h - (if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 })
 }
 
-// Whether a part of the row fits in `avail_h`, and the next page has the same width, as all parts of a row have.
-priv fn Paginator.can_split_row(p: Paginator, row: LayoutBox, avail_h: f64) -> bool {
-    p.style_pool.styles[row.style_id.to_u64()].break_inside != BreakValue.Avoid
-        && p.next_page_room().0 == 0.0
+// Whether a part of the row fits in `avail_h`. All parts have the same width, so the next page must have it too.
+priv fn Paginator.can_split_row(p: Paginator, row: LayoutBox, avail_h: f64, narrower: f64) -> bool {
+    narrower == 0.0
+        && p.style_pool.styles[row.style_id.to_u64()].break_inside != BreakValue.Avoid
         && row_can_fragment_in(p, row, avail_h)
 }
 
@@ -3871,8 +3873,9 @@ priv fn Paginator.can_split_row(p: Paginator, row: LayoutBox, avail_h: f64) -> b
 priv fn Paginator.splits_row_here(
     p: Paginator, row: LayoutBox, avail_h: f64, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64,
 ) -> bool {
-    row.rect.h > rows_room(p.next_page_room().1, thead_h, n_headers, spacing_v, reserve_tfoot_h) + FIT_SLACK
-        && p.can_split_row(row, avail_h)
+    let (narrower, next_h, _) = p.next_page_room()
+    row.rect.h > rows_room(next_h, thead_h, n_headers, spacing_v, reserve_tfoot_h) + FIT_SLACK
+        && p.can_split_row(row, avail_h, narrower)
 }
 
 // The height that tied rows, with the spacing below them, can have on this page and the next one if a table continues there.
@@ -16722,7 +16725,7 @@ priv fn sess_splits_here(sess: StreamingPaginatorSession, row: LayoutBox) -> boo
     let avail_h = sess.p.remaining_h() - sess.reserve_tfoot_h
     if sess.caption_starts_page && sess.is_first_table_page && sess.rows_on_page == 0u64 {
         // The caption would stay alone on the page.
-        sess.p.can_split_row(row, avail_h)
+        sess.p.can_split_row(row, avail_h, sess.p.next_page_room().0)
     } else {
         sess.p.splits_row_here(row, avail_h, sess.thead_h, sess.headers.len(), sess.spacing_v, sess.reserve_tfoot_h)
     }
