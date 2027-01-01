@@ -3843,6 +3843,26 @@ priv fn Paginator.fit_lazy_table(mut p: Paginator, mut table: LayoutBox, wrapper
     }
 }
 
+// Drops the first rows of a long table and fits it to the current page, if the rows can be laid out again there.
+priv fn Paginator.drop_first_rows(
+    mut p: Paginator,
+    mut first_rows: Vec<LayoutBox>,
+    late_mark: LateMark,
+    mut table: LayoutBox,
+    wrappers: [OpenWrapperFrame],
+    sec_idx: u64,
+) -> bool {
+    let has_rows = if p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sec_idx, 0u64) } else { false }
+    if !has_rows { return false }
+    first_rows = []
+    if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
+        lazy_drop_late(mut lazy, late_mark)
+        p.lazy_ctx = .Some(move lazy)
+    }
+    p.fit_lazy_table(mut table, wrappers, sec_idx)
+    true
+}
+
 // The height that rows can have on a page that a table continues on, of its height for content.
 priv fn rows_room(page_h: f64, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
     page_h - reserve_tfoot_h - (if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 })
@@ -16105,20 +16125,14 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
-        let has_rows = if p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sec_idx, 0u64) } else { false }
         let can_rewind = p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64()
         let new_cw = p.pages[p.cur_page.to_u64()].content_w
-        if has_rows && (can_rewind || new_cw != old_cw) {
-            first_rows = []
-            if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
-                lazy_drop_late(mut lazy, late_mark)
-                p.lazy_ctx = .Some(move lazy)
-            }
-            p.fit_lazy_table(mut table, open_wrappers.view_of(), sec_idx)
-            if can_rewind {
-                p.run_pool.rewind(table_run_mark)
-                p.extras.truncate(table_extras_mark)
-            }
+        if (can_rewind || new_cw != old_cw)
+            && p.drop_first_rows(mut first_rows, late_mark, mut table, open_wrappers.view_of(), sec_idx)
+            && can_rewind
+        {
+            p.run_pool.rewind(table_run_mark)
+            p.extras.truncate(table_extras_mark)
         }
     }
 
@@ -16140,6 +16154,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let pre_rows_placed: u64 = 0u64
     let pre_emitted_h = 0.0
     if !pre_bodies.is_empty() {
+        let old_cw = p.pages[p.cur_page.to_u64()].content_w
         for pb in move pre_bodies {
             let pb_bg = p.style_pool.styles[pb.style_id.to_u64()].background_color
             let last_bi: u32 = 0xFFFF_FFFFu32
@@ -16173,6 +16188,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
                 p.page_is_empty = false
                 pre_rows_placed += 1u64
             }
+        }
+        if p.pages[p.cur_page.to_u64()].content_w != old_cw {
+            p.drop_first_rows(mut first_rows, late_mark, mut table, open_wrappers.view_of(), sec_idx)
         }
     }
 
