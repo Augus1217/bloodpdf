@@ -3822,6 +3822,12 @@ priv fn Paginator.layout_lazy_row(
     }
 }
 
+// The height that tied rows, with the spacing below them, can have on a page that a table continues on.
+priv fn Paginator.tied_rows_room(p: Paginator, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
+    let head = if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 }
+    p.page_content_h() - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
+}
+
 // Lay out the rows from `ri` on that fit in `avail_h`, and at least the first one with all rows a rowspan ties to it.
 priv fn Paginator.layout_lazy_rows(
     mut p: Paginator,
@@ -3830,13 +3836,14 @@ priv fn Paginator.layout_lazy_rows(
     avail_h: f64,
     spacing_v: f64,
     reserve_tfoot_h: f64,
+    tied_room: f64,
     can_break_first: bool,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> Vec<LayoutBox> {
     if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
         let rows = layout_lazy_table_rows_for_page(
-            mut lazy, sec_idx, ri, avail_h, spacing_v, reserve_tfoot_h, p.page_content_h(), can_break_first,
+            mut lazy, sec_idx, ri, avail_h, spacing_v, reserve_tfoot_h, tied_room, can_break_first,
             mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras, mut images, mut fonts,
         )
         p.lazy_ctx = .Some(move lazy)
@@ -16043,7 +16050,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     }
     while (!has_height && first_space != 0.0) || first_rows.is_empty() {
         // No room, so that even rows without a height come one at a time
-        let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, false, mut fonts, mut images)
+        let room = p.tied_rows_room(repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)
+        let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, room, false, mut fonts, mut images)
         if rows.is_empty() { break }
         let open = !has_height
         for row in move rows {
@@ -16066,21 +16074,26 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         if tied_start_h <= p.page_content_h() + FIT_SLACK { start_h = f64_max(start_h, tied_start_h) }
     }
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && start_h <= p.page_content_h() + FIT_SLACK {
+        let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
         let has_rows = if p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sec_idx, 0u64) } else { false }
-        if has_rows && p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64() {
+        let can_rewind = p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64()
+        let new_cw = p.pages[p.cur_page.to_u64()].content_w
+        if has_rows && (can_rewind || new_cw != old_cw) {
             first_rows = []
             if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
                 lazy.late_fixed.truncate(0u64)
                 lazy.late_icb_abs.truncate(0u64)
                 lazy.late_footnotes.truncate(0u64)
                 lazy.late_running_elements.truncate(0u64)
-                if !p.pages_alike { lazy_table_rescale_width(mut lazy, sec_idx, p.pages[p.cur_page.to_u64()].content_w) }
+                if !p.pages_alike { lazy_table_rescale_width(mut lazy, sec_idx, new_cw) }
                 p.lazy_ctx = .Some(move lazy)
             }
-            p.run_pool.rewind(table_run_mark)
-            p.extras.truncate(table_extras_mark)
+            if can_rewind {
+                p.run_pool.rewind(table_run_mark)
+                p.extras.truncate(table_extras_mark)
+            }
         }
     }
 
@@ -16583,6 +16596,7 @@ priv fn sess_advance_table_page(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> bool {
+    let old_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
     table_break_before_advance(
         mut sess.p, sess.table, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v,
         emit_tfoot, sess.draw_table_chrome, sess.slice_start_page, sess.slice_start_y,
@@ -16603,13 +16617,15 @@ priv fn sess_advance_table_page(
         sess.p.extras.truncate(sess.table_extras_mark)
         did_rewind = true
     }
+    // Pages that are held back keep their text, but the rows still need the width of the new page.
+    let new_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
+    if has_rows && new_cw != old_cw { did_rewind = true }
     table_break_after_advance(
         mut sess.p, sess.table, sess.headers.view_of(), sess.table_x_offset, sess.spacing_v, sess.thead_h,
         sess.table_bdr_collapse, sess.table_top_border,
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
         mut sess.is_first_table_page, mut sess.rows_on_page,
     )
-    let new_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
     if !sess.p.pages_alike && std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
         lazy_table_rescale_width(mut lazy, sess.sec_idx, new_cw)
         sess.p.lazy_ctx = .Some(move lazy)
@@ -16627,12 +16643,13 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     let n_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_count(lazy, sess.sec_idx) } else { 0u64 }
     let ri: u64 = 0u64
     while ri < n_rows {
+        let tied_room = sess.p.tied_rows_room(sess.thead_h, sess.headers.len(), sess.spacing_v, sess.reserve_tfoot_h)
         let batch_rows: Vec<LayoutBox> = if !first_rows.is_empty() {
             std.mem.take(mut first_rows)
         } else {
             let can_brk0 = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
             let avail_h = sess.p.remaining_h()
-            sess.p.layout_lazy_rows(sess.sec_idx, ri, avail_h, sess.spacing_v, sess.reserve_tfoot_h, can_brk0, mut fonts, mut images)
+            sess.p.layout_lazy_rows(sess.sec_idx, ri, avail_h, sess.spacing_v, sess.reserve_tfoot_h, tied_room, can_brk0, mut fonts, mut images)
         }
         if batch_rows.is_empty() {
             let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
@@ -16678,6 +16695,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 }
             }
             if !in_chain && chain_end == batch_n { keep_h += tied_h }
+            let max_keep_h = if chain_end > bi + keep_count || tied_h > 0.0 { tied_room } else { sess.p.page_content_h() }
             let row = std.mem.replace(mut batch_rows[bi], empty_box_sid(BoxKind.TableRow, 0u32))
             place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
             let row_sid = row.style_id.to_u64()
@@ -16685,7 +16703,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             let row_brk_after = sess.p.style_pool.styles[row_sid].break_after
             let need_break_before = is_forced_break(row_brk_before)
             let is_collapsed_row = row.rect.h <= 0.0 && row.children.is_empty()
-            let eff_keep_h = if keep_h > 0.0 && keep_h <= sess.p.page_content_h() + FIT_SLACK {
+            let eff_keep_h = if keep_h > 0.0 && keep_h <= max_keep_h + FIT_SLACK {
                 keep_h
             } else {
                 row.rect.h + sess.spacing_v
