@@ -22960,7 +22960,7 @@ priv fn measure_table_intrinsic(
     let total_rows: u64 = 0u64
     for si in 0..ts.ordered_secs.len() { total_rows = total_rows + ts.ordered_secs[si].rows.len() }
     let tbl_is_rtl = s.direction == Direction.Rtl
-    let collapsed_grid_opt: Option<CollapsedBorderGrid> = if is_collapse && total_rows > 0u64 && total_rows < 256u64 {
+    let collapsed_grid_opt: Option<CollapsedBorderGrid> = if is_collapse && total_rows < 256u64 && collapsed_grid_within_limit(total_rows, ts.num_cols) {
         .Some(build_collapsed_border_grid(
             state, ts.ordered_secs.view_of(), ts.col_spans.view_of(), ts.colgroup_spans.view_of(),
             s, ts.num_cols, total_rows, tbl_is_rtl,
@@ -23136,6 +23136,21 @@ priv fn GridEdgeSlot.empty() -> GridEdgeSlot {
         is_set: false
         do_not_fill: false
     }
+}
+
+// Cap flattened collapsed-border grids so repeated colspan="1000" or deep
+// non-lazy tables cannot allocate hundreds of MiB/GiB of GridEdgeSlots.
+priv const MAX_COLLAPSED_BORDER_CELLS: u64 = 262_144u64
+
+priv fn collapsed_grid_within_limit(total_rows: u64, num_cols: u64) -> bool {
+    if total_rows == 0u64 || num_cols == 0u64 {
+        return false
+    }
+    if total_rows >= MAX_COLLAPSED_BORDER_CELLS || num_cols >= MAX_COLLAPSED_BORDER_CELLS {
+        return false
+    }
+    (total_rows + 1u64) <= MAX_COLLAPSED_BORDER_CELLS / num_cols
+        && total_rows <= MAX_COLLAPSED_BORDER_CELLS / (num_cols + 1u64)
 }
 
 priv struct CollapsedBorderGrid {
@@ -23616,7 +23631,7 @@ priv fn layout_table_box_from_children(
     }
     let has_rich_collapse = is_collapse && (has_col_bg_or_bdr || has_tr_or_sec_borders)
     let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl
-    let use_collapsed_grid = is_collapse && total_rows > 0u64 && !(table_allow_lazy && has_large_body_sec)
+    let use_collapsed_grid = is_collapse && !(table_allow_lazy && has_large_body_sec) && collapsed_grid_within_limit(total_rows, num_cols)
     let collapsed_grid_opt: Option<CollapsedBorderGrid> = if use_collapsed_grid {
         .Some(build_collapsed_border_grid(
             state,
@@ -26330,7 +26345,7 @@ priv fn ensure_lazy_batch_collapsed_grid(
     }
     let n_rows = lazy.sections[sec_idx].rows.len()
     let num_cols = lazy.sections[sec_idx].col_w.len()
-    if n_rows == 0u64 || num_cols == 0u64 {
+    if !collapsed_grid_within_limit(n_rows, num_cols) {
         return
     }
     let rows_tmp = std.mem.take(mut lazy.sections[sec_idx].rows)
