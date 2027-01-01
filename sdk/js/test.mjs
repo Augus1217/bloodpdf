@@ -801,6 +801,29 @@ async function main() {
     }
   });
 
+  await test('Engine lifecycle: registered fonts stay available in a render with options.fonts', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerFont({ family: 'Body', data: plexSansRegular });
+      engine.registerFont({ family: 'Shared', data: plexSansRegular });
+      const fontsIn = (family, fonts) => {
+        const pdf = latin1.decode(engine.render(`<p style="font-family:'${family}'">Text</p>`, { fonts, compress: false }));
+        return [...new Set(pdf.match(/IBMPlex(?:Sans|Mono)/g))];
+      };
+      const fonts = [
+        { family: 'Code', data: plexMonoRegular },
+        { family: 'Shared', data: plexMonoRegular },
+      ];
+      assert.deepEqual(fontsIn('Body', fonts), ['IBMPlexSans']);
+      assert.deepEqual(fontsIn('Code', fonts), ['IBMPlexMono']);
+      // The font of the call wins, and only for that call.
+      assert.deepEqual(fontsIn('Shared', fonts), ['IBMPlexMono']);
+      assert.deepEqual(fontsIn('Shared'), ['IBMPlexSans']);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Engine lifecycle: dispose() is idempotent and blocks all subsequent operations', async () => {
     const engine = await createEngine(rawWasmBytes);
     engine.dispose();

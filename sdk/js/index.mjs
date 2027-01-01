@@ -1609,6 +1609,10 @@ export class BloodPdfEngine {
         for (const f of options.fonts) {
           this._registerFontOnHandle(handle, f, activeFontDecoder);
         }
+        // After the per-call fonts, which win when both have the same family.
+        for (const f of this._registeredFonts) {
+          this._registerFontOnHandle(handle, f);
+        }
         for (const img of this._registeredImages) {
           this._registerImageOnHandle(handle, img.name, img.data);
         }
