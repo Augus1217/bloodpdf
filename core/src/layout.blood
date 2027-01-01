@@ -128,6 +128,7 @@ pub struct LazyTableContext {
     pub late_footnotes: Vec<FootnoteBoxEntry> = []
     pub late_running_elements: Vec<RunningElementEntry> = []
     pub collect_anchor_texts: bool = false
+    measure_attr: str = ""
     pub anchor_texts: Map<str, str> = Map.new()
     pub min_img_id: u32 = 0u32
     pub marker_styles: Map<u32, u32> = Map.new()
@@ -147,6 +148,7 @@ pub struct RelayoutContext {
     viewport_h: f64
     initial_cb: Rect
     named_page_dims: Vec<(str, f64, f64)>
+    measure_attr: str
 }
 
 // A running element whose text holds counter(page) or counter(pages), with the
@@ -280,6 +282,14 @@ priv const LINE_STACK: u32 = 19u32
 priv const INLINE_STACK: u32 = 2u32
 priv const SVG_STACK: u32 = 10u32 // An <svg> with a <foreignObject>. It is never a plain block, so this leaves room for more
 
+// Size of the lines that a clamp leaves out, and the bounds of the boxes in them.
+@derive(Copy)
+priv struct ClampedLines {
+    w: f64 = 0.0
+    h: f64 = 0.0
+    boxes: Option<Rect> = .None
+}
+
 priv struct LayoutState {
     print_reflow: bool = false
     min_img_id: u32 = 0u32
@@ -337,6 +347,12 @@ priv struct LayoutState {
     // How many flex items around this one are laid out twice for the container queries in them.
     twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
+    // Elements with this attribute are measured.
+    measure_attr: str = ""
+    // What a clamp leaves out of the current block.
+    clamped: ClampedLines = ClampedLines {}
+    // Bounds of the positioned boxes left out because they are clipped away.
+    culled: Option<Rect> = .None
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
     // An estimate of the stack in use by nested layouts, in KiB.
@@ -755,6 +771,7 @@ pub fn clone_box_tree_pools_depth(
         style_id: b.style_id
         edges_id: b.edges_id
         extra_id: new_extra_id
+        measure_id: b.measure_id
         line_baseline: b.line_baseline
         rect: b.rect
         run_start: new_run_start
@@ -2634,6 +2651,34 @@ priv fn string_set_needs_pseudo_text(ops: [StringSetOp]) -> (bool, bool) {
     (nb, na)
 }
 
+// Notes which element the box belongs to, if it is one to measure.
+priv fn mark_measured(mut state: LayoutState, mut b: LayoutBox, node_id: u32) -> () {
+    if state.measure_attr.is_empty() || node_id == DOM_NONE || state.dom.node_get_attr(node_id, state.measure_attr).is_none() { return }
+    let i = box_measure_ensure(mut b, mut state.edges)
+    state.edges.measures[i].node = node_id
+}
+
+// Lines that a clamp leaves out follow the last line, at `y`.
+@inline(never)
+priv fn note_clamped_lines(mut state: LayoutState, mut b: LayoutBox, node_id: u32, x: f64, y: f64, flow_w: f64) -> () {
+    let c = state.clamped
+    let rtl = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()].direction == Direction.Rtl
+    let i = box_measure_ensure(mut b, mut state.edges)
+    state.edges.measures[i].content = .Some(Rect { x: x + (if rtl { flow_w - c.w } else { 0.0 }), y, w: c.w, h: c.h })
+    if c.boxes is .Some(r) {
+        state.edges.measures[i].culled = .Some(join_bounds(state.edges.measures[i].culled, Rect { x: x + r.x, y: y + r.y, w: r.w, h: r.h }))
+    }
+}
+
+// Like box_extra_ensure, for what only measuring needs.
+priv fn box_measure_ensure(mut b: LayoutBox, mut edges: EdgePool) -> u64 {
+    if b.measure_id == BOX_EXTRA_NONE {
+        b.measure_id = edges.measures.len().to_u32()
+        edges.measures.push(BoxMeasure {})
+    }
+    b.measure_id.to_u64()
+}
+
 priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: u32, inherited_href: str) -> () {
     let st_meta = state.styled.pool.styles[b.style_id.to_u64()]
     let z = if st_meta.position != Position.Static { st_meta.z_index } else { Z_INDEX_AUTO }
@@ -2654,6 +2699,7 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     } else {
         0u8
     }
+    mark_measured(mut state, mut b, node_id)
     let has_ss = !st_meta.string_set.is_empty()
     let (need_ss_b, need_ss_a) = if has_ss {
         string_set_needs_pseudo_text(st_meta.string_set.view_of())
@@ -9370,6 +9416,12 @@ priv fn layout_inline_atoms_with_mut_floats(
     let (strut_asc_lead, strut_desc_lead) = blink_leading_space(block_is_ttf, block_lh, block_ascent, block_descent)
     let strut_top = block_ascent + strut_asc_lead
     let strut_bot = block_descent + strut_desc_lead
+    if clamp_truncated && !state.measure_attr.is_empty() {
+        measure_left_out_lines(
+            mut state, fonts, src_atoms.view_of(), placed.view_of(), line_ranges[total_lines..total_lines_all], container_x, max_width,
+            strut_top, strut_bot, block_lh, may_justify, bs_text_align, bs_text_align_last, block_base_rtl,
+        )
+    }
     let sub_shift_pt = bs_font_size * 0.2 + 0.75
     let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
 
@@ -9493,20 +9545,7 @@ priv fn layout_inline_atoms_with_mut_floats(
         let baseline_y = cur_y + max_top
 
         // Alignment, text-align-last (R2-TXT-09 logical Start/End), direction: rtl, & Justify word+CJK spacing (R2-TXT-10)
-        let raw_align = if is_last_line && !is_clamped_last && bs_text_align_last != TextAlignLast.Auto {
-            match bs_text_align_last {
-                TextAlignLast.Left => TextAlign.Left
-                TextAlignLast.Start => TextAlign.Start
-                TextAlignLast.Center => TextAlign.Center
-                TextAlignLast.Right => TextAlign.Right
-                TextAlignLast.End => TextAlign.End
-                TextAlignLast.Justify => TextAlign.Justify
-                TextAlignLast.Auto => bs_text_align
-            }
-        } else {
-            bs_text_align
-        }
-        let eff_align = resolve_text_align(raw_align, cur_is_rtl)
+        let eff_align = resolve_line_align(bs_text_align, bs_text_align_last, is_last_line && !is_clamped_last, cur_is_rtl)
 
         let extra_space_w = 0.0
         let extra_cjk_w = 0.0
@@ -10461,6 +10500,97 @@ priv fn same_inline_atom_group(cur: InlineAtom, first: InlineAtom) -> bool {
         && cur.props.vertical_align == first.props.vertical_align
         && len_eq(cur.props.vertical_align_offset, first.props.vertical_align_offset)
         && cur.link_href == first.link_href
+}
+
+priv fn resolve_line_align(align: TextAlign, last: TextAlignLast, is_last: bool, rtl: bool) -> TextAlign {
+    let line = if !is_last { align } else {
+        match last {
+            TextAlignLast.Left => TextAlign.Left
+            TextAlignLast.Start => TextAlign.Start
+            TextAlignLast.Center => TextAlign.Center
+            TextAlignLast.Right => TextAlign.Right
+            TextAlignLast.End => TextAlign.End
+            TextAlignLast.Justify => TextAlign.Justify
+            TextAlignLast.Auto => align
+        }
+    }
+    resolve_text_align(line, rtl)
+}
+
+// Notes the size of the lines that a clamp leaves out.
+@inline(never)
+priv fn measure_left_out_lines(
+    mut state: LayoutState, fonts: FontRegistry, atoms: [InlineAtom], placed: [u64], lines: [(u64, u64, bool, f64, f64, f64, f64)],
+    container_x: f64, max_width: f64, strut_top: f64, strut_bot: f64, block_lh: f64, may_justify: bool,
+    text_align: TextAlign, text_align_last: TextAlignLast, rtl: bool,
+) -> () {
+    for li in 0..lines.len() {
+        let (ls, le, hard_brk, line_l, band_w, _, hard_brk_lh) = lines[li]
+        let band_l = line_l - container_x
+        let lm = measure_line_atoms(
+            fonts, atoms, placed, ls, le, 0.0, strut_top, strut_bot, f64_max(block_lh, hard_brk_lh), may_justify,
+        )
+        let is_last = hard_brk || li + 1u64 == lines.len()
+        let align = resolve_line_align(text_align, text_align_last, is_last, rtl)
+        let justify = align == TextAlign.Justify && (!is_last || text_align_last == TextAlignLast.Justify)
+        measure_left_out_boxes(mut state, fonts, atoms, placed[ls..le], lm, max_width, band_l, band_w, align, justify, rtl)
+        state.clamped.w = f64_max(state.clamped.w, lm.width + (if rtl { 0.0 } else { band_l }))
+        state.clamped.h += f64_max(lm.box_h, lm.top + lm.bottom)
+    }
+}
+
+// Notes how far the inline boxes and their content reach in a line that a clamp leaves out.
+priv fn measure_left_out_boxes(
+    mut state: LayoutState, fonts: FontRegistry, atoms: [InlineAtom], line: [u64], lm: LineAtomMetrics,
+    max_width: f64, band_l: f64, band_w: f64, align: TextAlign, justify: bool, rtl: bool,
+) -> () {
+    let has_box = for k in line { if atoms[k].kind is InlineAtomKind.AtomicBox { .. } { break true } } else { false }
+    if !has_box { return }
+    let run_mark = state.runs.mark()
+    let extras_mark = state.extras.len()
+    let top = state.clamped.h
+    let ctx = LineEmitCtx {
+        cur_y: top, line_h: f64_max(lm.box_h, lm.top + lm.bottom), baseline_y: top + lm.top, band_l, avail_line_w: band_w,
+        max_width, bs_font_size: 0.0, sub_shift_pt: 0.0, super_shift_pt: 0.0, line_has_sub_sup: false, do_ellipsis: false,
+    }
+    let gaps = lm.spaces + lm.cjk_opps
+    let extra = if justify && gaps > 0u64 { f64_max(0.0, band_w - lm.width) / gaps.to_f64() } else { 0.0 }
+    let width = if extra > 0.0 { band_w } else { lm.width }
+    let start = if rtl && width > band_w { band_l + band_w - width } else {
+        align_line_x(band_l, band_w, width, if align == TextAlign.Justify { resolve_text_align(TextAlign.Start, rtl) } else { align })
+    }
+    let boxes: Vec<LayoutBox> = []
+    let x = 0.0
+    let prev_word: Option<u64> = .None
+    for k in line {
+        let a = atoms[k]
+        let before = match a.kind {
+            InlineAtomKind.OpenInline { rec: r } => { let rec = r.view(); if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l } }
+            InlineAtomKind.CloseInline { pad_r, mar_r, pad_l, mar_l, is_rtl, .. } => if is_rtl { mar_l + pad_l } else { pad_r + mar_r }
+            InlineAtomKind.AtomicBox { .. } => {
+                let _ = emit_atomic_inline_atom(mut state, a, start + (if rtl { width - x - a.width } else { x }), ctx, mut boxes)
+                a.width
+            }
+            InlineAtomKind.SoftBreak => 0.0
+            InlineAtomKind.Space { .. } => a.width + extra
+            InlineAtomKind.Word { .. } => {
+                if prev_word is .Some(w) { if word_ends_cjk_expand(atoms[w]) || word_starts_cjk_expand(a) { x += extra } }
+                a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
+            }
+            _ => a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
+        }
+        x += before
+        match a.kind {
+            InlineAtomKind.Word { .. } => prev_word = .Some(k)
+            InlineAtomKind.SoftBreak | InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => ()
+            _ => prev_word = .None
+        }
+    }
+    for b in boxes {
+        state.clamped.boxes = join_child_bounds(state.clamped.boxes, b, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts)
+    }
+    state.extras.truncate(extras_mark)
+    state.runs.rewind(run_mark)
 }
 
 priv fn emit_atomic_inline_atom(
@@ -11823,6 +11953,10 @@ priv fn drain_pending_list(
         }
         if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
             push_box(mut children_boxes, move ab)
+        } else if !state.measure_attr.is_empty() {
+            state.culled = join_child_bounds(
+                state.culled, ab, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts,
+            )
         }
     }
 }
@@ -12495,6 +12629,7 @@ priv fn mc_clone_slice_shell(
     let new_eid = state.edges.intern(BoxEdges { margin, padding, border })
     let out = make_layout_box(src.kind, rect, new_sid, new_eid, 0u32, 0u16, move kids)
     out.tag_id = src.tag_id
+    out.measure_id = src.measure_id
     box_set_content_rect(mut out, content_rect, state.edges, mut state.extras)
     out
 }
@@ -14520,6 +14655,7 @@ priv struct BlockFrame {
     contents_resume: Vec<u32> = []
     contents_node_stack: Vec<u32> = []
     prev_line_clamp: i32 = -1i32
+    prev_clamped: ClampedLines = ClampedLines {}
     allow_lazy_descendant: bool = false
     child_saved_target_ref: bool = false
     pushed_line_clamp: bool = false
@@ -15141,12 +15277,14 @@ priv fn push_block_frame_or_leaf(
         escaped_floats: []
         pushed_container
         prev_line_clamp
+        prev_clamped: state.clamped
         pushed_line_clamp
         parent_first_line_sid
         parent_first_letter_sid
         slotted_summary_id
         allow_lazy_descendant
     })
+    state.clamped = ClampedLines {}
 }
 
 priv fn avoids_floats(state: LayoutState, cid: u32, cs_disp: Display) -> bool {
@@ -16775,10 +16913,15 @@ priv fn layout_block_push_into(
                 state.extras[eidx].fieldset_legend_gap_x1 = frame.fieldset_gap_x1
             }
         }
+        if state.clamped.h > 0.0 {
+            let kin = if frames.is_empty() { out.view_of_mut() } else { frames[frames.len() - 1u64].children_boxes.view_of_mut() }
+            note_clamped_lines(mut state, mut kin[kin.len() - 1u64], frame.node_id, frame.setup.content_x, frame.cursor_y, frame.setup.flow_w)
+        }
         state.layout_depth = saved_d
         if frame.pushed_line_clamp {
             state.line_clamp_remaining = frame.prev_line_clamp
         }
+        state.clamped = frame.prev_clamped
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
     }
@@ -17193,6 +17336,7 @@ priv fn build_final_container_box(
     let is_fix_cb = is_fixed_cb_style(st_cb)
     let cb_is_rtl = st_cb.direction == Direction.Rtl
     let clip = st_cb.overflow != Overflow.Visible
+    let outer_culled = std.mem.take(mut state.culled)
     if (is_abs_cb && state.pending_abs.len() > abs_mark)
         || (is_fix_cb && state.pending_fixed.len() > fixed_mark)
     {
@@ -17214,6 +17358,11 @@ priv fn build_final_container_box(
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, move children_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
     attach_bg_image(mut state, mut fonts, mut b)
+    if state.culled.is_some() {
+        let i = box_measure_ensure(mut b, mut state.edges)
+        state.edges.measures[i].culled = state.culled
+    }
+    state.culled = outer_culled
     b
 }
 
@@ -20869,6 +21018,12 @@ priv fn layout_grid_box(
     b
 }
 
+// Where the tracks of a grid start, and the length from there to the end of the last one.
+priv fn track_span(at: [f64], sizes: [f64]) -> (f64, f64) {
+    let last = at.len() - 1u64
+    (at[0], at[last] + sizes[last] - at[0])
+}
+
 priv fn layout_grid_box_impl(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -22228,6 +22383,12 @@ priv fn layout_grid_box_impl(
         mut state, mut fonts, BoxKind.Grid, node_id, sid, pad, border, margin,
         box_w, auto_ch, used_ch, avail_h, v_chrome, is_abs_cb, abs_mark, fixed_mark, href, move children_boxes,
     )
+    if !state.measure_attr.is_empty() && num_cols > 0u64 {
+        let (x, w) = track_span(col_x.view_of(), col_w.view_of())
+        let (y, h): (f64, f64) = if num_rows > 0u64 { track_span(row_y.view_of(), row_h.view_of()) } else { (border.top + pad.top, 0.0) }
+        let i = box_measure_ensure(mut res_grid, mut state.edges)
+        state.edges.measures[i].content = .Some(Rect { x, y, w, h })
+    }
     counters_exit_node(mut state, prev_cdepth)
     exit_container_if_needed(mut state, pushed_container)
     state.grid_rows_bottom = ry
@@ -26365,6 +26526,7 @@ priv fn place_aligned_table_cell(
 ) -> () {
     let c0 = cell.col.to_u64()
     let end_c = std.num.min(num_cols, c0 + cell.colspan.to_u64())
+    mark_measured(mut state, mut cbox, cell.node_id)
     if !cell.is_anon {
         stretch_table_cell_pct_children(mut state, mut fonts, mut cbox, target_h)
     }
@@ -26551,6 +26713,7 @@ priv fn lazy_ctx_into_layout_state(
         footnote_counter: lazy.footnote_counter
         footnote_w_inset: lazy.footnote_w_inset
         run_id_offset: lazy.run_id_base
+        measure_attr: std.mem.replace(mut lazy.measure_attr, "")
     }
 }
 
@@ -26603,6 +26766,7 @@ priv fn layout_state_back_to_lazy_ctx(
         drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
     }
     lazy.unresolved = state.unresolved
+    lazy.measure_attr = move state.measure_attr
     lazy.min_img_id = state.min_img_id
     lazy.dom = move state.dom
     lazy.warnings = move state.warnings
@@ -28804,6 +28968,7 @@ priv fn layout_document_impl(
     move target_pages: Map<str, u32> = Map.new(),
     always_return_lazy_ctx: bool = false,
     record_toc_nodes: bool = false,
+    measure_attr: str = "",
     move streaming_col_hints: Vec<(str, str)> = [],
 ) -> LayoutOutput {
     let base_scale = normalize_print_scale(user_scale)
@@ -28852,6 +29017,7 @@ priv fn layout_document_impl(
     state.record_toc_nodes = record_toc_nodes
     state.footnote_w_inset = footnote_w_inset
     state.target_pages = move target_pages
+    state.measure_attr = std.text.ascii_lower_str(measure_attr)
 
     let root_box = layout_root_body_with_html_box(
         mut state,
@@ -28885,6 +29051,7 @@ priv fn layout_document_impl(
             next.image_cache = move state.image_cache
             next.warnings = move state.warnings
             next.target_pages = move state.target_pages
+            next.measure_attr = move state.measure_attr
             next.footnote_w_inset = state.footnote_w_inset
             state = move next
             root_box = layout_root_body_with_html_box(
@@ -29021,6 +29188,7 @@ priv fn layout_document_impl(
             footnote_counter: state.footnote_counter
             footnote_w_inset
             collect_anchor_texts: record_toc_nodes
+            measure_attr: move state.measure_attr
         })
     } else if state.record_relayout_nodes {
         relayout_ctx = .Some(RelayoutContext {
@@ -29032,6 +29200,7 @@ priv fn layout_document_impl(
             viewport_h
             initial_cb: state.initial_cb
             named_page_dims: move state.named_page_dims
+            measure_attr: move state.measure_attr
         })
     }
 
@@ -29157,6 +29326,7 @@ pub fn relayout_box_at_width(
     state.initial_cb = ctx.initial_cb
     state.named_page_dims = std.mem.take(mut ctx.named_page_dims)
     state.record_relayout_nodes = true
+    state.measure_attr = ctx.measure_attr.clone()
     for i in 0..images.len() {
         vpush_image(mut state.images, images[i].clone())
     }
@@ -29286,6 +29456,9 @@ pub fn layout_document_with_pages_and_cache(
         varying,
         fn_w_inset,
         move target_pages,
+        false,
+        false,
+        options.measure_attr,
     )
 }
 
@@ -29374,6 +29547,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         move target_pages,
         false,
         record_toc_nodes,
+        options.measure_attr,
         move streaming_col_hints,
     )
 }
@@ -29412,6 +29586,7 @@ pub fn layout_document_blocks_streaming_and_cache(
         move target_pages,
         true,
         record_toc_nodes,
+        options.measure_attr,
     )
 }
 
