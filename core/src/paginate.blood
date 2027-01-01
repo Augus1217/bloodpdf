@@ -7445,6 +7445,13 @@ priv fn place_table_restore_cont_border(
     }
 }
 
+// The height of a row with the rows that its spanning cells reach, or of the row alone if those don't fit in `room`.
+priv fn row_span_h(row: LayoutBox, room: f64) -> f64 {
+    let h = row.rect.h
+    for c in row.children { h = f64_max(h, c.rect.h) }
+    if h > row.rect.h + 1.0 && h <= room + FIT_SLACK { h } else { row.rect.h }
+}
+
 priv fn table_break_before_advance(
     mut p: Paginator,
     table: LayoutBox,
@@ -8691,14 +8698,7 @@ priv fn Paginator.place_table(
     let row_keep_hs: Vec<f64> = if need_row_keep_vec {
         let row_base_hs: Vec<f64> = Vec.with_capacity<f64>(total_rows)
         for ri in 0..total_rows {
-            let own_h = body_rows[ri].rect.h + spacing_v
-            let max_cell_h = body_rows[ri].rect.h
-            for ci in 0..body_rows[ri].children.len() {
-                max_cell_h = f64_max(max_cell_h, body_rows[ri].children[ci].rect.h)
-            }
-            let grp_h = max_cell_h + spacing_v
-            let eff_h = if grp_h > own_h + 1.0 && grp_h <= avail_fresh_h + FIT_SLACK { grp_h } else { own_h }
-            row_base_hs.push(eff_h)
+            row_base_hs.push(row_span_h(body_rows[ri], avail_fresh_h - spacing_v) + spacing_v)
         }
         let out_keep: Vec<f64> = Vec.with_capacity<f64>(total_rows)
         for ri in 0..total_rows {
@@ -16642,6 +16642,26 @@ priv fn StreamingPaginatorSession.row_group_len(sess: StreamingPaginatorSession,
     if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_group_len(lazy, sess.sec_idx, ri) } else { 1u64 }
 }
 
+priv fn sess_can_break_here(sess: StreamingPaginatorSession) -> bool {
+    sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
+}
+
+// Goes on to another page for `row`.
+priv fn sess_break_before_row(
+    mut sess: StreamingPaginatorSession,
+    row: LayoutBox,
+    brk_side: BreakValue,
+    again_from: Option<u64>,
+    mut fonts: FontRegistry,
+    images: [DecodedImage],
+) -> bool {
+    let emit_tfoot = sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0)
+    propagate_collapsed_break_border(mut sess.p, row, sess.table_bdr_collapse, sess.rows_on_page, emit_tfoot)
+    let did_rewind = sess_advance_table_page(mut sess, brk_side, emit_tfoot, again_from, mut fonts, images)
+    sess.table_started_on_empty_page = true
+    did_rewind
+}
+
 // Place a row that is taller than the rest of the page, as in a table that isn't streamed.
 priv fn sess_place_split_row(
     mut sess: StreamingPaginatorSession,
@@ -16685,18 +16705,17 @@ priv fn sess_place_earlier_body(
     let bg_out: u32 = 0xFFFF_FFFFu32
     let rows: Vec<LayoutBox> = []
     if body.kind == BoxKind.TableBodyGroup { rows = std.mem.take(mut body.children) } else { box_push(mut rows, move body) }
+    // The spacing below the last row of a page needs no room, unless a footer follows it.
+    let below_h = if sess.reserve_tfoot_h > 0.0 { sess.spacing_v + sess.reserve_tfoot_h } else { 0.0 }
     for row in move rows {
         place_table_apply_tbody_bg(mut sess.p, mut row, bg, mut bg_in, mut bg_out)
-        let need_h = row.rect.h + sess.reserve_tfoot_h
-        let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
-        if row.rect.h > 0.0 && need_h > sess.p.remaining_h() + FIT_SLACK && can_break_here && !sess_splits_here(sess, row) {
-            let emit_tfoot = sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0)
-            propagate_collapsed_break_border(mut sess.p, row, sess.table_bdr_collapse, sess.rows_on_page, emit_tfoot)
-            sess_advance_table_page(mut sess, BreakValue.Auto, emit_tfoot, .None, mut fonts, images)
-            sess.table_started_on_empty_page = true
+        let (_, next_h, _) = sess.p.next_page_room()
+        let span_h = row_span_h(row, rows_room(next_h, sess.thead_h, sess.headers.len(), sess.spacing_v, below_h))
+        if row.rect.h > 0.0 && span_h + below_h > sess.p.remaining_h() + FIT_SLACK && sess_can_break_here(sess) && !sess_splits_here(sess, row) {
+            sess_break_before_row(mut sess, row, BreakValue.Auto, .None, mut fonts, images)
         }
         let placed_h = row.rect.h + sess.spacing_v
-        if need_h > sess.p.remaining_h() + FIT_SLACK && row_is_fragmentable(row) {
+        if row.rect.h + below_h > sess.p.remaining_h() + FIT_SLACK && row_is_fragmentable(row) {
             sess_place_split_row(mut sess, move row, mut fonts, images)
         } else {
             place_table_restore_cont_border(
@@ -16734,7 +16753,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
         let batch_rows: Vec<LayoutBox> = if !first_rows.is_empty() {
             std.mem.take(mut first_rows)
         } else {
-            let can_brk0 = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
+            let can_brk0 = sess_can_break_here(sess)
             // As below, the spacing under the last row needs room if the pages differ.
             let avail_h = sess.p.remaining_h() - (if sess.p.pages_alike || sess.reserve_tfoot_h > 0.0 { 0.0 } else { sess.spacing_v })
             if sess.p.lazy_ctx is .Some(lazy) { late_mark = lazy_late_mark(lazy) }
@@ -16806,19 +16825,15 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             let trim = if sess.p.pages_alike && sess.reserve_tfoot_h == 0.0 && sess.p.remaining_h() > 0.0 { sess.spacing_v } else { 0.0 }
             let fits_here = is_collapsed_row
                 || (eff_keep_h - trim + sess.reserve_tfoot_h) <= sess.p.remaining_h() + FIT_SLACK
-            let can_break_here = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
-            if (need_break_before || !(fits_here || sess_splits_here(sess, row))) && can_break_here {
-                let will_emit_tfoot = sess.repeat_tfoot && (sess.rows_on_page > 0u64 || sess.thead_h > 0.0)
-                propagate_collapsed_break_border(mut sess.p, row, sess.table_bdr_collapse, sess.rows_on_page, will_emit_tfoot)
-                let did_rewind = sess_advance_table_page(
+            if (need_break_before || !(fits_here || sess_splits_here(sess, row))) && sess_can_break_here(sess) {
+                let did_rewind = sess_break_before_row(
                     mut sess,
+                    row,
                     if need_break_before { row_brk_before } else { BreakValue.Auto },
-                    will_emit_tfoot,
                     if batch_had_late { .None } else { .Some(cur_ri) },
                     mut fonts,
                     images.view_of(),
                 )
-                sess.table_started_on_empty_page = true
                 if did_rewind {
                     if bi == 0u64 && std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
                         lazy_drop_late(mut lazy, late_mark)
