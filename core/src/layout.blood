@@ -22922,6 +22922,13 @@ priv fn is_table_section(tag_matches: bool, display: Display, section: Display) 
             && display != Display.TableFooterGroup)
 }
 
+priv struct PendingColSpan {
+    span: u64
+    w_len: Length
+    min_w: Length
+    is_collapsed: bool
+}
+
 priv fn push_table_col_span_info(
     dom: DomTree,
     col_id: u32,
@@ -22931,10 +22938,7 @@ priv fn push_table_col_span_info(
     record_col_span: bool,
     mut col_cursor: u64,
     mut col_spans: Vec<(u64, u64, u32)>,
-    mut col_hints: Vec<Length>,
-    mut col_min_hints: Vec<Length>,
-    mut col_collapsed: Vec<bool>,
-    mut col_bgs: Vec<Color>,
+    mut pending_cols: Vec<PendingColSpan>,
     mut has_col_bg_or_bdr: bool,
 ) -> () {
     let span = parse_attr_col_span(dom, col_id, "span")
@@ -22953,12 +22957,7 @@ priv fn push_table_col_span_info(
     } else if is_cc {
         has_col_bg_or_bdr = true
     }
-    for _ in 0..span {
-        vpush_len(mut col_hints, w_len)
-        vpush_len(mut col_min_hints, col_s.min_width)
-        vpush_bool(mut col_collapsed, is_cc)
-        vpush_color(mut col_bgs, Color.transparent())
-    }
+    pending_cols.push(PendingColSpan { span, w_len, min_w: col_s.min_width, is_collapsed: is_cc })
     col_cursor = col_cursor + span
 }
 
@@ -22984,6 +22983,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
     let col_min_hints: Vec<Length> = []
     let col_collapsed: Vec<bool> = []
     let col_bgs: Vec<Color> = []
+    let pending_cols: Vec<PendingColSpan> = []
     let col_spans: Vec<(u64, u64, u32)> = []
     let colgroup_spans: Vec<(u64, u64, u32)> = []
     let col_cursor: u64 = 0u64
@@ -23046,7 +23046,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
                     had_col_child = true
                     push_table_col_span_info(
                         state.dom, col_id, col_s, col_sid, cg_collapsed || col_s.visibility == Visibility.Collapse, true,
-                        mut col_cursor, mut col_spans, mut col_hints, mut col_min_hints, mut col_collapsed, mut col_bgs, mut has_col_bg_or_bdr,
+                        mut col_cursor, mut col_spans, mut pending_cols, mut has_col_bg_or_bdr,
                     )
                 }
                 col_id = state.dom.next_sibling(col_id)
@@ -23054,7 +23054,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
             if !had_col_child {
                 push_table_col_span_info(
                     state.dom, cid, cs, csid, cg_collapsed, false,
-                    mut col_cursor, mut col_spans, mut col_hints, mut col_min_hints, mut col_collapsed, mut col_bgs, mut has_col_bg_or_bdr,
+                    mut col_cursor, mut col_spans, mut pending_cols, mut has_col_bg_or_bdr,
                 )
             }
             let cg_span = col_cursor - cg_start
@@ -23067,7 +23067,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
         } else if ctag == "col" || cs.display == Display.TableColumn {
             push_table_col_span_info(
                 state.dom, cid, cs, csid, cs.visibility == Visibility.Collapse, true,
-                mut col_cursor, mut col_spans, mut col_hints, mut col_min_hints, mut col_collapsed, mut col_bgs, mut has_col_bg_or_bdr,
+                mut col_cursor, mut col_spans, mut pending_cols, mut has_col_bg_or_bdr,
             )
         } else if is_table_section(ctag == "thead", cs.display, Display.TableHeaderGroup) {
             let sec_col = cs.visibility == Visibility.Collapse
@@ -23100,6 +23100,21 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
     }
 
     flush_pending_loose_table_rows(state, mut pending_loose, mut num_cols, mut anon_pool, mut body_sections)
+
+    // Materialize per-column arrays only for columns actually present in rows (0..num_cols).
+    let rem_cols = num_cols
+    for pi in 0..pending_cols.len() {
+        if rem_cols == 0u64 { break }
+        let pc = pending_cols[pi]
+        let take = std.num.min(pc.span, rem_cols)
+        for _ in 0..take {
+            vpush_len(mut col_hints, pc.w_len)
+            vpush_len(mut col_min_hints, pc.min_w)
+            vpush_bool(mut col_collapsed, pc.is_collapsed)
+            vpush_color(mut col_bgs, Color.transparent())
+        }
+        rem_cols = rem_cols - take
+    }
 
     let ordered_secs: Vec<TableSectionInfo> = []
     for sec in move header_sections { vpush_table_sec(mut ordered_secs, move sec) }
@@ -23863,12 +23878,10 @@ priv fn build_collapsed_border_grid(
     for ci in 0..col_spans.len() {
         let (c0, span, csid) = col_spans[ci]
         let cs = state.styled.pool.styles[csid.to_u64()]
-        if style_has_any_border(cs) {
-            for dc in 0..span {
-                let c = c0 + dc
-                if c < num_cols {
-                    merge_grid_box_borders(mut grid, 0u64, c, total_rows, 1u64, cs, box_order, false)
-                }
+        if style_has_any_border(cs) && c0 < num_cols {
+            let cspan = std.num.min(span, num_cols - c0)
+            for dc in 0..cspan {
+                merge_grid_box_borders(mut grid, 0u64, c0 + dc, total_rows, 1u64, cs, box_order, false)
             }
         }
         box_order = box_order + 1u32
