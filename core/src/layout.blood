@@ -15868,7 +15868,6 @@ priv fn layout_block_handle_oof_or_float(
             let cs_disp = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].display
             if !is_inline_level_display(cs_disp) {
                 let pm = mark_item_layout(state)
-                let (pr_mark, pe_mark) = (state.runs.mark(), state.extras.len())
                 let saved_fn_calls: Vec<u32> = Vec.with_capacity<u32>(state.footnotes.len())
                 for fi in 0..state.footnotes.len() {
                     saved_fn_calls.push(state.footnotes[fi].call_run_idx)
@@ -15882,17 +15881,10 @@ priv fn layout_block_handle_oof_or_float(
                     frame.setup.child_avail_h, rel_h_p, parent_rtl,
                     block_sid, .None, mut probe_fl, mut probe_out,
                 )
-                restore_counts(mut state, pm)
-                state.pending_abs.truncate(pm.abs)
-                state.pending_fixed.truncate(pm.fixed)
-                state.fixed_boxes.truncate(pm.fixed_boxes)
-                state.footnotes.truncate(pm.footnotes_len)
-                state.running_elements.truncate(pm.running_len)
+                undo_layout(mut state, pm)
                 for fi in 0..saved_fn_calls.len() {
                     state.footnotes[fi].call_run_idx = saved_fn_calls[fi]
                 }
-                state.extras.truncate(pe_mark)
-                state.runs.rewind(pr_mark)
                 sy = sy + probe_lh
             }
         }
@@ -17401,14 +17393,7 @@ priv fn measure_column_item(
     cw: f64, avail_h: f64, href: str,
 ) -> f64 {
     // Restore side effects of layout, including positioned descendants.
-    let saved_counters = state.counters.clone()
-    let saved_cdepth = state.counter_depth
-    let saved_qdepth = state.quote_depth
-    let run_mark = state.runs.mark()
-    let extras_mark = state.extras.len()
-    let abs_mark = state.pending_abs.len()
-    let pending_fixed_mark = state.pending_fixed.len()
-    let fixed_mark = state.fixed_boxes.len()
+    let mark = mark_item_layout(state)
     // The margins of the content stay inside the item, as in its final layout.
     let saved_item = state.column_item
     state.column_item = node_id
@@ -17423,14 +17408,7 @@ priv fn measure_column_item(
     }
     state.column_item = saved_item
     state.measures_column = saved_measures
-    state.counters = move saved_counters
-    state.counter_depth = saved_cdepth
-    state.quote_depth = saved_qdepth
-    state.pending_abs.truncate(abs_mark)
-    state.pending_fixed.truncate(pending_fixed_mark)
-    state.fixed_boxes.truncate(fixed_mark)
-    state.extras.truncate(extras_mark)
-    state.runs.rewind(run_mark)
+    undo_layout(mut state, mark)
     probe.rect.h
 }
 
@@ -19337,7 +19315,7 @@ priv fn grid_height_in_row(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, area_w: f64, row_h: f64, href: str, w: f64, h: f64,
 ) -> f64 {
     let mark = mark_item_layout(state)
-    let (run_mark, extras_mark, saved_grid) = (state.runs.mark(), state.extras.len(), state.measured_grid)
+    let saved_grid = state.measured_grid
     state.measured_grid = node_id
     state.grid_rows_bottom = 0.0
     state.grid_item_depth += 1u32
@@ -19345,14 +19323,7 @@ priv fn grid_height_in_row(
     state.grid_item_depth -= 1u32
     state.measured_grid = saved_grid
     let e = state.edges.edges[b.edges_id.to_u64()]
-    restore_counts(mut state, mark)
-    state.pending_abs.truncate(mark.abs)
-    state.pending_fixed.truncate(mark.fixed)
-    state.fixed_boxes.truncate(mark.fixed_boxes)
-    state.footnotes.truncate(mark.footnotes_len)
-    state.running_elements.truncate(mark.running_len)
-    state.extras.truncate(extras_mark)
-    state.runs.rewind(run_mark)
+    undo_layout(mut state, mark)
     state.grid_rows_bottom + e.padding.bottom + e.border.bottom
 }
 
@@ -19382,8 +19353,10 @@ priv fn flex_height_in_row(state: LayoutState, b: LayoutBox, h: f64) -> f64 {
     if is_col { b.rect.h } else { f64_min(b.rect.h, need + vc) }
 }
 
-// The state before a grid item is laid out, to undo what the first of two layouts adds to it.
+// The state before a grid item or table row is laid out, to undo what the first of two layouts adds to it.
 priv struct ItemLayoutMark {
+    runs: TextRunPoolMark
+    extras: u64
     abs: u64
     fixed: u64
     fixed_boxes: u64
@@ -19399,6 +19372,7 @@ priv struct ItemLayoutMark {
 
 priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
     ItemLayoutMark {
+        runs: state.runs.mark(), extras: state.extras.len()
         abs: state.pending_abs.len(), fixed: state.pending_fixed.len(), fixed_boxes: state.fixed_boxes.len()
         footnotes_len: state.footnotes.len(), running_len: state.running_elements.len(), footnote_counter: state.footnote_counter
         counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
@@ -19417,6 +19391,18 @@ priv fn restore_counts(mut state: LayoutState, mark: ItemLayoutMark) {
     state.quote_depth = mark.quote_depth
     state.line_clamp_remaining = mark.line_clamp
     state.footnote_counter = mark.footnote_counter
+}
+
+@inline(never)
+priv fn undo_layout(mut state: LayoutState, mark: ItemLayoutMark) {
+    restore_counts(mut state, mark)
+    state.pending_abs.truncate(mark.abs)
+    state.pending_fixed.truncate(mark.fixed)
+    state.fixed_boxes.truncate(mark.fixed_boxes)
+    state.footnotes.truncate(mark.footnotes_len)
+    state.running_elements.truncate(mark.running_len)
+    state.extras.truncate(mark.extras)
+    state.runs.rewind(mark.runs)
 }
 
 // The height of an item in an area of the height `area_h`, when it was laid out without its percentages.
@@ -26775,31 +26761,9 @@ priv fn layout_lazy_rowspan_group_in_state(
     out_rows
 }
 
-// What a row adds to the layout state, to take it back.
-priv struct LazyRowMark {
-    runs: TextRunPoolMark
-    extras: u64
-    fixed_boxes: u64
-    pending_fixed: u64
-    pending_abs: u64
-    footnotes: u64
-    running_elements: u64
-    footnote_counter: u32
-    counters: Vec<CounterEntry>
-}
-
-priv fn lazy_row_mark(state: LayoutState) -> LazyRowMark {
-    LazyRowMark {
-        runs: state.runs.mark()
-        extras: state.extras.len()
-        fixed_boxes: state.fixed_boxes.len()
-        pending_fixed: state.pending_fixed.len()
-        pending_abs: state.pending_abs.len()
-        footnotes: state.footnotes.len()
-        running_elements: state.running_elements.len()
-        footnote_counter: state.footnote_counter
-        counters: state.counters.clone()
-    }
+pub fn is_forced_break(b: BreakValue) -> bool {
+    b == BreakValue.Always || b == BreakValue.Left || b == BreakValue.Right
+        || b == BreakValue.Recto || b == BreakValue.Verso
 }
 
 // Lay out a page-worth of lazy table rows in ONE LayoutState unpack/repack (40x fewer swaps!).
@@ -26832,28 +26796,28 @@ pub fn layout_lazy_table_rows_for_page(
     let ri = start_ri
     // The first of the rows that are tied to each other up to `ri`, and their height
     let head_ri = start_ri
-    let head_mark = lazy_row_mark(state)
+    let head_mark = mark_item_layout(state)
     let head_h: f64 = 0.0
     let prev_ba = BreakValue.Auto
     let last_h: f64 = 0.0
     let reserve_h = if reserve_tfoot_h > 0.0 { spacing_v + reserve_tfoot_h } else { 0.0 }
     // From the first row that does not fit on, rows are only measured.
-    let full_mark: Option<LazyRowMark> = .None
+    let full_mark: Option<ItemLayoutMark> = .None
     let tied_h: f64 = 0.0
     while ri < n_rows {
         let tr_sid = state.styled.node_style_id(lazy.sections[sec_idx].rows[ri].node_id).to_u64()
         let brk_before = state.styled.pool.styles[tr_sid].break_before
-        let need_bb = brk_before == BreakValue.Always || brk_before == BreakValue.Left || brk_before == BreakValue.Right || brk_before == BreakValue.Recto || brk_before == BreakValue.Verso
+        let need_bb = is_forced_break(brk_before)
         if ri > start_ri && need_bb {
             break
         }
         let first = ri == start_ri
-        let mark = lazy_row_mark(state)
+        let mark = mark_item_layout(state)
         let tied = !first && (prev_ba == BreakValue.Avoid || brk_before == BreakValue.Avoid)
         if !tied {
             if full_mark is .Some(_) { break }
             head_ri = ri
-            head_mark = lazy_row_mark(state)
+            head_mark = mark_item_layout(state)
             head_h = 0.0
         }
         let grp_end = lazy_rowspan_group_end(lazy.sections[sec_idx].rows.view_of(), ri)
@@ -26873,7 +26837,7 @@ pub fn layout_lazy_table_rows_for_page(
             }
         }
         let brk_after = if boxes.is_empty() { BreakValue.Auto } else { state.styled.pool.styles[boxes[boxes.len() - 1u64].style_id.to_u64()].break_after }
-        let need_ba = brk_after == BreakValue.Always || brk_after == BreakValue.Left || brk_after == BreakValue.Right || brk_after == BreakValue.Recto || brk_after == BreakValue.Verso
+        let need_ba = is_forced_break(brk_after)
         let fits = acc_h + h + reserve_h <= avail_h_budget + FIT_SLACK
         let used_h = if has_h { h + spacing_v } else { 0.0 }
         head_h += used_h
@@ -26905,7 +26869,7 @@ pub fn layout_lazy_table_rows_for_page(
     if full_mark is .None && ri >= n_rows && prev_ba == BreakValue.Avoid && !lazy.sections[sec_idx].last_batch
         && acc_h + last_h + reserve_h > avail_h_budget + FIT_SLACK
     {
-        full_mark = .Some(lazy_row_mark(state))
+        full_mark = .Some(mark_item_layout(state))
         tied_h = last_h + spacing_v
         head_h += tied_h
     }
@@ -26917,15 +26881,7 @@ pub fn layout_lazy_table_rows_for_page(
         } else {
             fm
         }
-        state.runs.rewind(mark.runs)
-        state.extras.truncate(mark.extras)
-        state.fixed_boxes.truncate(mark.fixed_boxes)
-        state.pending_fixed.truncate(mark.pending_fixed)
-        state.pending_abs.truncate(mark.pending_abs)
-        state.footnotes.truncate(mark.footnotes)
-        state.running_elements.truncate(mark.running_elements)
-        state.footnote_counter = mark.footnote_counter
-        state.counters = mark.counters
+        undo_layout(mut state, mark)
     }
     lazy.sections[sec_idx].tied_h = tied_h
     layout_state_back_to_lazy_ctx(

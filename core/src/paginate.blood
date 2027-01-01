@@ -2684,43 +2684,12 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
     if depth >= MAX_PAGINATE_DEPTH {
         return
     }
-    record_box_string_sets(mut p, b, page_index, b.rect.y)
+    record_box_own_metadata(mut p, b, page_index, b.rect.y)
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
-            record_position_anchor(mut p, b, page_index, b.rect.y)
-            let transform = p.pages[page_index.to_u64()].print_transform()
-            if !p.extras[eidx].footnote_ids.is_empty() && !p.footnotes.is_empty() {
-                let fids = p.extras[eidx].footnote_ids.clone()
-                p.attach_footnote_ids_to_page(fids.view_of(), page_index)
-            }
-            let rid = p.extras[eidx].running_id
-            if rid != 0xFFFF_FFFFu32 && rid.to_u64() < p.running_elements.len() {
-                let pg_u = page_index.to_u64()
-                if pg_u < p.pages.len() {
-                    let rname = p.running_elements[rid.to_u64()].name.clone()
-                    if !run_pairs_contains(p.pages[pg_u].running_first.view_of(), rname) {
-                        run_pairs_set(mut p.pages[pg_u].running_first, rname, rid)
-                    }
-                    run_pairs_set(mut p.pages[pg_u].running_last, rname, rid)
-                }
-            }
-            if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
-                let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: transform.d * b.rect.y + transform.f })
-                p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
-            }
-            let h_lvl = p.extras[eidx].heading_level
-            if h_lvl >= 1u8 && !p.extras[eidx].heading_text.is_empty() {
-                p.outlines.push(OutlineEntry {
-                    title: p.extras[eidx].heading_text.clone()
-                    level: h_lvl
-                    page_index
-                    y: transform.d * b.rect.y + transform.f
-                    closed: p.extras[eidx].bookmark_closed
-                })
-            }
             if box_carries_link(b, p.extras[eidx]) {
+                let transform = p.pages[page_index.to_u64()].print_transform()
                 let tid = if b.run_len > 0u16 && b.run_start.to_u64() < p.run_pool.len() {
                     p.run_pool.get(b.run_start.to_u64()).tag_id
                 } else { b.tag_id }
@@ -7200,11 +7169,6 @@ priv fn Paginator.place_banded_container(
 // HTML Table Pagination (Repeating <thead> on Every Continuation Page!)
 // ============================================================================
 
-priv fn is_forced_break(b: BreakValue) -> bool {
-    b == BreakValue.Always || b == BreakValue.Left || b == BreakValue.Right
-        || b == BreakValue.Recto || b == BreakValue.Verso
-}
-
 priv fn merge_break_values(parent_brk: BreakValue, child_brk: BreakValue) -> BreakValue {
     if is_side_break(child_brk) {
         return child_brk
@@ -7280,6 +7244,12 @@ priv fn paginate_border_rank(b: BorderSide) -> i32 {
         BorderStyle.None | BorderStyle.Hidden => 0
     }
     w_rank + s_rank
+}
+
+// TBL-14: Blink repeats <thead>/<tfoot> ONLY when <= 25% of page height AND break-inside: avoid!
+@inline(never)
+priv fn Paginator.repeats_table_groups(p: Paginator, groups: [LayoutBox], h: f64) -> bool {
+    h > 0.0 && h <= p.page_content_h() * 0.25 + 0.01 && table_groups_avoid_break(groups, p.style_pool)
 }
 
 priv fn table_groups_avoid_break(groups: [LayoutBox], style_pool: StylePool) -> bool {
@@ -8610,16 +8580,9 @@ priv fn Paginator.place_table(
         p.ensure_page_for_side(leading_break)
         trailing_break = take_cell_edge_break(mut p, mut body_rows[total_rows - 1u64], false)
     }
-    // TBL-14: Blink repeats <thead>/<tfoot> ONLY when <= 25% of page height AND break-inside: avoid!
-    let repeat_thead = !headers.is_empty()
-        && thead_h > 0.0
-        && thead_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(headers.view_of(), p.style_pool)
+    let repeat_thead = p.repeats_table_groups(headers.view_of(), thead_h)
     let repeat_thead_h = if repeat_thead { thead_h } else { 0.0 }
-    let repeat_tfoot = !footers.is_empty()
-        && tfoot_h > 0.0
-        && tfoot_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(footers.view_of(), p.style_pool)
+    let repeat_tfoot = p.repeats_table_groups(footers.view_of(), tfoot_h)
         && (repeat_thead_h + tfoot_h) <= p.page_content_h() * 0.5 + 0.01
     // A repeated footer row ends each page's part of the table; with collapsed borders the
     // outer half of its bottom border (the table's border-box edge) is below the row: room too.
@@ -16020,15 +15983,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if p.style_pool.styles[table_sid].clone_decoration {
         p.reserved_bottom = p.reserved_bottom + table_bot_inset
     }
-    let repeat_thead = !headers.is_empty()
-        && thead_h > 0.0
-        && thead_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(headers.view_of(), p.style_pool)
+    let repeat_thead = p.repeats_table_groups(headers.view_of(), thead_h)
     let repeat_thead_h = if repeat_thead { thead_h } else { 0.0 }
-    let repeat_tfoot = !footers.is_empty()
-        && tfoot_h > 0.0
-        && tfoot_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(footers.view_of(), p.style_pool)
+    let repeat_tfoot = p.repeats_table_groups(footers.view_of(), tfoot_h)
         && (repeat_thead_h + tfoot_h) <= p.page_content_h() * 0.5 + 0.01
     // A repeated footer row ends each page's part of the table; with collapsed borders the
     // outer half of its bottom border (the table's border-box edge) is below the row: room too.
